@@ -167,7 +167,11 @@ public:
     //keep track of where Maslow actually is
     double x;
     double y;
-    float  jogMaxFeed = 500.0f;  // Cartesian XY manual jog limit in mm/min.
+    float  jogMaxFeed = 800.0f;  // Cartesian XY manual jog limit in mm/min.  500 was
+                                 // the 11-11 stability choice; the sled tracked cleanly
+                                 // at 500 on 11-13 (peak 0.5 mm), so 800 buys speed
+                                 // without spending the 2.5 mm settle budget.  Override
+                                 // with Maslow_Jog_Max_Feed in maslow.yaml.
     float  scaleX = 1.0;
     float  scaleY = 1.0;
 

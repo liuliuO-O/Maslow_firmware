@@ -152,6 +152,10 @@ private:
     // Consecutive missed settles since the last accepted one.  Bounds how often
     // a precision failure may keep the NVS belt reference instead of voiding it.
     uint8_t settleFailureStreak = 0;
+    // Short post-handoff trace (3 s at 4 Hz).  Enough to tell a stick-slip limit
+    // cycle from a one-off residual sag without flooding the console.
+    uint32_t holdTraceStart = 0, holdTraceNext = 0;
+    uint8_t  holdTraceSamples = 0;
     bool beginApplyTension();
     bool failApplyTension(const char* reason, bool referenceInvalid);
     bool applyTensionFeedbackHealthy(uint32_t now);

@@ -1500,9 +1500,16 @@ bool Calibration::failApplyTension(const char* reason, bool referenceInvalid) {
 bool Calibration::applyTensionFeedbackHealthy(uint32_t now) {
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         auto& axis = Maslow.axis[arm];
+        // Tolerate a few isolated I2C misses: an absolute-encoder sample that
+        // fails leaves the cumulative count untouched, so the next good read
+        // restores the exact position.  A real outage still shows up as stale
+        // feedback (>100 ms without a sample), and a discontinuous count jump
+        // is still treated as a lost reference.
         if (!axis.hasFreshEncoderFeedback(now) || !std::isfinite(axis.getPosition())
-            || axis.getEncoderReadFailures() != applyTensionRecovery.readFailures[arm]
-            || axis.getEncoderLargeSteps() != applyTensionRecovery.largeSteps[arm]) return false;
+            || axis.getEncoderLargeSteps() != applyTensionRecovery.largeSteps[arm]
+            || axis.getEncoderReadFailures() - applyTensionRecovery.readFailures[arm]
+                   > MaslowCalibrationStability::maxTransientEncoderReadFailures)
+            return false;
     }
     return true;
 }
@@ -1610,6 +1617,9 @@ bool Calibration::maintainSavedAnchorHold() {
         if (withinTolerance && now - recovery.motionWithinToleranceSince >= 100) {
             recovery.motionSettling = false;
             settleFailureStreak    = 0;
+            holdTraceStart         = now;
+            holdTraceNext          = now + 250;
+            holdTraceSamples       = 12;
             Maslow.saveZPos();
             Maslow.saveBeltPositions();
             logSavedAnchorSettling("settled", now);
@@ -1624,6 +1634,22 @@ bool Calibration::maintainSavedAnchorHold() {
     }
 
     updateApplyTensionHold(now);
+
+    // Stick-slip jitter cannot be tuned from a single peak number: a periodic
+    // limit cycle and a one-off residual sag look identical in MOTION_SETTLE.
+    // Print 12 samples at 4 Hz right after the handoff (TL/TR/BL/BR order) so
+    // the waveform can be read straight off the console.
+    if (holdTraceSamples > 0 && now >= holdTraceNext) {
+        --holdTraceSamples;
+        holdTraceNext = now + 250;
+        log_info("HOLD_TRACE ms=" << static_cast<unsigned>(now - holdTraceStart) << " err="
+                 << Maslow.axis[_TL].getPositionError() << '/' << Maslow.axis[_TR].getPositionError() << '/'
+                 << Maslow.axis[_BL].getPositionError() << '/' << Maslow.axis[_BR].getPositionError() << " pwm="
+                 << Maslow.axis[_TL].getMotorPower() << '/' << Maslow.axis[_TR].getMotorPower() << '/'
+                 << Maslow.axis[_BL].getMotorPower() << '/' << Maslow.axis[_BR].getMotorPower() << " assist="
+                 << Maslow.axis[_TL].getCalibrationHoldAssist() << '/' << Maslow.axis[_TR].getCalibrationHoldAssist() << '/'
+                 << Maslow.axis[_BL].getCalibrationHoldAssist() << '/' << Maslow.axis[_BR].getCalibrationHoldAssist());
+    }
     return true;
 }
 

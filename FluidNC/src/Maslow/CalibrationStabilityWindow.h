@@ -20,6 +20,14 @@ constexpr uint32_t motionSettleTimeoutMs = 4000;
 // valid reference and forced a full retract/extend.  Repeated misses still
 // void the reference, so a machine that cannot settle does not quietly drift.
 constexpr uint8_t maxConsecutiveSettleFailures = 3;
+// A single missed AS5600 transaction is a bus glitch, not a lost reference.  The
+// AS5600 returns an absolute angle on the next good read and the cumulative
+// position is only advanced on success, so one dropped sample costs nothing.
+// On 2026-11-16 10:0x a single I2C -102 on TR ("failed to read 1 times in the
+// last second") voided a valid reference and forced a full retract/extend.
+// Staleness (>100 ms without any sample) still catches a real outage, and a
+// discontinuous count jump is still fatal, so this only absorbs transients.
+constexpr uint32_t maxTransientEncoderReadFailures = 5;
 
 struct Diagnostics {
     unsigned spanResetMask = 0;

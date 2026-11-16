@@ -94,7 +94,7 @@ void serviceCalibrationWatchdogs(bool=false) {}
 enum class State { Idle, Homing, Alarm };
 struct { State value=State::Idle; void set_state(State s){value=s;} State state() const {return value;} } sys;
 struct Axis {
-    double position=0, target=0, settledLength=0, pwm=0, velocity=0;
+    double position=0, target=0, settledLength=0, pwm=0, velocity=0, assist=0;
     bool fresh=true, holdHealthy=true, noCurrent=false;
     int pulls=0, holds=0, finishAfter=1, targets=0;
     uint32_t failures=0, steps=0;
@@ -112,6 +112,7 @@ struct Axis {
     double getMotorCurrent() const { return noCurrent ? 0 : pulls>=finishAfter && pwm<0 ? 765 : 250; }
     double getBeltSpeed() const { return 0; }
     double getCalibrationHoldVelocity() const { return velocity; }
+    double getCalibrationHoldAssist() const { return assist; }
     void driveIn(int duty) {
         ++pulls;
         pwm=-duty;
@@ -325,7 +326,10 @@ int main(int argc,char**argv) {
 
         prepare();begin();++Maslow.axis[1].steps;assert(tick());stopped(UNKNOWN,false);
         for (const auto& a:Maslow.axis) assert(a.pulls==0);
-        prepare();begin();prime();++Maslow.axis[2].failures;assert(tick());stopped(UNKNOWN,false);
+        prepare();begin();prime();++Maslow.axis[2].failures;
+        assert(!tick());  // One isolated I2C miss must not void the reference.
+        Maslow.axis[2].failures += MaslowCalibrationStability::maxTransientEncoderReadFailures;
+        assert(tick());stopped(UNKNOWN,false);
         prepare();begin();prime();Maslow.axis[3].fresh=false;assert(tick());stopped(UNKNOWN,false);
         prepare();begin();Maslow.axis[0].position-=301;assert(tick());stopped(EXTENDEDOUT,true,State::Idle);
         prepare();begin();assert(tick(30000));stopped(EXTENDEDOUT,true,State::Idle);
@@ -387,6 +391,9 @@ int main(int argc,char**argv) {
         sys.set_state(State::Idle);begin();finish();
         assert(readyTransitions==1 && c.all_axis_homed());
         ++Maslow.axis[0].failures;
+        assert(c.maintainSavedAnchorHold());  // Transient I2C miss stays healthy.
+        assert(c.currentState==READY_TO_CUT && c.all_axis_homed());
+        Maslow.axis[0].failures += MaslowCalibrationStability::maxTransientEncoderReadFailures;
         assert(c.maintainSavedAnchorHold());
         assert(c.currentState==UNKNOWN && sys.value==State::Alarm && !c.all_axis_homed());
     } else assert(false);
