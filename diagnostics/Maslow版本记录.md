@@ -22,6 +22,7 @@
 | 11-13 | `e97f210`（构建标识 `8801f4d`） | 校准期间每 500 ms 输出一条四臂 `pos,current,pwm` 的 `CALDIAG trace`。10:34 构建完成；是否刷写未核实。 |
 | 11-13 | `5eec817` | 拉紧路径增加堵转与无电流锁存。`pull_tight()` 改为返回 `TightOutcome`：接近满占空比（≥1000）且 600 ms 内带长变化 <0.4 mm 时，平均电流 <0.8×阈判 `stall`、≤5 ADC 判 `no_drive`，立即把输出切 0 并锁存，直到 `reset()`；判紧后保持当时占空比（≤700），不再每次从 0 重爬。收带分支锁存即急停，标定初拉紧与采样入口按轴上报。判紧阈值（绝对 1300 / 增量 baseline+125）未改。新增 `test_tension_stall_guard.py` 5 个场景，水平拉紧与水平采样回归通过，`wifi_s3` 构建成功。已 OTA 刷写（见 `120447` 镜像行）。 |
 | 11-13 | `6395726` | 落定失败改为按连续次数判废带长基准。readyHold 分支原先无条件 `markBeltPositionsStale()`，18:2x 的 Jog Y-100 只差 BR 0.24 mm 就把整场带长基准判废。现在连续 `maxConsecutiveSettleFailures`（3）次失败才判废：前两次保留 NVS 基准、只出 WARN 并提示重新张紧；判据本身（2.5 mm / 4000 ms）一个字未改，失败仍停车、报错、须重新张紧才能动。落定成功才清零计数。同一提交补登记 16:40 已刷写但未入库的四处改动（就位容差/超时提为常量、`CalibrationHold::maxDrivePWM` 600→800、`Apply_Tension_Max_Residual_Mm` 运行时范围与 MachineConfig 统一 0.5~8.0、质量类失败回 Idle、TAKING_SLACK 不判废）。新增 `settle_streak` 场景；`test_saved_anchor_recovery` 7/7，全量 34/36（2 项为既有编码器夹具签名失配）。 |
+| 11-16 | `7caf43f` | 单次编码器 I2C 失误不再判废带长基准。`applyTensionFeedbackHealthy` 放行 `maxTransientEncoderReadFailures`（5）次以内的零散读取失败：AS5600 每次返回绝对角度、只有成功才推进累计计数，掉一次采样不影响位置；真正断流仍由 `hasFreshEncoderFeedback`（>100 ms 无样本）兜住，计数跳变仍立即判废，每秒 10% 失败率仍触发原 panic。`jogMaxFeed` 默认 500→800 mm/min。落定成功后 3 秒内以 4 Hz 打 12 行 `HOLD_TRACE`（`ms` / `err` / `pwm` / `assist`，顺序 TL/TR/BL/BR），用于读出抖动波形。保持环参数一律未动（迟滞+慢卸载方案经仿真否掉）。测试 12/12。 |
 
 ## 镜像和部署
 
@@ -54,6 +55,7 @@
 | 11-13 | `140952` 拉紧成功 INFO 日志 | 判紧成功从 `log_debug` 提升为 INFO 级中文单行：`拉紧成功 \| 轴 \| 电流 / 阈值 \| 判据 \| 保持占空比 (上限 700)`，无需打开 Debug 即可确认保持占空比生效；原 `CALDIAG tight_success` 详细行保留在 Debug 级。源码提交 `5bc44bf`，回归 4 项通过，`wifi_s3` 构建成功（47.53 s）。**已刷写**：11-13 OTA 到 192.168.1.78，HTTP 200 + `{"status":"3"}`，回连 `$I` 自报 `6de26ff-dirty`，日志级别已从临时 Debug 改回 Info。产物见 `backups/20261113-140952-拉紧成功INFO日志`，构建日志 `logs/20261113-tight-success-info-wifi_s3.log`。 |
 | 11-13 | `143500` 保持环突破静摩擦 | 修 14:04 wp=1 的「8 秒稳定窗口失败、偏差超1mm掩码=8」。根因：保持环为纯比例，无积分项，各轴停在 `偏差 = 驻留占空比/kp` 的稳态点（实测 0.580/0.612/0.891/1.148 mm 对应 −236/−245/−323/−395 PWM，四点与 P 律复算吻合到个位数），BR 需力最大故跨过 1 mm 门限，非堵转、非驱动失灵、未饱和。改动：有界突破辅助力（偏差 >0.25 mm 且 <0.15 mm/s 时 400 PWM/s 上爬、上限 380，进带内 1200 PWM/s 卸力，移动且带外则保持）+ 卡滞判据（顶到上限 2 s 仍在 1 mm 外报「保位加力到上限仍无位移」）。源码提交 `5c1a79d`，仿真 1.15 mm 偏差 3.5 s 收敛到 0.249 mm 无过冲，主机回归 33/35（2 项为既有编码器夹具问题）。**已刷写**：OTA 后 `$I` 自报 `0b16018-dirty`。产物见 `backups/20261113-143500-保持环突破静摩擦`，构建日志 `logs/20261113-breakaway-assist-wifi_s3.log`。这是截至本记录已确认部署的最新应用镜像。 |
 | 11-13 | `1855` 落定失败保留基准 | 修 18:2x 的「Jog Y-100 落定 4 s 超时」处置代价：四轴偏差 TL 0.388 / TR 0.070 / BL 2.305 / BR 2.753 mm，只有 BR 越过 2.5 mm 判定线 0.24 mm，日志自身写着 `belt_reference_valid=1`，但 readyHold 分支无条件判废，代价是整场重做收带/放带。改动：连续 3 次落定失败才判废带长基准，前两次保留并 WARN；判定线、超时、失败后必须重新张紧的要求全部不变。源码提交 `6395726`（其内一并补登记 16:40 已刷写的四处改动），`wifi_s3` 构建 SUCCESS 58 s，`test_saved_anchor_recovery` 7/7。**已刷写**：11-16 09:58 OTA 到 `192.168.1.78`，HTTP 200 + `{"status":"3"}`，回连 `$I` 自报 `6395726-dirty`；刷后 `$GSTATE`=0(Idle)、`$Message/Level`=Info，配置 14 项经 `$CD` 复核未变（Extend 676.156372、残差门槛 5.0、网格 3、阈值 850、Jog 500、锚点 tlX −9.196 / tlY 1096.760 / brX 962.271、工作区 500×300）。**设备地址变更**：周末重启后 DHCP 换了租约，现为 `192.168.1.78`（MAC `84-C7-BB-73-BE-98`，与 11-13 记录的 `…BE-E8` 不符，应以 `$I` 实报为准）；原 `192.168.1.130` 只完成 TCP 握手、不回任何数据，已不可用。产物见 `backups/20261113-1855-落定失败保留基准`，构建日志 `logs/build_20261113_1852.log`。 |
+| 11-16 | `1040` 编码器容错与点动提速 | 现场 10:0x 三件事：① `miss 1/3`、`miss 2/3` 两次都保留基准、重新张紧即恢复，分级策略按设计生效，没再被逼着收放带；② Jog X+100 时 TR 出现一次 I2C −102（`failed to read 1 times in the last second`），旧判据 `readFailures != baseline` 立刻按基准丢失处理 → `belt reference voided`，整场又要收放带；③ 静止保位时峰 TR 1.970 / BL 4.653 mm，单看峰值无法区分粘滑极限环与一次性残余。改动见 `7caf43f`：容错 5 次、jog 800、加 `HOLD_TRACE`。**已刷写**：11-16 10:36 OTA 至 `192.168.1.78`，`$I` = `7caf43f-dirty`；`maslow.yaml` 以 `$CD` 导出为底稿只改 `Maslow_Jog_Max_Feed` 500→800 后经 `/files` 上传，`$LocalFS/Show` 回读确认、`[ESP444]RESTART` 后 `$CD` 仍为 800 且 `Extend_Dist` 保持 676.156372。产物见 `backups/Maslow_firmware/20261116-1040-编码器容错与点动提速`（含上传的 maslow.yaml 原件），构建日志 `logs/build_20261116_1023.log`。 |
 
 11-13 `140952` 上机说明（在 `120447` 基础上，可直接照做）：
 
@@ -111,6 +113,8 @@
 | `20261113-140952-拉紧成功INFO日志-firmware.bin` | `bd0fa202f78c7411def9b1b9c2323b2a861444d0580404ee6d6523b2f74dfbf7` |
 | `20261113-143500-保持环突破静摩擦-firmware.bin` | `4b80e69310ac1e0ae276fab96f488565f458d0f40e135c44e1aa494407cb0ccc` |
 | `20261113-1855-落定失败保留基准-firmware.bin` | `2a22a6021b0ea867c923e677fc5e39dbd83444fbbb3656c08bd383ab7c68d0e7` |
+| `20261116-1040-编码器容错与点动提速-firmware.bin` | `602ef3dd3b6dda792895fb9206668cf7f19f60a0c160de61fda6a5f04e4c0b0d` |
+| `20261116-1040-已上传maslow.yaml` | `a27fc65deee4b3063a486e2599a34a3dc884ccf9b037c70aa1665974ef55f1c6` |
 
 以后每次变更记录日期、源码提交、改动目的、产物与 SHA-256、验证结果、部署对象和回退路径。已有实机结果沿用原日志，未完成的验证明确标注。
 
@@ -134,3 +138,15 @@
 - 恢复动作：出现 WARN 后**不必收放带**，清报警（如需）→ 直接点张紧 → 继续点动。出现 `belt reference voided` 才需要完整收带/放带。
 - 回退：刷回 `20261113-143500-保持环突破静摩擦-firmware.bin`（SHA `4b80e693…0ccc`）即回到「一次失败即判废」的旧行为；该镜像不含 16:40 的 `maxDrivePWM=800`，回退会同时退掉张紧采样权限，需一并考虑。
 - 遗留：settle 段走 `MotorUnit::recomputeMotionPID()`，是纯 P + ±1023 限幅，**没有** breakaway assist（assist 只在 `recomputeCalibrationHold()` 里）。这才是「差 2.7 mm 就静坐 4 s」的机理。若机械侧查不出阻力来源，下一步是让 settle 段也能用带 assist 的保持环，而不是继续放宽门槛。
+
+## HOLD_TRACE 与抖动排查（11-16 10:0x，镜像 `1040`）
+
+- 现场读数：张紧后 settle 峰 TR 1.970 mm，下一轮 settle 峰 BL 4.653 mm（都是静止保位阶段），两次都超 2.5 mm 门但按新规则只判 WARN。
+- 现有日志不足以定性：`MOTION_SETTLE` 只给窗口内峰值，「推—停—推」的粘滑极限环与一次性残余下垂在峰值上完全一样。故新增 `HOLD_TRACE`：每次落定成功后 3 秒、4 Hz、共 12 行，
+  `HOLD_TRACE ms=250 err=TL/TR/BL/BR pwm=TL/TR/BL/BR assist=TL/TR/BL/BR`。
+- 判读方法：
+  - `err` 与 `assist` **周期性**爬升→掉零→再爬升（assist 在 0 与 ~380 之间摆动）→ 粘滑极限环，方向是降 assist 上限或加迟滞；
+  - `err` 单调衰减、`assist` 长期为 0 → 一次性残余（运动末尾没跟到位），方向在运动末端，与保持环无关；
+  - `pwm` 撞 ±1023 而 `err` 不动 → 该姿态下力不够，属机械/几何问题。
+- **已试并否掉**：松手阈值 0.25→0.10 mm 且卸载 1200→400 PWM/s。仿真显示卸载变慢会在松手期间多冲 1.4 mm，且迟滞带内留下常驻推力（`assistOutput()==0` 断言失败），已全部撤回。拿到 `HOLD_TRACE` 波形之前不要再调这三个常数。
+- 编码器容错边界：`maxTransientEncoderReadFailures=5` 只吸收零散失误；连续断流仍由 >100 ms 无样本判废，计数跳变仍立即判废，每秒 10% 失效率仍 panic。实测 11-16 那次是「1 次/秒」，属应当被吸收的范围。
