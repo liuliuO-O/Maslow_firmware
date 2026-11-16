@@ -1353,6 +1353,35 @@ void Maslow_::safety_control() {
             tick[i] = true;
         }
 
+        // A belt pinned at full output without moving is jammed, not accelerating:
+        // at 800 mm/min a healthy axis covers 8 mm in 600 ms.  Stop here instead of
+        // waiting for the 15 mm deviation, which on 2026-11-16 10:4x meant ~1.2 s of
+        // stall current (BR -1023 PWM / 1191.9 ADC) pushed into the driver.  The
+        // window restarts whenever the belt actually moves, so acceleration and
+        // slow travel do not trip it.
+        static uint32_t stallSinceMs[4]   = { 0, 0, 0, 0 };
+        static double   stallAnchorPos[4] = { 0, 0, 0, 0 };
+        const double    pwmNow            = axis[i].getMotorPower();
+        if (moving && std::fabs(pwmNow) >= 1000.0) {
+            if (stallSinceMs[i] == 0) {
+                stallSinceMs[i]   = millis();
+                stallAnchorPos[i] = axis[i].getPosition();
+            } else if (millis() - stallSinceMs[i] >= 600 && std::fabs(axis[i].getPosition() - stallAnchorPos[i]) < 0.4) {
+                const double travelled = std::fabs(axis[i].getPosition() - stallAnchorPos[i]);
+                const double length = axis[i].getPosition(), target = axis[i].getTarget();
+                const double current = axis[i].getMotorCurrent();
+                stallSinceMs[i]      = 0;
+                eStop("运动堵转 | 满输出 600 ms 无位移");
+                log_error((sys.state() == State::Jog ? "点动" : "加工") << "停止 | "
+                          << axis_id_to_label(encoderLines[i]).c_str() << " | 满输出 600 ms 仅位移 " << travelled
+                          << " mm，PWM " << pwmNow << "，电流 " << current << " ADC，实测 " << length << " / 目标 "
+                          << target << " mm，请先查该轴卷轴与带路径");
+                return;
+            }
+        } else {
+            stallSinceMs[i] = 0;
+        }
+
         //If the motor has a position error greater than 15mm and we are running a file or jogging
         const double errorMm = axis[i].getPositionError();
         if (moving && std::fabs(errorMm) > 15.0) {

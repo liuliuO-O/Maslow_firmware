@@ -1789,7 +1789,7 @@ bool Calibration::takeSlackFunc() {
         for (int arm = _TL; arm < ARM_COUNT; ++arm)
             latestMax = std::max(latestMax, std::fabs(raw[arm] - predict(arm, fit.x, fit.y)));
     }
-    log_debug("RESTORE fit converged=" << fit.converged << " x=" << fit.x << " y=" << fit.y
+    log_info("RESTORE fit converged=" << fit.converged << " x=" << fit.x << " y=" << fit.y
              << " rms_mm=" << fit.rms << " max_mm=" << fit.maxResidual << " latest_max_mm=" << latestMax
              << " repeatability_mm=" << repeatability.span << " limit_mm=" << applyTensionMaxResidualMm);
     if (!fit.converged) return failApplyTension("four-belt position fit did not converge", false);
