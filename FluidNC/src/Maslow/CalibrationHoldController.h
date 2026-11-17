@@ -86,7 +86,7 @@ public:
         return clamp(effort * (948.0 / 1023.0) + boost, -limit, limit);
     }
     bool update(uint32_t now, double position, double target) {
-        return update(now, position, target, Profile{});
+        return update(now, position, target, holdProfile);
     }
     bool update(uint32_t now, double position, double target, const Profile& profile) {
         if (!std::isfinite(position) || !std::isfinite(target)) { reset(); return false; }
