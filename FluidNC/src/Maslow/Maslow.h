@@ -199,8 +199,22 @@ public:
     // diagonals.  Deciding between "sampling-rate limit cycle" and "stick-slip
     // friction" needs the actual loop rate and a per-axis waveform, so both are
     // measurable on the machine instead of guessed from source.
-    void setMotionTrace(bool enabled);
+    // Trace rate limits.  The control loop samples the encoders at 250 Hz
+    // (Maslow.cpp encoderReadPeriodUs = 1000000/250), so a frame rate above that
+    // would print the same PWM twice and add nothing but console load.
+    static constexpr uint16_t TRACE_MIN_RATE_HZ   = 5;
+    static constexpr uint16_t TRACE_MAX_RATE_HZ   = 250;
+    static constexpr uint16_t TRACE_RATE_LEGACY_HZ = 10;  // $MTRACE=1, unchanged
+    static constexpr uint16_t TRACE_FRAMES_LEGACY  = 200; // $MTRACE=1, unchanged
+    static constexpr uint16_t TRACE_FRAMES_DENSE   = 400; // any explicit rate
+
+    void setMotionTrace(bool enabled,
+                        uint16_t rateHz   = TRACE_RATE_LEGACY_HZ,
+                        uint16_t frameCap = TRACE_FRAMES_LEGACY);
     bool motionTraceEnabled() const { return motionTraceOn; }
+    // Actual configured values, echoed by $MTRACE with no argument.
+    uint16_t motionTraceRateHz() const { return traceRateHz; }
+    uint16_t motionTraceFrameCap() const { return traceFrameCap; }
     // Measured over the last completed 1 s window.
     uint32_t measuredUpdateHz() const { return loopHz; }
     uint32_t measuredEncoderHz() const { return encoderHz; }
@@ -214,6 +228,20 @@ private:
     uint16_t motionTraceFrames = 0;
     double   motionTraceLastLength[ARM_COUNT] = {};
     uint32_t motionTraceLastMs = 0;
+    uint16_t traceRateHz       = TRACE_RATE_LEGACY_HZ;
+    uint16_t traceFrameCap     = TRACE_FRAMES_LEGACY;
+    uint16_t tracePeriodMs     = 100;
+    // 2026-11-17 21:40: a 250 Hz dither sampled at 10 Hz aliases into a fake
+    // 0.1-1 Hz wave, so the err/pwm columns of a slow trace cannot even prove
+    // that the drive is dithering.  These accumulators are updated on every
+    // loop pass and printed once per frame; rev/window_s is a lower bound on the
+    // per-axis dither frequency and aliasing cannot hide it.
+    int8_t   tracePwmSign[ARM_COUNT]  = {};  // last non-zero PWM sign (-1/0/+1)
+    uint16_t traceRev[ARM_COUNT]      = {};  // PWM sign changes across 0, this window
+    double   traceErrMin[ARM_COUNT]   = {};  // per-axis position error extremes
+    double   traceErrMax[ARM_COUNT]   = {};
+    double   tracePwmPeak[ARM_COUNT]  = {};  // max |PWM| this window
+    bool     traceWindowFresh         = true;
     // D0 counters: update() calls and encoder read passes per second.
     uint32_t loopCount = 0, loopWindowStart = 0, loopHz = 0;
     uint32_t encoderSampleCount = 0, encoderWindowStart = 0, encoderHz = 0;
@@ -221,6 +249,8 @@ private:
     bool     motionRunning = false;
     uint32_t motionStartMs = 0, motionDurationMs = 0;
     void     serviceMotionTrace(uint32_t now);
+    void     accumulateMotionTraceWindow();
+    void     resetMotionTraceWindow();
     void     updateLoopRates(uint32_t now);
 
     //Used to keep track of how often the PID controller is updated

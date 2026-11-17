@@ -24,6 +24,7 @@ class MotionTuneTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         header = (ROOT / 'FluidNC/src/Maslow/MotorUnit.h').read_text(encoding='utf-8-sig')
+        machine_header = (ROOT / 'FluidNC/src/Maslow/Maslow.h').read_text(encoding='utf-8-sig')
         source = (ROOT / 'FluidNC/src/Maslow/MotorUnit.cpp').read_text(encoding='utf-8-sig')
         settings = (ROOT / 'FluidNC/src/ProcessSettings.cpp').read_text(encoding='utf-8-sig')
         machine = (ROOT / 'FluidNC/src/Maslow/Maslow.cpp').read_text(encoding='utf-8-sig')
@@ -37,6 +38,14 @@ class MotionTuneTest(unittest.TestCase):
             extract_function(header, 'inline MotionTuneParse parseMotionTune('),
         ))
         motion = extract_function(source, 'bool MotorUnit::recomputeMotionPID(')
+        # The $MTRACE window accumulators are new logic (a sign-flip counter that
+        # has to survive 250 Hz sampling and frame boundaries), so they are
+        # compiled and driven here instead of only being grepped as text.
+        window = '\n'.join((
+            extract_function(machine, 'void Maslow_::resetMotionTraceWindow('),
+            extract_function(machine, 'void Maslow_::accumulateMotionTraceWindow('),
+        ))
+        window_decls = WINDOW_MOCK + '\n' + window + '\nMaslow_ windowProbe;\n'
 
         cls.temp = tempfile.TemporaryDirectory(prefix='maslow-motion-tune-')
         cls.addClassCleanup(cls.temp.cleanup)
@@ -44,13 +53,15 @@ class MotionTuneTest(unittest.TestCase):
         cpp = folder / 'tune.cpp'
         cls.binary = folder / ('tune.exe' if os.name == 'nt' else 'tune')
         cpp.write_text(
-            HARNESS.replace('TUNE_DECLS', decls).replace('MOTION_BODY', motion),
+            HARNESS.replace('TUNE_DECLS', decls).replace('MOTION_BODY', motion)
+                   .replace('WINDOW_DECLS', window_decls),
             encoding='utf-8')
         subprocess.run(compiler_command(ROOT) + ['-std=c++17', '-O0',
             '-I', str(ROOT / 'FluidNC/src/Maslow'), str(cpp), '-o', str(cls.binary)], check=True)
 
         cls.settings = settings
         cls.machine = machine
+        cls.HEADER = machine_header
 
     def test_default_loop_is_bit_identical_to_the_previous_build(self):
         # The C++ harness asserts this itself; running the binary is the check.
@@ -64,9 +75,11 @@ class MotionTuneTest(unittest.TestCase):
         self.assertIn('motionCommandNeedsIdle("MTUNE")', self.settings)
         self.assertIn('motionCommandNeedsIdle("MJOG")', self.settings)
         # Ranges documented in the handler (reject, never half-apply).
-        for bound in ('kp 范围 0~1000', 'kd 范围 0~200', 'deadband 范围 0~2',
+        for bound in ('kp 范围 20~1000', 'kd 范围 0~200', 'deadband 范围 0~2',
                       'slew 范围 0~20000', '$MJOG 范围 100~4000'):
             self.assertIn(bound, self.settings)
+        # kp=0 must be refused with a reason, not silently accepted.
+        self.assertIn('会完全不出力', self.settings)
         # The old banner promised "motion-trace-r1" with no implementation behind
         # it.  It must now name the real command.
         self.assertNotIn('motion-trace-r1', self.machine)
@@ -74,6 +87,47 @@ class MotionTuneTest(unittest.TestCase):
         self.assertIn('serviceMotionTrace', self.machine)
         self.assertIn('MOTION_STATS', self.machine)
         self.assertIn('MOTION_TRACE ms=', self.machine)
+        # 2026-11-17: a 10 Hz frame rate aliases the 250 Hz loop, so each frame now
+        # carries windows statistics accumulated at loop rate, and the frame rate
+        # is configurable.
+        for windowed in ('rev=', 'errmin=', 'errmax=', 'pwmmax=', 'win_ms='):
+            self.assertIn(windowed, self.machine)
+        self.assertIn('accumulateMotionTraceWindow', self.machine)
+        self.assertIn('resetMotionTraceWindow', self.machine)
+        # $MTRACE=<hz>: 5..250, plus "max"; the echo names rate and frame cap.
+        for name, value in (('TRACE_MIN_RATE_HZ', 5), ('TRACE_MAX_RATE_HZ', 250),
+                            ('TRACE_FRAMES_DENSE', 400), ('TRACE_FRAMES_LEGACY', 200)):
+            self.assertRegex(self.HEADER, name + r'\s*=\s*' + str(value) + r'\b')
+        self.assertIn('rate=', self.settings)
+        self.assertIn('frames=', self.settings)
+        self.assertIn('$MTRACE 采样率范围 5~250', self.settings)
+        self.assertIn('"max"', self.settings)
+
+
+WINDOW_MOCK = r'''
+// Minimal stand-in for Maslow_ so the real window-accumulator bodies can be
+// compiled: only the members those two functions touch are declared, with the
+// same names and types as Maslow.h.
+enum { _TL = 0, _TR = 1, _BL = 2, _BR = 3, ARM_COUNT = 4 };
+
+struct Axis {
+    double err = 0.0, pwm = 0.0;
+    double getPositionError() const { return err; }
+    double getMotorPower() const { return pwm; }
+};
+
+struct Maslow_ {
+    Axis     axis[ARM_COUNT];
+    int8_t   tracePwmSign[ARM_COUNT]  = {};
+    uint16_t traceRev[ARM_COUNT]      = {};
+    double   traceErrMin[ARM_COUNT]   = {};
+    double   traceErrMax[ARM_COUNT]   = {};
+    double   tracePwmPeak[ARM_COUNT]  = {};
+    bool     traceWindowFresh         = true;
+    void     accumulateMotionTraceWindow();
+    void     resetMotionTraceWindow();
+};
+'''
 
 
 HARNESS = r'''
@@ -126,6 +180,8 @@ public:
 };
 
 MOTION_BODY
+
+WINDOW_DECLS
 
 // The pre-change computation, copied verbatim from the build that shipped as
 // 114fc7a (MiniPID P-only output -> driveForEffort with the +75 term).
@@ -316,6 +372,10 @@ int main() {
         // Out of range, one field at a time.
         assert(parseMotionTune("1001,0,0,0", t) == MotionTuneParse::KpRange);
         assert(parseMotionTune("-1,0,0,0", t) == MotionTuneParse::KpRange);
+        // kp=0 (and anything under 20) is refused: no force, no message, and the
+        // operator sees a jog that silently does nothing.  2026-11-17 review.
+        assert(parseMotionTune("0,0,0,0", t) == MotionTuneParse::KpRange);
+        assert(parseMotionTune("19.9,0,0,0", t) == MotionTuneParse::KpRange);
         assert(parseMotionTune("300,201,0,0", t) == MotionTuneParse::KdRange);
         assert(parseMotionTune("300,0,2.1,0", t) == MotionTuneParse::DeadbandRange);
         assert(parseMotionTune("300,0,0,20001", t) == MotionTuneParse::SlewRange);
@@ -332,8 +392,9 @@ int main() {
         assert(parseMotionTune("boost,2", t) == MotionTuneParse::BadFormat);
         assert(parseMotionTune("default", t) == MotionTuneParse::Ok);
         assert(t.isDefault());
-        // Boundaries are inclusive.
-        assert(parseMotionTune("0,0,0,0", t) == MotionTuneParse::Ok && t.kp == 0.0);
+        // Boundaries are inclusive.  kp=20 is the lowest accepted gain; kd/slew
+        // may still be 0, since those only remove damping/ramping, not force.
+        assert(parseMotionTune("20,0,0,0", t) == MotionTuneParse::Ok && t.kp == 20.0);
         assert(parseMotionTune("1000,200,2,20000", t) == MotionTuneParse::Ok);
         assert(parseMotionTune("300,0,0,0,2000", t) == MotionTuneParse::Ok);
         // The 4-field form sets exactly those four: the reserved kff keeps its
@@ -342,7 +403,59 @@ int main() {
         assert(parseMotionTune("default", t) == MotionTuneParse::Ok && t.isDefault());
     }
 
+    // (10) MOTION_TRACE window statistics: rev counts PWM sign changes across
+    //      zero (the aliasing-proof dither measure), errmin/errmax keep the
+    //      extremes reached inside the frame, pwmmax the peak output.
+    {
+        windowProbe.resetMotionTraceWindow();
+        assert(windowProbe.traceWindowFresh);
+        for (int arm = 0; arm < 4; ++arm) assert(windowProbe.traceRev[arm] == 0);
+
+        // PWM 0 -> 0: no invented flip, and the first pass seeds the extremes.
+        windowProbe.axis[0].pwm = 0;
+        windowProbe.axis[0].err = 1.5;
+        windowProbe.accumulateMotionTraceWindow();
+        assert(!windowProbe.traceWindowFresh);
+        assert(windowProbe.traceRev[0] == 0);
+        assert(windowProbe.traceErrMin[0] == 1.5 && windowProbe.traceErrMax[0] == 1.5);
+
+        // First non-zero output after the reset must not count as a flip.
+        windowProbe.axis[0].pwm = 800;
+        windowProbe.axis[0].err = 2.5;
+        windowProbe.accumulateMotionTraceWindow();
+        assert(windowProbe.traceRev[0] == 0);
+        assert(windowProbe.traceErrMax[0] == 2.5 && windowProbe.traceErrMin[0] == 1.5);
+        assert(windowProbe.tracePwmPeak[0] == 800.0);
+
+        // +800 -> -800 is one flip; a zero sample in between must not add another.
+        windowProbe.axis[0].pwm = -800;
+        windowProbe.axis[0].err = -0.75;
+        windowProbe.accumulateMotionTraceWindow();
+        assert(windowProbe.traceRev[0] == 1);
+        assert(windowProbe.traceErrMin[0] == -0.75);
+        assert(windowProbe.tracePwmPeak[0] == 800.0);
+        windowProbe.axis[0].pwm = 0;
+        windowProbe.accumulateMotionTraceWindow();
+        assert(windowProbe.traceRev[0] == 1);
+        windowProbe.axis[0].pwm = 600;
+        windowProbe.accumulateMotionTraceWindow();
+        assert(windowProbe.traceRev[0] == 2);
+
+        // Axes are independent: only axis 0 was driven above.
+        for (int arm = 1; arm < 4; ++arm) assert(windowProbe.traceRev[arm] == 0);
+
+        // resetMotionTraceWindow() seeds the sign from the live output, so a
+        // frame boundary in the middle of a dither cannot fabricate a flip.
+        windowProbe.resetMotionTraceWindow();
+        assert(windowProbe.tracePwmSign[0] == 1);
+        assert(windowProbe.traceWindowFresh);
+        windowProbe.axis[0].pwm = 700;
+        windowProbe.accumulateMotionTraceWindow();
+        assert(windowProbe.traceRev[0] == 0);
+    }
+
     std::printf("PASS motion loop defaults, kp/kd/deadband/slew/boost and $MTUNE=default\n");
+    std::printf("PASS MOTION_TRACE window statistics (rev/errmin/errmax/pwmmax)\n");
     return 0;
 }
 '''

@@ -139,8 +139,8 @@ void Maslow_::begin(void (*sys_rt)()) {
         // 2026-11-17: the old banner promised "motion-trace" that did not exist.
         // The trace is implemented now, so say how to turn it on and what the
         // current runtime tuning is, instead of advertising a non-existent build.
-        log_info("现场诊断 | $MTRACE=1 抖动波形(默认关,10Hz,200帧) | $MTUNE 查看/调 kp,kd,deadband,slew[,kff]"
-                 " | $MJOG=<mm_min> 点动上限 | 三条命令均不持久化");
+        log_info("现场诊断 | $MTRACE=1 抖动波形(默认关,10Hz,200帧) | $MTRACE=<5~250> 或 max 提采样率(400帧)"
+                 " | $MTUNE 查看/调 kp,kd,deadband,slew[,kff] | $MJOG=<mm_min> 点动上限 | 三条命令均不持久化");
         log_info("Maslow_Retract_Current_Threshold: " << calibration.retractCurrentThreshold);
     }
 }
@@ -300,6 +300,7 @@ void Maslow_::update() {
             motionTraceNext   = motionStartMs;
             motionTraceFrames = 0;
             motionTraceLastMs = 0;
+            resetMotionTraceWindow();
         } else if (motionRunning && motionState != State::Jog && motionState != State::Cycle) {
             motionRunning    = false;
             motionDurationMs = static_cast<uint32_t>(millis()) - motionStartMs;
@@ -362,6 +363,10 @@ void Maslow_::update() {
                 }
             }
             // $MTRACE waveform: only while a jog/cut is actually running.
+            // The window is accumulated on every loop pass and printed once per
+            // frame; rev/errmin/errmax/pwmmax therefore describe the interval
+            // since the previous frame instead of one aliased instant.
+            if (motionTraceOn) accumulateMotionTraceWindow();
             serviceMotionTrace(static_cast<uint32_t>(millis()));
         }
         //--------Homing routines
@@ -549,15 +554,79 @@ void Maslow_::updateLoopRates(uint32_t now) {
     }
 }
 
-void Maslow_::setMotionTrace(bool enabled) {
+void Maslow_::setMotionTrace(bool enabled, uint16_t rateHz, uint16_t frameCap) {
     motionTraceOn     = enabled;
     motionTraceFrames = 0;
-    log_info("MOTION_TRACE " << (enabled ? "on" : "off") << " (8-10 Hz while jogging, 200 frames max, not persisted)");
+    if (!enabled) {
+        log_info("MOTION_TRACE off (rate=" << traceRateHz << "Hz frames=" << traceFrameCap << ", not persisted)");
+        return;
+    }
+    // Clamp rather than reject here: the command handler already validated the
+    // value, this only guards an internal caller against a nonsensical rate.
+    traceRateHz = rateHz < TRACE_MIN_RATE_HZ ? TRACE_MIN_RATE_HZ
+                  : rateHz > TRACE_MAX_RATE_HZ ? TRACE_MAX_RATE_HZ
+                                               : rateHz;
+    traceFrameCap = frameCap < 1 ? 1 : (frameCap > 2000 ? 2000 : frameCap);
+    // 250 Hz -> 4 ms, 50 Hz -> 20 ms, 10 Hz -> 100 ms.
+    tracePeriodMs = static_cast<uint16_t>((1000 + traceRateHz / 2) / traceRateHz);
+    if (tracePeriodMs < 1) tracePeriodMs = 1;
+    resetMotionTraceWindow();
+    // The echo has to show the current rate and frame cap, otherwise the operator
+    // cannot tell a 10 Hz capture from a 250 Hz one in a pasted log.
+    log_info("MOTION_TRACE on rate=" << traceRateHz << "Hz frames=" << traceFrameCap
+                                     << " (not persisted, $MTRACE=0 stops)");
+}
+
+// Reset the per-frame window accumulators.  Called when a trace starts, and by
+// serviceMotionTrace() right after a frame has been printed.
+void Maslow_::resetMotionTraceWindow() {
+    traceWindowFresh = true;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        const double pwm = axis[arm].getMotorPower();
+        // Seed the sign with the current output so the very first pass does not
+        // invent a flip that never happened.
+        tracePwmSign[arm]  = pwm > 0.0 ? 1 : (pwm < 0.0 ? -1 : 0);
+        traceRev[arm]      = 0;
+        traceErrMin[arm]   = 0.0;
+        traceErrMax[arm]   = 0.0;
+        tracePwmPeak[arm]  = 0.0;
+    }
+}
+
+// One pass of the loop.  Cheap on purpose (4 axes, a few compares) so it can run
+// at the full loop rate: that is the only way to count dither cycles that the
+// frame rate would otherwise alias away.
+void Maslow_::accumulateMotionTraceWindow() {
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        const double err = axis[arm].getPositionError();
+        const double pwm = axis[arm].getMotorPower();
+
+        if (traceWindowFresh) {
+            traceErrMin[arm] = err;
+            traceErrMax[arm] = err;
+        } else {
+            if (err < traceErrMin[arm]) traceErrMin[arm] = err;
+            if (err > traceErrMax[arm]) traceErrMax[arm] = err;
+        }
+
+        const double magnitude = std::fabs(pwm);
+        if (magnitude > tracePwmPeak[arm]) tracePwmPeak[arm] = magnitude;
+
+        // Count zero crossings of the commanded PWM.  Zeros are ignored so a
+        // single 0 PWM sample between +1023 and -1023 is still one flip, and a
+        // long 0 stretch (motor released) does not inflate the count.
+        const int8_t sign = pwm > 0.0 ? 1 : (pwm < 0.0 ? -1 : 0);
+        if (sign != 0) {
+            if (tracePwmSign[arm] != 0 && sign != tracePwmSign[arm] && traceRev[arm] < 0xFFFF) ++traceRev[arm];
+            tracePwmSign[arm] = sign;
+        }
+    }
+    traceWindowFresh = false;
 }
 
 void Maslow_::logMotionStats(const char* tag) const {
     log_info("MOTION_STATS tag=" << tag << " hz_update=" << loopHz << " hz_enc=" << encoderHz
-             << " jog_ms=" << motionDurationMs);
+                                 << " jog_ms=" << motionDurationMs);
 }
 
 // Per-axis waveform during motion.  The point is to tell a limit cycle from
@@ -565,22 +634,32 @@ void Maslow_::logMotionStats(const char* tag) const {
 // fixed period, stick-slip ramps and releases, and a pure following lag shows a
 // steady err while v follows the command.  xy comes from the two top belts, so a
 // Y-only jog that drifts in X is visible directly on the trace.
+//
+// The instantaneous columns alias a 250 Hz dither at any sane frame rate, so each
+// frame also carries the statistics accumulated over the frame interval:
+//   rev=    PWM sign changes across 0 per axis (rev / win_s = dither Hz, a lower
+//           bound: a single sample at 250 Hz can only see one flip per 4 ms)
+//   errmin=/errmax=  the error extremes actually reached inside the interval, so
+//           a swing that happens between two frames is still visible
+//   pwmmax= the peak output inside the interval
 void Maslow_::serviceMotionTrace(uint32_t now) {
     if (!motionTraceOn) return;
     if (now < motionTraceNext) return;
-    if (motionTraceFrames >= 200) {
+    if (motionTraceFrames >= traceFrameCap) {
         // Bounded so a long job cannot flood the console.
-        if (motionTraceFrames == 200) {
+        if (motionTraceFrames == traceFrameCap) {
             ++motionTraceFrames;
-            log_info("MOTION_TRACE stopped at 200 frames, send $MTRACE=1 again to resume");
+            log_info("MOTION_TRACE stopped at " << traceFrameCap << " frames (rate=" << traceRateHz
+                                                << "Hz), send $MTRACE=" << traceRateHz << " (or 1 for the legacy 10Hz)"
+                                                << " again to resume");
         }
         return;
     }
-    const uint32_t period = 100;  // 10 Hz
-    motionTraceNext = now + period;
+    motionTraceNext = now + tracePeriodMs;
 
-    const double dt   = motionTraceLastMs ? static_cast<double>(now - motionTraceLastMs) / 1000.0 : 0.0;
-    double       vTL = 0, vTR = 0, vBL = 0, vBR = 0;
+    const uint32_t windowMs = motionTraceLastMs ? now - motionTraceLastMs : 0;
+    const double   dt       = windowMs ? static_cast<double>(windowMs) / 1000.0 : 0.0;
+    double         vTL = 0, vTR = 0, vBL = 0, vBR = 0;
     if (dt > 0.001) {
         vTL = (axis[_TL].getPosition() - motionTraceLastLength[_TL]) / dt;
         vTR = (axis[_TR].getPosition() - motionTraceLastLength[_TR]) / dt;
@@ -594,13 +673,25 @@ void Maslow_::serviceMotionTrace(uint32_t now) {
     float x = 0, y = 0;
     const bool xyOk = calibration.computeXYfromLengths(axis[_TL].getPosition(), axis[_TR].getPosition(), x, y);
 
+    // Snapshot the window before resetting it, so the printed numbers belong to
+    // the interval that just ended.
+    const double winErrMin[ARM_COUNT]  = { traceErrMin[_TL], traceErrMin[_TR], traceErrMin[_BL], traceErrMin[_BR] };
+    const double winErrMax[ARM_COUNT]  = { traceErrMax[_TL], traceErrMax[_TR], traceErrMax[_BL], traceErrMax[_BR] };
+    const double winPwmPeak[ARM_COUNT] = { tracePwmPeak[_TL], tracePwmPeak[_TR], tracePwmPeak[_BL], tracePwmPeak[_BR] };
+    const uint16_t winRev[ARM_COUNT]   = { traceRev[_TL], traceRev[_TR], traceRev[_BL], traceRev[_BR] };
+    resetMotionTraceWindow();
+
     log_info("MOTION_TRACE ms=" << static_cast<unsigned>(now - motionTraceStart) << " n=" << motionTraceFrames << " err="
              << axis[_TL].getPositionError() << '/' << axis[_TR].getPositionError() << '/' << axis[_BL].getPositionError()
              << '/' << axis[_BR].getPositionError() << " pwm=" << axis[_TL].getMotorPower() << '/' << axis[_TR].getMotorPower()
              << '/' << axis[_BL].getMotorPower() << '/' << axis[_BR].getMotorPower() << " adc=" << axis[_TL].getMotorCurrent()
              << '/' << axis[_TR].getMotorCurrent() << '/' << axis[_BL].getMotorCurrent() << '/' << axis[_BR].getMotorCurrent()
              << " v=" << vTL << '/' << vTR << '/' << vBL << '/' << vBR << " xy=" << (xyOk ? x : 0.0) << '/'
-             << (xyOk ? y : 0.0));
+             << (xyOk ? y : 0.0) << " rev=" << winRev[_TL] << '/' << winRev[_TR] << '/' << winRev[_BL] << '/'
+             << winRev[_BR] << " errmin=" << winErrMin[_TL] << '/' << winErrMin[_TR] << '/' << winErrMin[_BL] << '/'
+             << winErrMin[_BR] << " errmax=" << winErrMax[_TL] << '/' << winErrMax[_TR] << '/' << winErrMax[_BL] << '/'
+             << winErrMax[_BR] << " pwmmax=" << winPwmPeak[_TL] << '/' << winPwmPeak[_TR] << '/' << winPwmPeak[_BL] << '/'
+             << winPwmPeak[_BR] << " win_ms=" << windowMs);
 }
 
 //------------

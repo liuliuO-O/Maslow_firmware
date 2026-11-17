@@ -116,7 +116,11 @@ inline MotionTuneParse parseMotionTune(const char* value, MotionTune& target) {
         || (count == 5 && !number(tokens[4], kff))) {
         return MotionTuneParse::BadFormat;
     }
-    if (kp < 0.0 || kp > 1000.0) return MotionTuneParse::KpRange;
+    // kp >= 20: a zero or near-zero gain produces no motor force at all while the
+    // axis keeps reporting a position error, i.e. "the jog does nothing and says
+    // nothing".  Anything that means "stop driving" is $ESTOP / $MDI, not a gain.
+    // 2026-11-17 team-lead review of ce082d5.
+    if (kp < 20.0 || kp > 1000.0) return MotionTuneParse::KpRange;
     if (kd < 0.0 || kd > 200.0) return MotionTuneParse::KdRange;
     if (deadband < 0.0 || deadband > 2.0) return MotionTuneParse::DeadbandRange;
     if (slew < 0.0 || slew > 20000.0) return MotionTuneParse::SlewRange;

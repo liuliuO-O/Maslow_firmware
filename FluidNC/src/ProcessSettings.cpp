@@ -1119,7 +1119,10 @@ static Error maslow_mtune(const char* value, WebUI::AuthenticationLevel auth_lev
             log_info("提示：$MTRACE=1 后点动一次，对比改动前后的 err/pwm 波形");
             return Error::Ok;
         case MotionTuneParse::KpRange:
-            log_error("$MTUNE kp 范围 0~1000（默认 300）");
+            // kp=0 would keep the axis silent: error present, zero force, no
+            // message - exactly the failure mode the 2026-11-17 session wasted an
+            // hour on.  Refuse it and name the right command for "stop driving".
+            log_error("$MTUNE kp 范围 20~1000（默认 300）；kp<20 会完全不出力，如需停用请用 $ESTOP/$MDI");
             break;
         case MotionTuneParse::KdRange:
             log_error("$MTUNE kd 范围 0~200 PWM/(mm/s)（默认 0）");
@@ -1164,17 +1167,44 @@ static Error maslow_mjog(const char* value, WebUI::AuthenticationLevel auth_leve
     return Error::Ok;
 }
 
+/*
+  $MTRACE=<hz> exists because the 10 Hz frame rate aliases the 250 Hz control loop:
+  a 250 Hz dither sampled at 10 Hz looks like a slow 0.1-1 Hz wave, so the operator
+  cannot tell a real slow oscillation from a sampling artefact.  Raising the frame
+  rate (and reading the per-frame rev= counter at any rate) removes that ambiguity.
+  Limits: 5..250 Hz, because the encoder-paced loop itself runs at 250 Hz.
+*/
 static Error maslow_mtrace(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (!value || !*value) {
-        log_info("MTRACE=" << (Maslow.motionTraceEnabled() ? 1 : 0));
+        log_info("MTRACE=" << (Maslow.motionTraceEnabled() ? 1 : 0) << " rate=" << Maslow.motionTraceRateHz()
+                           << "Hz frames=" << Maslow.motionTraceFrameCap() << " | 用法 $MTRACE=1|0|<5~250>|max");
         return Error::Ok;
     }
     // Logging only, so this is allowed in any state.
-    if (strcmp(value, "1") != 0 && strcmp(value, "0") != 0) {
-        log_error("用法 $MTRACE=1 开启 / $MTRACE=0 关闭，无参数回显");
+    if (strcmp(value, "0") == 0) {
+        Maslow.setMotionTrace(false);
+        return Error::Ok;
+    }
+    if (strcmp(value, "1") == 0) {
+        // Historical behaviour, byte-identical to ce082d5: 10 Hz, 200 frames.
+        Maslow.setMotionTrace(true, Maslow_::TRACE_RATE_LEGACY_HZ, Maslow_::TRACE_FRAMES_LEGACY);
+        return Error::Ok;
+    }
+    double requested = 0.0;
+    if (strcmp(value, "max") == 0) {
+        requested = static_cast<double>(Maslow_::TRACE_MAX_RATE_HZ);
+    } else if (!parseDouble(value, requested)) {
+        log_error("用法 $MTRACE=1 开启(10Hz,200帧) / $MTRACE=<5~250> 指定采样率(400帧) / $MTRACE=max / $MTRACE=0 关闭");
         return Error::BadNumberFormat;
     }
-    Maslow.setMotionTrace(strcmp(value, "1") == 0);
+    if (requested < static_cast<double>(Maslow_::TRACE_MIN_RATE_HZ)
+        || requested > static_cast<double>(Maslow_::TRACE_MAX_RATE_HZ)) {
+        // Rejected without touching the current setting: a typo must not silently
+        // stop an experiment that is already running.
+        log_error("$MTRACE 采样率范围 5~250 Hz（当前 " << Maslow.motionTraceRateHz() << "Hz，环频上限 250Hz）");
+        return Error::BadNumberFormat;
+    }
+    Maslow.setMotionTrace(true, static_cast<uint16_t>(requested + 0.5), Maslow_::TRACE_FRAMES_DENSE);
     return Error::Ok;
 }
 
