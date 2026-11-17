@@ -81,9 +81,14 @@ public:
 
     // Fade the old 75-PWM static-friction boost through zero. This is odd and
     // continuous, unlike adding +/-75 for arbitrarily small signed commands.
-    static double driveForEffort(double effort, double limit = maxDrivePWM) {
-        const double boost = 75.0 * clamp(effort / 150.0, -1.0, 1.0);
-        return clamp(effort * (948.0 / 1023.0) + boost, -limit, limit);
+    // The boost is switchable because 2026-11-17 13:35 (real machine, after
+    // 114fc7a) reported whole-machine vibration: near zero effort the boost
+    // multiplies the effective gain by ~1.5x, which is a classic limit-cycle
+    // source, and the field needs to isolate it without a rebuild.  Callers that
+    // do not pass `boost` keep the historical +75 term bit for bit.
+    static double driveForEffort(double effort, double limit = maxDrivePWM, bool boost = true) {
+        const double boostPwm = clamp(effort / 150.0, -1.0, 1.0) * 75.0;
+        return clamp(effort * (948.0 / 1023.0) + (boost ? boostPwm : 0.0), -limit, limit);
     }
     bool update(uint32_t now, double position, double target) {
         return update(now, position, target, holdProfile);

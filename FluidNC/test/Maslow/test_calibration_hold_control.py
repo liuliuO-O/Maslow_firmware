@@ -203,24 +203,33 @@ int main(){
 
     def test_motor_hold_uses_fresh_feedback_and_resets_on_stop(self):
         source=(ROOT/'FluidNC/src/Maslow/MotorUnit.cpp').read_text(encoding='utf-8-sig')
+        header=(ROOT/'FluidNC/src/Maslow/MotorUnit.h').read_text(encoding='utf-8-sig')
+        # $MTUNE lives in MotorUnit.h, which this harness cannot include (it pulls
+        # Arduino.h), so the real struct is extracted rather than mirrored.
+        tune_struct=extract_function(header,'struct MotionTune {')+';'
         production='\n'.join(extract_function(source, sig) for sig in (
             'bool MotorUnit::recomputeCalibrationHold(', 'void MotorUnit::stop(',
             'double MotorUnit::recomputePID(', 'bool MotorUnit::recomputeMotionPID(', 'void MotorUnit::resetPID(',
             'bool MotorUnit::recomputeSettlePID(', 'void MotorUnit::resetSettleHold('))
         self.run_cpp(r"""
 #include "CalibrationHoldController.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 uint32_t clockMs=0;unsigned long millis(){return clockMs;}
+TUNE_STRUCT
+MotionTune motionTune;
 struct Driver {long pwm=0;void stop(){pwm=0;}void runAtPWM(long p){pwm=p;}void runAtPWMDirect(long p){pwm=p;}};
-struct PID {double getOutput(double p,double t){return (t-p)*300;}void reset(){}};
+struct PID {double getOutput(double p,double t){return std::clamp(300.0*(t-p),-1023.0,1023.0);}void reset(){}};
 class MotorUnit {
 public:
  Driver motor;PID positionPID;MaslowCalibrationHold::Controller calibrationHold;
  MaslowCalibrationHold::Controller settleHold;
  uint32_t encoderSampleSequence=1,encoderSampleMillis=0,calibrationHoldSequence=0,motionPIDSequence=0;
  uint32_t settleHoldSequence=0;
+ bool motionSampleValid=false;uint32_t motionSampleMillis=0;
+ double motionSamplePosition=0,motionSampleSetpoint=0,motionVelocity=0,motionSetpointVelocity=0;
  double actual=-1,setpoint=0,_commandPWM=0;
  double getPosition(){return actual;}
  bool hasFreshEncoderFeedback(uint32_t now) const { return encoderSampleSequence && now-encoderSampleMillis<=100; }
@@ -268,7 +277,7 @@ int main(){
  clockMs+=4;a.encoderSampleMillis=clockMs;++a.encoderSampleSequence;
  assert(a.recomputeSettlePID() && a.motor.pwm==0);  // reset drops the standing push
 }
-""".replace('PRODUCTION',production))
+""".replace('PRODUCTION',production).replace('TUNE_STRUCT',tune_struct))
 
     def test_capture_guard_recognizes_firmware_sampling_stop(self):
         path=ROOT/'.pio/diagnostics/calibration_capture_guard.py'

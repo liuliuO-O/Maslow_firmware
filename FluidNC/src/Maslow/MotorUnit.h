@@ -9,6 +9,126 @@
 #include "Wire.h"
 #include "AS5600.h"
 #include "CalibrationHoldController.h"
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+/*!
+ * Runtime tuning for the motion (jog/cut) position loop, $MTUNE.
+ *
+ * The defaults reproduce the historical loop exactly: kp=300 with MiniPID's
+ * P-only path, no damping, no deadband, no slew limit and the +75 static-friction
+ * boost enabled.  While every field is at its default,
+ * MotorUnit::recomputeMotionPID() executes the original computation verbatim, so
+ * flashing this firmware and never sending $MTUNE behaves identically to the
+ * previous build (see test_motion_tune.py).  Nothing here is persisted: a reboot
+ * returns to these defaults.
+ */
+struct MotionTune {
+    double kp = 300.0;
+    double kd = 0.0;    // PWM per mm/s, damping on the measured belt speed
+    double deadbandMm = 0.0;
+    double slewPwmPerSecond = 0.0;  // 0 = unlimited
+    // Reserved feed-forward gain (PWM per mm/s of commanded belt speed).  Off by
+    // default: the 2026-11-17 field report has to be measured with $MTRACE before
+    // lag compensation is worth enabling, so this only exists as a knob.
+    double kff = 0.0;
+    bool boost = true;
+
+    bool isDefault() const {
+        return kp == 300.0 && kd == 0.0 && deadbandMm == 0.0 && slewPwmPerSecond == 0.0 && kff == 0.0 && boost;
+    }
+};
+
+extern MotionTune motionTune;
+
+// Why a $MTUNE value string was rejected.  Parsing lives here, not in the
+// command handler, so the "validate everything, then apply everything" rule is
+// testable on the host (see test_motion_tune.py) instead of only on the machine.
+enum class MotionTuneParse : uint8_t {
+    Ok,
+    BadFormat,
+    KpRange,
+    KdRange,
+    DeadbandRange,
+    SlewRange,
+    KffRange,
+};
+
+// Parses "$MTUNE=<kp>,<kd>,<deadband>,<slew>[,<kff>]", "boost,<0|1>" or "default".
+// `target` is only written when the result is Ok, so a rejected value can never
+// leave the loop half-tuned.
+inline MotionTuneParse parseMotionTune(const char* value, MotionTune& target) {
+    if (!value || !*value) return MotionTuneParse::BadFormat;
+
+    char buffer[64];
+    const size_t length = strlen(value);
+    if (length == 0 || length >= sizeof(buffer)) return MotionTuneParse::BadFormat;
+    memcpy(buffer, value, length + 1);
+
+    if (strcmp(buffer, "default") == 0) {
+        target = MotionTune{};
+        return MotionTuneParse::Ok;
+    }
+
+    char* tokens[6] = {};
+    int   count     = 0;
+    char* cursor    = buffer;
+    while (cursor && count < 6) {
+        tokens[count++] = cursor;
+        char* comma     = strchr(cursor, ',');
+        if (comma) {
+            *comma = '\0';
+            cursor = comma + 1;
+        } else {
+            cursor = nullptr;
+        }
+    }
+    if (cursor) return MotionTuneParse::BadFormat;  // more than 6 fields
+
+    const auto number = [](const char* text, double& out) {
+        if (!text || !*text) return false;
+        char*        endptr = nullptr;
+        const double parsed = strtod(text, &endptr);
+        if (endptr == text || !endptr || *endptr != '\0' || !std::isfinite(parsed)) return false;
+        out = parsed;
+        return true;
+    };
+
+    if (strcmp(tokens[0], "boost") == 0) {
+        if (count != 2) return MotionTuneParse::BadFormat;
+        if (strcmp(tokens[1], "0") == 0) {
+            target.boost = false;
+            return MotionTuneParse::Ok;
+        }
+        if (strcmp(tokens[1], "1") == 0) {
+            target.boost = true;
+            return MotionTuneParse::Ok;
+        }
+        return MotionTuneParse::BadFormat;
+    }
+
+    if (count != 4 && count != 5) return MotionTuneParse::BadFormat;
+
+    double kp = target.kp, kd = target.kd, deadband = target.deadbandMm, slew = target.slewPwmPerSecond,
+           kff = target.kff;
+    if (!number(tokens[0], kp) || !number(tokens[1], kd) || !number(tokens[2], deadband) || !number(tokens[3], slew)
+        || (count == 5 && !number(tokens[4], kff))) {
+        return MotionTuneParse::BadFormat;
+    }
+    if (kp < 0.0 || kp > 1000.0) return MotionTuneParse::KpRange;
+    if (kd < 0.0 || kd > 200.0) return MotionTuneParse::KdRange;
+    if (deadband < 0.0 || deadband > 2.0) return MotionTuneParse::DeadbandRange;
+    if (slew < 0.0 || slew > 20000.0) return MotionTuneParse::SlewRange;
+    if (kff < 0.0 || kff > 2000.0) return MotionTuneParse::KffRange;
+
+    target.kp               = kp;
+    target.kd               = kd;
+    target.deadbandMm       = deadband;
+    target.slewPwmPerSecond = slew;
+    target.kff              = kff;
+    return MotionTuneParse::Ok;
+}
 #include "MiniPID.h"  //https://github.com/tekdemo/MiniPID
 #include "DCMotor.h"
 #include "memory"
@@ -58,6 +178,10 @@ public:
     bool     recomputeSettlePID();
     void     resetSettleHold();
     double   getSettleAssist() const { return settleHold.assistOutput(); }
+    // Belt speed measured between two consecutive encoder samples (mm/s).
+    // MotorUnit::update()'s beltSpeed is a 50 ms average, which is far too coarse
+    // to see a limit cycle in MOTION_TRACE; this one is per sample.
+    double   getMotionVelocity() const { return motionVelocity; }
     double   getCalibrationHoldVelocity() const { return calibrationHold.velocity(); }
     // ms the hold loop has spent at the breakaway assist cap without moving.
     // Non-zero for ~2 s means the belt cannot follow even at full hold authority
@@ -100,6 +224,15 @@ private:
     uint32_t calibrationHoldSequence = 0;
     uint32_t settleHoldSequence = 0;
     uint32_t motionPIDSequence = 0;
+    // One-sample-back history for the $MTUNE damping / feed-forward terms.
+    // Recorded on every sample so the tuned and default paths see the same data;
+    // neither term is used while motionTune is at its defaults.
+    bool     motionSampleValid = false;
+    uint32_t motionSampleMillis = 0;
+    double   motionSamplePosition = 0;
+    double   motionSampleSetpoint = 0;
+    double   motionVelocity = 0;  // mm/s, filtered from the position difference
+    double   motionSetpointVelocity = 0;  // mm/s, commanded belt speed (feed-forward)
     uint32_t encoderLargeSteps = 0;
     uint32_t encoderReadFailures = 0;  // Cumulative since boot, including mux selection failures.
     bool     encoderDiagnosticInitialized = false;

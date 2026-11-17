@@ -29,6 +29,8 @@
 #include "FluidPath.h"
 
 #include <cstring>
+#include <cmath>
+#include <cstdlib>
 #include <map>
 #include <filesystem>
 
@@ -1056,6 +1058,126 @@ static Error maslow_get_info(const char* value, WebUI::AuthenticationLevel auth_
     return Error::Ok;
 }
 
+/*
+  2026-11-17 13:35 field report: whole-machine vibration, X drift during a
+  Y-only 100 mm jog, worse on diagonals.  These three commands exist so the
+  mechanism can be identified on the machine instead of guessed from source:
+  $MTRACE shows the waveform, $MTUNE changes one loop quantity at a time, and
+  $MJOG changes the jog feed.  None of them is persisted - a reboot returns to
+  the compiled defaults, so an experiment cannot leak into a later job.
+*/
+
+// Both tuning commands change the loop while it is running, which would be a
+// step change in output.  Refuse unless the machine is idle.
+static bool motionCommandNeedsIdle(const char* name) {
+    if (sys.state() == State::Idle) {
+        return true;
+    }
+    log_error("$" << name << " 只能在 Idle 状态修改（运动中改变环参数会产生输出阶跃）| 当前状态 "
+                   << static_cast<int>(sys.state()));
+    return false;
+}
+
+static void reportMotionTune() {
+    log_info("MTUNE kp=" << motionTune.kp << " kd=" << motionTune.kd << " deadband=" << motionTune.deadbandMm
+                         << " slew=" << motionTune.slewPwmPerSecond << " kff=" << motionTune.kff
+                         << " boost=" << (motionTune.boost ? 1 : 0)
+                         << (motionTune.isDefault() ? " (defaults, behaviour identical to the previous build)"
+                                                    : " (tuned, not persisted)"));
+}
+
+static bool parseDouble(const char* text, double& out) {
+    if (!text || !*text) {
+        return false;
+    }
+    char*       endptr = nullptr;
+    const double parsed = strtod(text, &endptr);
+    if (endptr == text || !endptr || *endptr != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+static Error maslow_mtune(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    if (!value || !*value) {
+        reportMotionTune();
+        Maslow.logMotionStats("mtune");
+        return Error::Ok;
+    }
+    if (!motionCommandNeedsIdle("MTUNE")) {
+        return Error::IdleError;
+    }
+
+    // Parsing lives in MotorUnit.h so it can be tested on the host; nothing is
+    // applied unless every field parsed and passed its range check.
+    MotionTune candidate = motionTune;
+    switch (parseMotionTune(value, candidate)) {
+        case MotionTuneParse::Ok:
+            motionTune = candidate;
+            reportMotionTune();
+            log_info("提示：$MTRACE=1 后点动一次，对比改动前后的 err/pwm 波形");
+            return Error::Ok;
+        case MotionTuneParse::KpRange:
+            log_error("$MTUNE kp 范围 0~1000（默认 300）");
+            break;
+        case MotionTuneParse::KdRange:
+            log_error("$MTUNE kd 范围 0~200 PWM/(mm/s)（默认 0）");
+            break;
+        case MotionTuneParse::DeadbandRange:
+            log_error("$MTUNE deadband 范围 0~2 mm（默认 0）");
+            break;
+        case MotionTuneParse::SlewRange:
+            log_error("$MTUNE slew 范围 0~20000 PWM/s，0=不限（默认 0）");
+            break;
+        case MotionTuneParse::KffRange:
+            log_error("$MTUNE kff 范围 0~2000 PWM/(mm/s)（默认 0=关闭）");
+            break;
+        default:
+            log_error("用法 $MTUNE=<kp>,<kd>,<deadband>,<slew>[,<kff>] | $MTUNE=boost,0|1 | $MTUNE=default | $MTUNE");
+            break;
+    }
+    return Error::BadNumberFormat;
+}
+
+static Error maslow_mjog(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    if (!value || !*value) {
+        log_info("MJOG mm_min=" << Maslow.jogMaxFeed);
+        return Error::Ok;
+    }
+    if (!motionCommandNeedsIdle("MJOG")) {
+        return Error::IdleError;
+    }
+    double requested = 0.0;
+    if (!parseDouble(value, requested)) {
+        log_error("用法 $MJOG=<mm_min>，无参数回显当前值");
+        return Error::BadNumberFormat;
+    }
+    // The config item allows 1..10000; the field sweep stays well inside it so a
+    // typo cannot command a 10 m/min jog into a frame that is not ready for it.
+    if (requested < 100.0 || requested > 4000.0) {
+        log_error("$MJOG 范围 100~4000 mm/min（当前 " << Maslow.jogMaxFeed << "，配置项上限 10000）");
+        return Error::BadNumberFormat;
+    }
+    Maslow.jogMaxFeed = static_cast<float>(requested);
+    log_info("MJOG mm_min=" << Maslow.jogMaxFeed << " (不持久化，重启回配置值 Maslow_Jog_Max_Feed)");
+    return Error::Ok;
+}
+
+static Error maslow_mtrace(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    if (!value || !*value) {
+        log_info("MTRACE=" << (Maslow.motionTraceEnabled() ? 1 : 0));
+        return Error::Ok;
+    }
+    // Logging only, so this is allowed in any state.
+    if (strcmp(value, "1") != 0 && strcmp(value, "0") != 0) {
+        log_error("用法 $MTRACE=1 开启 / $MTRACE=0 关闭，无参数回显");
+        return Error::BadNumberFormat;
+    }
+    Maslow.setMotionTrace(strcmp(value, "1") == 0);
+    return Error::Ok;
+}
+
 // Commands use the same syntax as Settings, but instead of setting or
 // displaying a persistent value, a command causes some action to occur.
 // That action could be anything, from displaying a run-time parameter
@@ -1149,6 +1271,11 @@ void make_user_commands() {
     new UserCommand("SETZSTOP", M + "/setZStop", maslow_set_zStop, anyState);
     new UserCommand("MINFO", M + "/getInfo", maslow_get_info, anyState);
     new UserCommand("GSTATE", M + "/gstate", maslow_get_state, anyState);
+    // Runtime motion diagnostics / tuning (not persisted, Idle-only for the two
+    // that change the loop; see the handlers).
+    new UserCommand("MTUNE", M + "/motionTune", maslow_mtune, anyState);
+    new UserCommand("MJOG", M + "/jogMaxFeed", maslow_mjog, anyState);
+    new UserCommand("MTRACE", M + "/motionTrace", maslow_mtrace, anyState);
 };
 
 // normalize_key puts a key string into canonical form -

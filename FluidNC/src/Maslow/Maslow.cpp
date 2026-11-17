@@ -134,7 +134,13 @@ void Maslow_::begin(void (*sys_rt)()) {
         log_error(M + " failed to initialize - fix errors and restart");
     } else {
         log_info("Starting " + M + " Version " << VERSION_NUMBER);
-        log_info("Maslow motion profile=jog-fit-r1 XY_jog_max_mm_min=" << jogMaxFeed << " diagnostics=motion-trace-r1 protection=preload-guard-r1");
+        log_info("Maslow motion profile=jog-fit-r1 XY_jog_max_mm_min=" << jogMaxFeed
+                 << " diagnostics=motion-trace protection=preload-guard-r1");
+        // 2026-11-17: the old banner promised "motion-trace" that did not exist.
+        // The trace is implemented now, so say how to turn it on and what the
+        // current runtime tuning is, instead of advertising a non-existent build.
+        log_info("现场诊断 | $MTRACE=1 抖动波形(默认关,10Hz,200帧) | $MTUNE 查看/调 kp,kd,deadband,slew[,kff]"
+                 " | $MJOG=<mm_min> 点动上限 | 三条命令均不持久化");
         log_info("Maslow_Retract_Current_Threshold: " << calibration.retractCurrentThreshold);
     }
 }
@@ -154,6 +160,12 @@ void Maslow_::update() {
         wdt_registered = true;
     }
     esp_task_wdt_reset();
+
+    // D0: measure what the loop actually achieves.  Counted on every call,
+    // including the early-return paths, so the number is the real call rate of
+    // update() and not a filtered subset.
+    ++loopCount;
+    updateLoopRates(static_cast<uint32_t>(millis()));
 
     static State prevState = sys.state();
 
@@ -278,6 +290,22 @@ void Maslow_::update() {
         }
         prevState = motionState;
 
+        // D0: time each Jog/Cycle segment (state entry -> back to Idle).  This is
+        // the "one 100 mm jog took N ms" number, printed once when it ends so the
+        // operator does not have to time anything by hand.
+        if ((motionState == State::Jog || motionState == State::Cycle) && !motionRunning) {
+            motionRunning = true;
+            motionStartMs = static_cast<uint32_t>(millis());
+            motionTraceStart  = motionStartMs;
+            motionTraceNext   = motionStartMs;
+            motionTraceFrames = 0;
+            motionTraceLastMs = 0;
+        } else if (motionRunning && motionState != State::Jog && motionState != State::Cycle) {
+            motionRunning    = false;
+            motionDurationMs = static_cast<uint32_t>(millis()) - motionStartMs;
+            logMotionStats("jog_end");
+        }
+
         //-------Jog or G-code execution.
         if (motionState == State::Jog || motionState == State::Cycle || motionState == State::Hold) {
             // With MaslowKinematics, read belt motor positions directly from the axis system
@@ -333,6 +361,8 @@ void Maslow_::update() {
                              << "（" << calibration.stateName() << "）| 请先点『张紧』");
                 }
             }
+            // $MTRACE waveform: only while a jog/cut is actually running.
+            serviceMotionTrace(static_cast<uint32_t>(millis()));
         }
         //--------Homing routines
         else if (sys.state() == State::Homing) {
@@ -381,6 +411,7 @@ bool Maslow_::updateEncoderPositions() {
     const uint32_t     nowUs = micros();
     if (!readingFromSD && static_cast<uint32_t>(nowUs - lastEncoderReadUs) >= encoderReadPeriodUs) {
         lastEncoderReadUs = nowUs;
+        ++encoderSampleCount;  // D0: encoder read passes, i.e. the control loop rate ceiling
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
             if (!axis[arm].updateEncoderPosition()) {
                 encoderFailCounter[encoderLines[arm]]++;
@@ -498,6 +529,78 @@ bool Maslow_::recomputeSavedAnchorSettle() {
     }
     digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
     return true;
+}
+
+//------------------------------------------------------
+//------------------------------------------------------ Motion diagnostics
+//------------------------------------------------------
+
+// Rolling 1 s window for the two rates D0 asks for.  See MOTION_STATS.
+void Maslow_::updateLoopRates(uint32_t now) {
+    if (now - loopWindowStart >= 1000) {
+        loopHz          = loopCount;
+        loopCount       = 0;
+        loopWindowStart = now;
+    }
+    if (now - encoderWindowStart >= 1000) {
+        encoderHz         = encoderSampleCount;
+        encoderSampleCount = 0;
+        encoderWindowStart = now;
+    }
+}
+
+void Maslow_::setMotionTrace(bool enabled) {
+    motionTraceOn     = enabled;
+    motionTraceFrames = 0;
+    log_info("MOTION_TRACE " << (enabled ? "on" : "off") << " (8-10 Hz while jogging, 200 frames max, not persisted)");
+}
+
+void Maslow_::logMotionStats(const char* tag) const {
+    log_info("MOTION_STATS tag=" << tag << " hz_update=" << loopHz << " hz_enc=" << encoderHz
+             << " jog_ms=" << motionDurationMs);
+}
+
+// Per-axis waveform during motion.  The point is to tell a limit cycle from
+// stick-slip drift by eye: a limit cycle repeats the same err/pwm numbers with a
+// fixed period, stick-slip ramps and releases, and a pure following lag shows a
+// steady err while v follows the command.  xy comes from the two top belts, so a
+// Y-only jog that drifts in X is visible directly on the trace.
+void Maslow_::serviceMotionTrace(uint32_t now) {
+    if (!motionTraceOn) return;
+    if (now < motionTraceNext) return;
+    if (motionTraceFrames >= 200) {
+        // Bounded so a long job cannot flood the console.
+        if (motionTraceFrames == 200) {
+            ++motionTraceFrames;
+            log_info("MOTION_TRACE stopped at 200 frames, send $MTRACE=1 again to resume");
+        }
+        return;
+    }
+    const uint32_t period = 100;  // 10 Hz
+    motionTraceNext = now + period;
+
+    const double dt   = motionTraceLastMs ? static_cast<double>(now - motionTraceLastMs) / 1000.0 : 0.0;
+    double       vTL = 0, vTR = 0, vBL = 0, vBR = 0;
+    if (dt > 0.001) {
+        vTL = (axis[_TL].getPosition() - motionTraceLastLength[_TL]) / dt;
+        vTR = (axis[_TR].getPosition() - motionTraceLastLength[_TR]) / dt;
+        vBL = (axis[_BL].getPosition() - motionTraceLastLength[_BL]) / dt;
+        vBR = (axis[_BR].getPosition() - motionTraceLastLength[_BR]) / dt;
+    }
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) motionTraceLastLength[arm] = axis[arm].getPosition();
+    motionTraceLastMs = now;
+    ++motionTraceFrames;
+
+    float x = 0, y = 0;
+    const bool xyOk = calibration.computeXYfromLengths(axis[_TL].getPosition(), axis[_TR].getPosition(), x, y);
+
+    log_info("MOTION_TRACE ms=" << static_cast<unsigned>(now - motionTraceStart) << " n=" << motionTraceFrames << " err="
+             << axis[_TL].getPositionError() << '/' << axis[_TR].getPositionError() << '/' << axis[_BL].getPositionError()
+             << '/' << axis[_BR].getPositionError() << " pwm=" << axis[_TL].getMotorPower() << '/' << axis[_TR].getMotorPower()
+             << '/' << axis[_BL].getMotorPower() << '/' << axis[_BR].getMotorPower() << " adc=" << axis[_TL].getMotorCurrent()
+             << '/' << axis[_TR].getMotorCurrent() << '/' << axis[_BL].getMotorCurrent() << '/' << axis[_BR].getMotorCurrent()
+             << " v=" << vTL << '/' << vTR << '/' << vBL << '/' << vBR << " xy=" << (xyOk ? x : 0.0) << '/'
+             << (xyOk ? y : 0.0));
 }
 
 //------------

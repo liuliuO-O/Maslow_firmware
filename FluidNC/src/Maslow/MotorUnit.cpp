@@ -5,12 +5,16 @@
 #include "MotorUnit.h"
 #include "../Report.h"
 #include "Maslow.h"
+#include <algorithm>
 #include <cmath>
 
 // PID controller tuning
 #define P 300
 #define I 0
 #define D 0
+
+// Runtime $MTUNE state.  Defaults are the historical loop (see MotionTune).
+MotionTune motionTune;
 
 //------------------------------------------------------
 //------------------------------------------------------ Core utility functions
@@ -278,6 +282,18 @@ double MotorUnit::recomputePID() {
 }
 
 // Use encoder-paced position feedback with the existing continuous friction compensation.
+//
+// 2026-11-17 13:35 (real machine, build 114fc7a): jogging vibrated enough to make
+// the machine unpleasant to handle, diagonal moves worse, and a 100 mm Y move
+// drifted in X.  This loop is the prime suspect: the duty is recomputed once per
+// encoder sample and then held, the historical controller is pure P (300 PWM/mm,
+// no damping), and driveForEffort() adds a +75 PWM term near zero effort that
+// raises the small-signal gain by ~1.5x.  Rather than guess a new gain, the loop
+// is now parameterised at runtime ($MTUNE) and instrumented ($MTRACE) so the
+// field can identify the mechanism on the machine itself.
+//
+// IMPORTANT: while motionTune is at its defaults this function computes exactly
+// what it computed before (MiniPID output -> driveForEffort, bit for bit).
 bool MotorUnit::recomputeMotionPID() {
     const double position = getPosition();
     if (!hasFreshEncoderFeedback(static_cast<uint32_t>(millis())) || !std::isfinite(position) || !std::isfinite(setpoint)) {
@@ -290,8 +306,44 @@ bool MotorUnit::recomputeMotionPID() {
     calibrationHold.reset();
     settleHold.reset();
     settleHoldSequence = 0;
-    const double effort = positionPID.getOutput(position, setpoint);
-    _commandPWM = std::lround(MaslowCalibrationHold::Controller::driveForEffort(effort, 1023.0));
+
+    // One-sample difference of the measurement, recorded on every sample whether
+    // or not damping is enabled, so the trace shows the same numbers the loop uses.
+    const uint32_t sampleNow = encoderSampleMillis;
+    const double   dt        = motionSampleValid ? static_cast<double>(sampleNow - motionSampleMillis) / 1000.0 : 0.0;
+    if (dt > 0.0 && dt <= 0.1) {
+        motionVelocity = (position - motionSamplePosition) / dt;
+        motionSetpointVelocity = (setpoint - motionSampleSetpoint) / dt;
+    } else if (!motionSampleValid || dt < 0.0) {
+        motionVelocity         = 0.0;
+        motionSetpointVelocity = 0.0;
+    }
+    motionSampleValid    = true;
+    motionSampleMillis   = sampleNow;
+    motionSamplePosition = position;
+    motionSampleSetpoint = setpoint;
+    const double sampleSeconds = (dt > 0.0 && dt <= 0.1) ? dt : 0.004;  // nominal 250 Hz sample period
+
+    if (motionTune.isDefault()) {
+        const double effort = positionPID.getOutput(position, setpoint);
+        _commandPWM = std::lround(MaslowCalibrationHold::Controller::driveForEffort(effort, 1023.0));
+    } else {
+        const double error = setpoint - position;
+        if (motionTune.deadbandMm > 0.0 && std::fabs(error) <= motionTune.deadbandMm) {
+            // Inside the deadband the duty is held, not recomputed: chasing
+            // encoder quantisation (0.0107 mm per count here, ~3 PWM at kp=300)
+            // inside the band is exactly the buzz this is meant to remove.
+            return true;
+        }
+        const double effort = motionTune.kp * error - motionTune.kd * motionVelocity
+                            + motionTune.kff * motionSetpointVelocity;
+        double desired = MaslowCalibrationHold::Controller::driveForEffort(effort, 1023.0, motionTune.boost);
+        if (motionTune.slewPwmPerSecond > 0.0) {
+            const double maxChange = motionTune.slewPwmPerSecond * sampleSeconds;
+            desired = std::clamp(desired, _commandPWM - maxChange, _commandPWM + maxChange);
+        }
+        _commandPWM = std::lround(desired);
+    }
     motor.runAtPWMDirect(static_cast<long>(_commandPWM));
     return true;
 }
@@ -581,6 +633,12 @@ void MotorUnit::stop() {
     settleHoldSequence = 0;
     calibrationHold.reset();
     settleHold.reset();
+    // A new motion must not differentiate against a sample from the last one:
+    // the first sample of a jog would otherwise report a huge velocity and kick
+    // the $MTUNE damping term.
+    motionSampleValid      = false;
+    motionVelocity         = 0.0;
+    motionSetpointVelocity = 0.0;
     motor.stop();
     _commandPWM = 0;
 }
@@ -667,6 +725,9 @@ void MotorUnit::resetPID() {
     settleHoldSequence = 0;
     calibrationHold.reset();
     settleHold.reset();
+    motionSampleValid      = false;
+    motionVelocity         = 0.0;
+    motionSetpointVelocity = 0.0;
     positionPID.reset();
 }
 

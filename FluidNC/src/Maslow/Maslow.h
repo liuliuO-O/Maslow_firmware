@@ -194,7 +194,35 @@ public:
     bool test         = false;
     bool debugEnabled = false;
 
+    // ---- Motion diagnostics: $MTRACE waveform + $MJOGE / $MTUNE measurement ----
+    // 2026-11-17 13:35 field report: vibration, X drift on a Y-only jog, worse on
+    // diagonals.  Deciding between "sampling-rate limit cycle" and "stick-slip
+    // friction" needs the actual loop rate and a per-axis waveform, so both are
+    // measurable on the machine instead of guessed from source.
+    void setMotionTrace(bool enabled);
+    bool motionTraceEnabled() const { return motionTraceOn; }
+    // Measured over the last completed 1 s window.
+    uint32_t measuredUpdateHz() const { return loopHz; }
+    uint32_t measuredEncoderHz() const { return encoderHz; }
+    uint32_t lastMotionDurationMs() const { return motionDurationMs; }
+    // One-line summary of the rates above, used by $MTUNE and the jog-end report.
+    void logMotionStats(const char* tag) const;
+
 private:
+    bool     motionTraceOn = false;
+    uint32_t motionTraceStart = 0, motionTraceNext = 0;
+    uint16_t motionTraceFrames = 0;
+    double   motionTraceLastLength[ARM_COUNT] = {};
+    uint32_t motionTraceLastMs = 0;
+    // D0 counters: update() calls and encoder read passes per second.
+    uint32_t loopCount = 0, loopWindowStart = 0, loopHz = 0;
+    uint32_t encoderSampleCount = 0, encoderWindowStart = 0, encoderHz = 0;
+    // Duration of the last Jog/Cycle segment (state entry -> return to Idle).
+    bool     motionRunning = false;
+    uint32_t motionStartMs = 0, motionDurationMs = 0;
+    void     serviceMotionTrace(uint32_t now);
+    void     updateLoopRates(uint32_t now);
+
     //Used to keep track of how often the PID controller is updated
     unsigned long lastCallToPID    = millis();
     unsigned long lastMiss         = millis();
