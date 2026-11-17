@@ -52,6 +52,12 @@ public:
     double   recomputePID();
     bool     recomputeMotionPID();
     bool     recomputeCalibrationHold();
+    // Post-jog settle to the final planned belt lengths.  Uses the breakaway
+    // assist with the full bridge range instead of the pure-P motion loop, so a
+    // millimetre-scale static-friction residual still has authority to move.
+    bool     recomputeSettlePID();
+    void     resetSettleHold();
+    double   getSettleAssist() const { return settleHold.assistOutput(); }
     double   getCalibrationHoldVelocity() const { return calibrationHold.velocity(); }
     // ms the hold loop has spent at the breakaway assist cap without moving.
     // Non-zero for ~2 s means the belt cannot follow even at full hold authority
@@ -88,9 +94,11 @@ public:
 
 private:
     MaslowCalibrationHold::Controller calibrationHold;
+    MaslowCalibrationHold::Controller settleHold;
     uint32_t encoderSampleSequence = 0;
     uint32_t encoderSampleMillis = 0;
     uint32_t calibrationHoldSequence = 0;
+    uint32_t settleHoldSequence = 0;
     uint32_t motionPIDSequence = 0;
     uint32_t encoderLargeSteps = 0;
     uint32_t encoderReadFailures = 0;  // Cumulative since boot, including mux selection failures.

@@ -93,6 +93,11 @@ public:
     double getTargetY();
     double getTargetZ();
     void   recomputePID();
+    /** Drives all four belts to the final planned lengths with the breakaway
+     *  assist settle profile.  Returns false if an axis has no fresh encoder
+     *  sample.  Used only by the post-jog settle; real motion keeps using
+     *  recomputePID(). */
+    bool   recomputeSavedAnchorSettle();
 
     //Save and load z-axis position, set z-stop
     void saveZPos();

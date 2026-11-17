@@ -23,6 +23,10 @@ class SavedAnchorRecoveryTest(unittest.TestCase):
             'bool Calibration::keepSettledSavedAnchorHold(',
             'void Calibration::logSavedAnchorSettling(',
             'void Calibration::logSavedAnchorSampling(',
+            'unsigned Calibration::detectMotionStall(',
+            'void Calibration::logStalledAxes(',
+            'void Calibration::logUnsettledAxes(',
+            'void Calibration::resetMotionStallTracking(',
             'bool Calibration::beginSavedAnchorMotionSettling(',
             'bool Calibration::maintainSavedAnchorHold(',
             'bool Calibration::takeSlackFunc(',
@@ -62,6 +66,9 @@ class SavedAnchorRecoveryTest(unittest.TestCase):
 
     def test_motion_settles_before_ready_hold_and_save(self):
         self.check('settle')
+
+    def test_jammed_axis_is_named_and_stops_driving_instead_of_timing_out(self):
+        self.check('settle_stall')
 
     def test_repeated_settle_misses_void_the_reference_after_three(self):
         self.check('settle_streak')
@@ -108,6 +115,7 @@ struct Axis {
     void stop() { pwm=0; }
     void reset() { pulls=0; }
     void resetPID() {}
+    void resetSettleHold() {}
     void setTarget(double p) { target=p; ++targets; }
     double getMotorCurrent() const { return noCurrent ? 0 : pulls>=finishAfter && pwm<0 ? 765 : 250; }
     double getBeltSpeed() const { return 0; }
@@ -132,6 +140,17 @@ struct Maslow_ {
     int motionUpdates=0, positionSaves=0, staleMarks=0;
     void stopMotors();
     void recomputePID() { ++motionUpdates; }
+    // Mirrors the settle profile: proportional term plus the breakaway assist,
+    // clamped to the full 1023 bridge range (see CalibrationHoldController.h).
+    bool recomputeSavedAnchorSettle() {
+        ++motionUpdates;
+        for (auto& a : axis) {
+            const double error = a.target - a.position;  // same sign convention as Controller::update
+            const double assist = std::fabs(error) > 0.25 ? (error < 0 ? -800.0 : 800.0) : 0.0;
+            a.pwm = std::clamp(300.0 * error + assist, -1023.0, 1023.0);
+        }
+        return true;
+    }
     void saveZPos() {}
     void saveBeltPositions() { ++positionSaves; }
     void markBeltPositionsStale() { ++staleMarks; }
@@ -271,10 +290,45 @@ int main(int argc,char**argv) {
             return line.find("MOTION_SETTLE result=stopped elapsed_ms=4000 longest_in_tolerance_ms=50")!=std::string::npos
                 && line.find("outside_mask=1 peak_error_mm TL=8")!=std::string::npos;
         }));
-        // One missed settle is a precision failure, not a lost reference.
-        assert(sys.value==State::Idle && c.currentState==EXTENDEDOUT && c.all_axis_homed());
+        // Duty, current and net travel belong on the same line: without them a
+        // 3.4 mm miss cannot be told apart from a belt that was never driven.
+        assert(std::any_of(logs.begin(), logs.end(), [](const auto& line) {
+            return line.find("MOTION_SETTLE result=stopped")!=std::string::npos
+                && line.find(" pwm=")!=std::string::npos && line.find(" adc=")!=std::string::npos
+                && line.find(" travel_mm=")!=std::string::npos;
+        }));
+        // One missed settle is a precision failure, not a lost reference, and it
+        // must leave the machine able to jog: Jog only drives the belts while
+        // currentState == READY_TO_CUT, so handing back EXTENDEDOUT left the
+        // planner free to accept a move that no axis was ever driven for.
+        assert(sys.value==State::Idle && c.currentState==READY_TO_CUT && c.all_axis_homed());
+        assert(c.savedAnchorHoldActive && !c.applyTensionRecovery.motionSettling);
         assert(Maslow.staleMarks==0 && c.settleFailureStreak==1);
         assert(Maslow.positionSaves==1);
+    } else if (scenario=="settle_stall") {
+        prepare(); begin(); finish();
+        assert(c.beginSavedAnchorMotionSettling());
+        const uint32_t settleStart=c.applyTensionRecovery.motionSettlingStarted;
+        // BL is mechanically jammed: full duty commanded, no travel at all.
+        Maslow.axis[_BL].position=Maslow.axis[_BL].getTarget()+3.4;
+        bool alive=true;
+        for (int i=0;i<400 && alive;++i) { alive=c.maintainSavedAnchorHold(); clockMs+=25; }
+        assert(!alive);
+        // A jam must be named in about the stall window, not after 4 s of current.
+        assert(clockMs-settleStart<2000);
+        assert(std::any_of(logs.begin(), logs.end(), [](const auto& line) {
+            return line.find("MOTION_STALL axis=BL pwm=-1023 adc=")!=std::string::npos
+                && line.find("moved_mm=0")!=std::string::npos;
+        }));
+        assert(std::any_of(logs.begin(), logs.end(), [](const auto& line) {
+            return line.find("motion stalled at full output")!=std::string::npos;
+        }));
+        // Distinct conclusion from a settle timeout: the reference is fine, the
+        // mechanics are not, so the machine stops driving instead of keeping
+        // Ready, and the miss does not count towards voiding the reference.
+        assert(sys.value==State::Idle && c.currentState==EXTENDEDOUT && c.all_axis_homed());
+        assert(!c.savedAnchorHoldActive && c.settleFailureStreak==0 && Maslow.staleMarks==0);
+        for (const auto& a : Maslow.axis) assert(a.pwm==0);
     } else if (scenario=="settle_streak") {
         prepare(); begin(); finish();
         // The first two misses keep the reference so Apply Tension can be retried

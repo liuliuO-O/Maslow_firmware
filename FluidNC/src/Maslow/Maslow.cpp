@@ -312,8 +312,26 @@ void Maslow_::update() {
             //We used to call Maslow.setTargets() here, but now we use the axis system directly
 
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
+            static int      jogDriveWarned = -1;
+            static uint32_t jogDriveWarnMs = 0;
             if (calibration.currentState == READY_TO_CUT) {
                 Maslow.recomputePID();
+                jogDriveWarned = -1;
+                jogDriveWarnMs = 0;
+            } else {
+                // 2026-11-17 11:16 field session B: after ALARM:3 the operator
+                // pressed $X and jogged again.  $X only clears the latched error
+                // (clearError) and never touches the calibration state, so the
+                // planner happily ran a move that this branch then refused to
+                // drive: the sled stood still with no alarm and no message.  Say
+                // it out loud instead of silently not driving the belts.
+                const uint32_t nowMs = static_cast<uint32_t>(millis());
+                if (jogDriveWarned != calibration.currentState || nowMs - jogDriveWarnMs > 5000) {
+                    jogDriveWarned = calibration.currentState;
+                    jogDriveWarnMs = nowMs;
+                    log_warn("点动未驱动 | 皮带驱动只在 Ready To Cut 状态启用，当前状态 " << calibration.currentState
+                             << "（" << calibration.stateName() << "）| 请先点『张紧』");
+                }
             }
         }
         //--------Homing routines
@@ -466,6 +484,20 @@ void Maslow_::recomputePID() {
         log_warn("运动 | 驱动器故障信号触发（公共信号）");
     }
     driveFaultActive = driveFault;
+}
+
+// Drives the four belts to the final planned lengths with the breakaway-assist
+// settle profile.  2026-11-17 11:15: the settle phase called recomputePID(),
+// i.e. the pure-P motion loop, which on a jammed-then-friction-loaded belt only
+// parks at full duty and waits (BL 3.398 mm, longest_in_tolerance_ms=0).  Motion
+// tracking during a real jog still uses recomputePID(); only the handoff to the
+// Idle hold uses this, so the assist cannot affect cutting moves.
+bool Maslow_::recomputeSavedAnchorSettle() {
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (!axis[arm].recomputeSettlePID()) return false;
+    }
+    digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
+    return true;
 }
 
 //------------
@@ -1295,6 +1327,13 @@ void Maslow_::eStop(String message) {
     errorMessage = message;
     stop();
     log_error("急停 | " << message.c_str() << " | 已停止电机（Emergency stop）");
+    // 2026-11-17 11:16: $X clears the latch (clearError) but leaves the belt
+    // state alone, which is what keeps a valid reference usable.  Print the state
+    // the machine will come back in so the next action is obvious instead of
+    // being discovered by a jog that does not move.
+    const int state = calibration.getCurrentState();
+    log_error("急停后状态 " << state << "（" << calibration.stateName() << "）| $X 解锁后：Ready To Cut 可直接点动；"
+             << "其余状态请先点『张紧』，否则点动不会驱动电机");
 }
 
 //This is the function that should prevent machine from damaging itself

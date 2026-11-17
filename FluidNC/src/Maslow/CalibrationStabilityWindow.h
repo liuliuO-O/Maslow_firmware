@@ -28,6 +28,13 @@ constexpr uint8_t maxConsecutiveSettleFailures = 3;
 // Staleness (>100 ms without any sample) still catches a real outage, and a
 // discontinuous count jump is still fatal, so this only absorbs transients.
 constexpr uint32_t maxTransientEncoderReadFailures = 5;
+// Jam, not a settling error: full drive with no travel.  Same signature as the
+// motion-stage guard in Maslow::safety_control() and as the 2026-11-17 11:16
+// field failure (TL -1023 PWM / 1062 ADC / 0.032 mm of travel in 600 ms, then
+// ALARM:3).  A belt that is merely slow still travels >0.4 mm in 600 ms, so this
+// separates "jammed" from "still settling" without a timeout guess.
+constexpr uint32_t stallWindowMs = 600;
+constexpr double stallMinMotionMm = 0.4;
 
 struct Diagnostics {
     unsigned spanResetMask = 0;

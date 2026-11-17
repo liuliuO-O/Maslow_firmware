@@ -205,7 +205,8 @@ int main(){
         source=(ROOT/'FluidNC/src/Maslow/MotorUnit.cpp').read_text(encoding='utf-8-sig')
         production='\n'.join(extract_function(source, sig) for sig in (
             'bool MotorUnit::recomputeCalibrationHold(', 'void MotorUnit::stop(',
-            'double MotorUnit::recomputePID(', 'bool MotorUnit::recomputeMotionPID(', 'void MotorUnit::resetPID('))
+            'double MotorUnit::recomputePID(', 'bool MotorUnit::recomputeMotionPID(', 'void MotorUnit::resetPID(',
+            'bool MotorUnit::recomputeSettlePID(', 'void MotorUnit::resetSettleHold('))
         self.run_cpp(r"""
 #include "CalibrationHoldController.h"
 #include <cassert>
@@ -217,11 +218,14 @@ struct PID {double getOutput(double p,double t){return (t-p)*300;}void reset(){}
 class MotorUnit {
 public:
  Driver motor;PID positionPID;MaslowCalibrationHold::Controller calibrationHold;
+ MaslowCalibrationHold::Controller settleHold;
  uint32_t encoderSampleSequence=1,encoderSampleMillis=0,calibrationHoldSequence=0,motionPIDSequence=0;
+ uint32_t settleHoldSequence=0;
  double actual=-1,setpoint=0,_commandPWM=0;
  double getPosition(){return actual;}
  bool hasFreshEncoderFeedback(uint32_t now) const { return encoderSampleSequence && now-encoderSampleMillis<=100; }
  bool recomputeCalibrationHold();void stop();double recomputePID();bool recomputeMotionPID();void resetPID();
+ bool recomputeSettlePID();void resetSettleHold();
 };
 PRODUCTION
 int main(){
@@ -249,6 +253,20 @@ int main(){
  assert(a.recomputeMotionPID() && a.motor.pwm==-smallPwm);
  clockMs+=101;
  assert(!a.recomputeMotionPID() && a.motor.pwm==0);
+ // Settle profile: same loop, but it may use the whole 1023 bridge range and
+ // the assist, so a millimetre-scale residual is not left at pure-P authority.
+ a.actual=0;a.setpoint=0;a.resetSettleHold();
+ clockMs+=200;a.encoderSampleMillis=clockMs;++a.encoderSampleSequence;
+ assert(a.recomputeSettlePID());
+ a.actual=3.4;  // 3.4 mm short and not moving: the 2026-11-17 11:15 field case
+ for (int i=0;i<300;++i) {
+  clockMs+=4;a.encoderSampleMillis=clockMs;++a.encoderSampleSequence;
+  assert(a.recomputeSettlePID());
+ }
+ assert(a.motor.pwm<=-1020);
+ a.actual=0;a.resetSettleHold();
+ clockMs+=4;a.encoderSampleMillis=clockMs;++a.encoderSampleSequence;
+ assert(a.recomputeSettlePID() && a.motor.pwm==0);  // reset drops the standing push
 }
 """.replace('PRODUCTION',production))
 

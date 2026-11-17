@@ -1445,50 +1445,102 @@ bool Calibration::beginApplyTension() {
     return true;
 }
 
-bool Calibration::failApplyTension(const char* reason, bool referenceInvalid) {
-    const bool readyHold = currentState == READY_TO_CUT;
+bool Calibration::failApplyTension(const char* reason, bool referenceInvalid, bool mechanicalStall) {
+    const bool     readyHold     = currentState == READY_TO_CUT;
+    const uint32_t now           = static_cast<uint32_t>(millis());
+    const unsigned outsideMask   = applyTensionRecovery.motionOutsideToleranceMask;
+
+    // A missed settle is a precision failure, not a lost reference: the belts
+    // are still on the anchors and the encoders are absolute.  It may keep the
+    // reference for a bounded number of consecutive misses.  Voiding NVS on the
+    // first miss turned a 0.24 mm overshoot (BR 2.742 mm on 2026-11-13 18:2x)
+    // into a full retract/extend cycle even though the log itself reported
+    // belt_reference_valid=1.  The third consecutive miss still voids it, so an
+    // axis that cannot settle stays visible instead of creeping.  A jam is not
+    // a precision miss: the reference is trustworthy, the mechanics are not.
+    const bool precisionMiss = readyHold && !referenceInvalid && !mechanicalStall;
+    bool       voidReference = referenceInvalid;
+    if (precisionMiss && ++settleFailureStreak >= MaslowCalibrationStability::maxConsecutiveSettleFailures) {
+        voidReference       = true;
+        settleFailureStreak = 0;
+    }
+
     Maslow.stopMotors();
-    if (applyTensionRecovery.motionSettling) logSavedAnchorSettling("stopped", static_cast<uint32_t>(millis()));
+    if (applyTensionRecovery.motionSettling) logSavedAnchorSettling("stopped", now);
     if (applyTensionRecovery.sampling && !readyHold) logSavedAnchorSampling("stopped");
-    savedAnchorHoldActive = false;
-    applyTensionRecovery = ApplyTensionRecoveryState{};
-    takeSlack = false;
+
+    // Keeping READY_TO_CUT for a near-miss is what keeps the machine usable.
+    // Maslow.cpp only drives the belts while currentState == READY_TO_CUT, so
+    // dropping to EXTENDEDOUT here made the planner accept a jog and then drive
+    // nothing: on 2026-11-17 11:15 the sled sat still with no alarm and the
+    // operator had to re-run Apply Tension (19 s) before the machine moved
+    // again.  Idle hold stays armed, so the residual keeps being pulled in
+    // while the operator decides; the three-miss rule above still ends it.
+    const bool keepReady = precisionMiss && !voidReference;
+    savedAnchorHoldActive = keepReady;
+    // The recovery record is cleared either way, but a kept Ready hold keeps
+    // running applyTensionFeedbackHealthy(), which compares the live encoder
+    // counters against these baselines.  Left at zero they would make every
+    // lifetime I2C miss since boot look new and alarm "encoder feedback lost"
+    // on the first hold cycle, so rebase them on the current values.
+    ApplyTensionRecoveryState next;
+    if (keepReady) {
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            next.readFailures[arm] = Maslow.axis[arm].getEncoderReadFailures();
+            next.largeSteps[arm]   = Maslow.axis[arm].getEncoderLargeSteps();
+            next.startLength[arm]  = Maslow.axis[arm].getPosition();
+        }
+    }
+    applyTensionRecovery = next;
+    takeSlack             = false;
+    if (keepReady) {
+        // Same 4 Hz trace as a successful settle: it answers "is the hold loop
+        // closing the residual or just standing there" without another jog.
+        holdTraceStart   = now;
+        holdTraceNext    = now + 250;
+        holdTraceSamples = 12;
+    }
     if (referenceInvalid) {
+        // The reference is gone, so the consecutive-miss budget restarts with the
+        // next accepted tension instead of carrying a stale count across it.
+        settleFailureStreak = 0;
         for (int arm = _TL; arm < ARM_COUNT; ++arm) axis_homed[arm] = false;
     }
     // Do not persist failed measurements as a valid position reference.
     // A quality failure alone does not invalidate a continuous encoder zero.
-    currentState = referenceInvalid ? UNKNOWN : EXTENDEDOUT;
+    currentState = keepReady ? READY_TO_CUT : (referenceInvalid ? UNKNOWN : EXTENDEDOUT);
     // A quality failure still has a valid belt reference and the belts are still
-    // on the anchors, so hand control back as Idle/EXTENDEDOUT: the operator can
-    // press Apply Tension again immediately.  Only a lost or discontinuous
-    // reference (position_error / encoder failure) alarms and requires a restart.
+    // on the anchors, so hand control back as Idle: the operator can press Apply
+    // Tension again immediately.  Only a lost or discontinuous reference
+    // (position_error / encoder failure) alarms and requires a restart.
     sys.set_state(referenceInvalid ? State::Alarm : State::Idle);
     if (readyHold) {
-        // A missed settle is a precision failure, not a lost reference, so it may
-        // keep the reference for a bounded number of consecutive misses.  Voiding
-        // NVS on the first miss turned a 0.24 mm overshoot (BR 2.742 mm on
-        // 2026-11-13 18:2x) into a full retract/extend cycle even though the log
-        // itself reported belt_reference_valid=1.  The gate that decided the miss
-        // is untouched: only the price of the first two misses changes, and the
-        // third one still voids the reference, so an axis that cannot settle
-        // stays visible instead of creeping.
-        const bool voidReference =
-            referenceInvalid || ++settleFailureStreak >= MaslowCalibrationStability::maxConsecutiveSettleFailures;
         if (voidReference) {
             Maslow.markBeltPositionsStale();
-            settleFailureStreak = 0;
             log_error("Ready hold stopped: " << reason << "; belt_reference_valid=" << !referenceInvalid
                       << " error_mm TL=" << Maslow.axis[_TL].getPositionError() << " TR=" << Maslow.axis[_TR].getPositionError()
                       << " BL=" << Maslow.axis[_BL].getPositionError() << " BR=" << Maslow.axis[_BR].getPositionError()
+                      << " outside_mask=" << outsideMask
                       << "; belt reference voided, run Retract/Extend before moving");
+        } else if (mechanicalStall) {
+            // Distinct conclusion: a jam is a mechanical fault, so refusing to
+            // drive again is the point.  The reference survives, so the operator
+            // frees the axis and presses Apply Tension; no retract/extend, and
+            // no 4 s of full duty pushed into a stuck driver first.
+            log_error("Ready hold stopped: " << reason << "; belt_reference_valid=1"
+                      << " error_mm TL=" << Maslow.axis[_TL].getPositionError() << " TR=" << Maslow.axis[_TR].getPositionError()
+                      << " BL=" << Maslow.axis[_BL].getPositionError() << " BR=" << Maslow.axis[_BR].getPositionError()
+                      << " outside_mask=" << outsideMask
+                      << "; 卷轴/带路径卡死，基准仍有效：排除机械阻挡后重新张紧即可，不要继续点动");
         } else {
             log_warn("Ready hold stopped: " << reason << "; belt_reference_valid=1"
                      << " error_mm TL=" << Maslow.axis[_TL].getPositionError() << " TR=" << Maslow.axis[_TR].getPositionError()
                      << " BL=" << Maslow.axis[_BL].getPositionError() << " BR=" << Maslow.axis[_BR].getPositionError()
+                     << " outside_mask=" << outsideMask
                      << "; reference kept, miss " << static_cast<int>(settleFailureStreak) << "/"
                      << static_cast<int>(MaslowCalibrationStability::maxConsecutiveSettleFailures)
-                     << ", apply tension again before moving");
+                     << ", still in Ready: the hold loop keeps pulling the residual, jogging is allowed;"
+                        " apply tension again if it does not close");
         }
     } else {
         log_error("Apply Tension stopped: " << reason << "; belt_reference_valid=" << !referenceInvalid);
@@ -1526,6 +1578,20 @@ bool Calibration::updateApplyTensionHold(uint32_t now) {
         conflict = conflict ||
             (std::fabs(axis.getPosition() - axis.getTarget()) > 5.0
              && std::fabs(axis.getMotorPower()) >= MaslowCalibrationHold::maxDrivePWM - 1.0);
+    }
+    // Jam guard for the Ready hold.  Since a missed settle now keeps Ready and
+    // lets the hold pull the residual in (see failApplyTension), a mechanically
+    // stuck belt would otherwise sit at maxDrivePWM forever: the 5 mm / 1.5 s
+    // conflict above cannot see a 3 mm jam (BL 3.398 mm on 2026-11-17 11:15).
+    // Only armed in the Ready hold - during tensioning the same duty is a legal
+    // preload state, so this must not preempt takeSlackFunc().
+    if (savedAnchorHoldActive) {
+        const unsigned stalled = detectMotionStall(now, MaslowCalibrationHold::maxDrivePWM);
+        if (stalled) {
+            logStalledAxes(stalled);
+            failApplyTension("position hold stalled at output limit", false, true);
+            return false;
+        }
     }
     if (!conflict) recovery.holdConflict = false;
     else if (!recovery.holdConflict) {
@@ -1567,7 +1633,85 @@ void Calibration::logSavedAnchorSettling(const char* result, uint32_t now) const
              << " required_ms=100 limit_mm=" << MaslowCalibrationStability::maxSettleErrorMm
              << " outside_mask=" << recovery.motionOutsideToleranceMask
              << " peak_error_mm TL=" << recovery.motionPeakError[_TL] << " TR=" << recovery.motionPeakError[_TR]
-             << " BL=" << recovery.motionPeakError[_BL] << " BR=" << recovery.motionPeakError[_BR]);
+             << " BL=" << recovery.motionPeakError[_BL] << " BR=" << recovery.motionPeakError[_BR]
+             // 2026-11-17 11:15: "BL=3.398 mm" alone could not tell a jammed belt
+             // (full duty, current, no travel) from one that was never driven.
+             // Duty, current and net travel per arm (TL/TR/BL/BR) answer that on
+             // the same line, so the next failure is diagnosable without waiting
+             // for a following emergency stop to reveal the PWM.
+             << " pwm=" << Maslow.axis[_TL].getMotorPower() << '/' << Maslow.axis[_TR].getMotorPower() << '/'
+             << Maslow.axis[_BL].getMotorPower() << '/' << Maslow.axis[_BR].getMotorPower() << " adc="
+             << Maslow.axis[_TL].getMotorCurrent() << '/' << Maslow.axis[_TR].getMotorCurrent() << '/'
+             << Maslow.axis[_BL].getMotorCurrent() << '/' << Maslow.axis[_BR].getMotorCurrent() << " travel_mm="
+             << (Maslow.axis[_TL].getPosition() - recovery.motionStartLength[_TL]) << '/'
+             << (Maslow.axis[_TR].getPosition() - recovery.motionStartLength[_TR]) << '/'
+             << (Maslow.axis[_BL].getPosition() - recovery.motionStartLength[_BL]) << '/'
+             << (Maslow.axis[_BR].getPosition() - recovery.motionStartLength[_BR]));
+}
+
+void Calibration::resetMotionStallTracking() {
+    auto& recovery = applyTensionRecovery;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        recovery.motionStallSince[arm]  = 0;
+        recovery.motionStallAnchor[arm] = 0.0;
+    }
+}
+
+// A belt pinned at full duty that has not travelled stallMinMotionMm is jammed,
+// not settling slowly.  This is the same test the motion stage has used since
+// 2026-11-16 (Maslow::safety_control()), applied to the phases that have no
+// safety_control() coverage: the post-jog settle and the Idle Ready hold.  The
+// window restarts whenever the belt actually moves, so acceleration and slow
+// travel never trip it.
+unsigned Calibration::detectMotionStall(uint32_t now, double fullDuty) {
+    auto&    recovery = applyTensionRecovery;
+    unsigned mask     = 0;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& axis = Maslow.axis[arm];
+        if (std::fabs(axis.getMotorPower()) >= fullDuty - 1.0) {
+            if (recovery.motionStallSince[arm] == 0) {
+                // 0 is the "not armed" marker, so never store a literal 0.
+                recovery.motionStallSince[arm]  = now == 0 ? 1 : now;
+                recovery.motionStallAnchor[arm] = axis.getPosition();
+            } else if (now - recovery.motionStallSince[arm] >= MaslowCalibrationStability::stallWindowMs
+                       && std::fabs(axis.getPosition() - recovery.motionStallAnchor[arm])
+                              < MaslowCalibrationStability::stallMinMotionMm) {
+                mask |= 1u << arm;
+            }
+        } else {
+            recovery.motionStallSince[arm] = 0;
+        }
+    }
+    return mask;
+}
+
+void Calibration::logStalledAxes(unsigned mask) const {
+    const char* labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (!(mask & (1u << arm))) continue;
+        auto& axis = Maslow.axis[arm];
+        log_error("MOTION_STALL axis=" << labels[arm] << " pwm=" << axis.getMotorPower() << " adc=" << axis.getMotorCurrent()
+                  << " moved_mm=" << (axis.getPosition() - applyTensionRecovery.motionStallAnchor[arm])
+                  << " in " << MaslowCalibrationStability::stallWindowMs << "ms pos=" << axis.getPosition()
+                  << " target=" << axis.getTarget()
+                  << " | 满输出不转 = 卷轴叠层/脱槽/带路径卡死，不是落定精度问题；已停止输出");
+    }
+}
+
+// The timeout counterpart: these arms missed the gate but were not necessarily
+// pinned at full duty, so report the duty, current and net travel of the whole
+// settle attempt instead of a stall window.
+void Calibration::logUnsettledAxes(unsigned mask) const {
+    const char* labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (!(mask & (1u << arm))) continue;
+        auto& axis = Maslow.axis[arm];
+        log_warn("MOTION_UNSETTLED axis=" << labels[arm] << " error_mm=" << axis.getPositionError()
+                  << " pwm=" << axis.getMotorPower() << " adc=" << axis.getMotorCurrent()
+                  << " moved_mm=" << (axis.getPosition() - applyTensionRecovery.motionStartLength[arm])
+                  << " pos=" << axis.getPosition() << " target=" << axis.getTarget()
+                  << " | 满输出+有电流+几乎不动=卡死；无输出/无电流=控制器没出力");
+    }
 }
 
 void Calibration::logSavedAnchorSampling(const char* result) const {
@@ -1590,6 +1734,13 @@ bool Calibration::beginSavedAnchorMotionSettling() {
     recovery.motionOutsideToleranceMask = 0;
     std::fill_n(recovery.motionPeakError, ARM_COUNT, 0.0);
     recovery.motionSettlingStarted = static_cast<uint32_t>(millis());
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        recovery.motionStartLength[arm] = Maslow.axis[arm].getPosition();
+        // A fresh controller per attempt: a jog that lands on the same targets as
+        // the previous attempt would otherwise resume a stale velocity estimate.
+        Maslow.axis[arm].resetSettleHold();
+    }
+    resetMotionStallTracking();
     return true;
 }
 
@@ -1620,20 +1771,32 @@ bool Calibration::maintainSavedAnchorHold() {
             holdTraceStart         = now;
             holdTraceNext          = now + 250;
             holdTraceSamples       = 12;
+            resetMotionStallTracking();
             Maslow.saveZPos();
             Maslow.saveBeltPositions();
             logSavedAnchorSettling("settled", now);
         } else if (now - recovery.motionSettlingStarted >= MaslowCalibrationStability::motionSettleTimeoutMs) {
+            logUnsettledAxes(recovery.motionOutsideToleranceMask);
             return failApplyTension("motion endpoint did not settle", false);
         } else {
-            // Keep tracking the final planned belt targets with the motion
-            // controller until they can be handed off to the lower-duty hold.
-            Maslow.recomputePID();
+            // Drive the final planned belt targets with the breakaway-assist
+            // settle profile, then check for a jam with the duty that was just
+            // commanded.  2026-11-17 11:16: TL sat at -1023 PWM / 1062 ADC and
+            // moved 0.032 mm in 600 ms; under the old pure-P loop that burned
+            // current for the full 4 s timeout and was reported as a generic
+            // "did not settle".  Stop the output as soon as the jam is provable.
+            if (!Maslow.recomputeSavedAnchorSettle())
+                return failApplyTension("settle drive unavailable (stale encoder feedback)", false);
+            const unsigned stalled = detectMotionStall(now, MaslowCalibrationHold::settleProfile.driveLimitPwm);
+            if (stalled) {
+                logStalledAxes(stalled);
+                return failApplyTension("motion stalled at full output", false, true);
+            }
             return true;
         }
     }
 
-    updateApplyTensionHold(now);
+    if (!updateApplyTensionHold(now)) return false;
 
     // Stick-slip jitter cannot be tuned from a single peak number: a periodic
     // limit cycle and a one-off residual sag look identical in MOTION_SETTLE.

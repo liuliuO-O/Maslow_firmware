@@ -40,6 +40,34 @@ constexpr double breakawayDecayPwmPerSecond = 1200.0;
 constexpr double breakawayJamErrorMm = 1.0;       // still outside the sampling gate
 constexpr uint32_t breakawayStuckLimitMs = 2000;  // at the cap this long = jam
 
+// One loop, two jobs: the low-duty Ready hold and the post-jog settle.  They
+// differ only in how much authority each may use, so the differences live in a
+// profile instead of in a second copy of this controller.
+struct Profile {
+    double   assistLimitPwm    = breakawayLimitPwm;
+    double   driveLimitPwm     = maxDrivePWM;
+    double   jamErrorMm        = breakawayJamErrorMm;
+    double   rampPwmPerSecond  = breakawayRampPwmPerSecond;
+    double   decayPwmPerSecond = breakawayDecayPwmPerSecond;
+    // Release the assist as soon as the belt is moving.  The hold profile must
+    // NOT do this (decaying while moving made the axis creep one sample at a
+    // time, see below), but the settle profile must: a multi-millimetre residual
+    // traversed on a saturated drive plus a standing assist overshoots, and the
+    // settle only needs the assist long enough to break static friction.
+    bool     releaseOnMotion   = false;
+};
+
+constexpr Profile holdProfile{};
+// Settle profile.  2026-11-17 11:15 field session A: the post-jog settle ran
+// the pure-P motion controller (P 300, I 0, D 0, no assist, 1023 cap) and BL
+// parked at 3.398 mm with longest_in_tolerance_ms=0 for the whole 4 s window -
+// it never once entered the 2.5 mm gate, i.e. zero progress.  The same session's
+// HOLD_TRACE proved the breakaway assist pulls BL 1.239 -> 0.659 mm.  So the
+// settle gets the hold's assist, but with the full 1023 bridge range and with
+// the assist released the moment the belt breaks away.
+constexpr Profile settleProfile{maxDrivePWM, 1023.0, breakawayJamErrorMm,
+                                breakawayRampPwmPerSecond, breakawayDecayPwmPerSecond, true};
+
 class Controller {
 public:
     void reset() { initialized = false; drive = speed = assist = 0; stuckMs_ = 0; }
@@ -49,7 +77,7 @@ public:
     double assistOutput() const { return assist; }
     // Milliseconds spent at the assist cap without moving: a jam, not friction.
     uint32_t stuckMs() const { return stuckMs_; }
-    bool atLimit() const { return std::fabs(drive) >= maxDrivePWM - 1.0; }
+    bool atLimit() const { return std::fabs(drive) >= driveLimit - 1.0; }
 
     // Fade the old 75-PWM static-friction boost through zero. This is odd and
     // continuous, unlike adding +/-75 for arbitrarily small signed commands.
@@ -58,6 +86,9 @@ public:
         return clamp(effort * (948.0 / 1023.0) + boost, -limit, limit);
     }
     bool update(uint32_t now, double position, double target) {
+        return update(now, position, target, Profile{});
+    }
+    bool update(uint32_t now, double position, double target, const Profile& profile) {
         if (!std::isfinite(position) || !std::isfinite(target)) { reset(); return false; }
         if (!initialized || target != reference) {
             initialized = true;
@@ -66,6 +97,7 @@ public:
             lastTime = now;
             drive = speed = assist = 0;
             stuckMs_ = 0;
+            driveLimit = profile.driveLimitPwm;
             return true;
         }
         const uint32_t elapsed = now - lastTime;
@@ -82,23 +114,24 @@ public:
         const bool stuck = std::fabs(error) > breakawayErrorMm
                         && std::fabs(speed) < breakawaySpeedMmPerSecond;
         if (stuck) {
-            assist = std::min(assist + breakawayRampPwmPerSecond * seconds, breakawayLimitPwm);
-        } else if (std::fabs(error) <= breakawayErrorMm) {
-            // Back inside the window: release the extra force so the P+D loop
-            // owns the hold again and no standing push remains.
-            assist = std::max(assist - breakawayDecayPwmPerSecond * seconds, 0.0);
+            assist = std::min(assist + profile.rampPwmPerSecond * seconds, profile.assistLimitPwm);
+        } else if (std::fabs(error) <= breakawayErrorMm || profile.releaseOnMotion) {
+            // Back inside the window, or (settle profile) the belt has broken
+            // away: release the extra force so the P+D loop owns the hold again
+            // and no standing push remains.
+            assist = std::max(assist - profile.decayPwmPerSecond * seconds, 0.0);
         }
         // Otherwise the belt is moving but still outside the window: hold the
         // assist.  Decaying it here made the axis creep one sample at a time,
         // because every small step looked like "motion" and cancelled the ramp.
         // Only a belt that is still outside the 1 mm sampling gate counts as
         // jammed: resting at the edge of the assist band is a normal hold.
-        const bool jammed = std::fabs(error) > breakawayJamErrorMm
+        const bool jammed = std::fabs(error) > profile.jamErrorMm
                         && std::fabs(speed) < breakawaySpeedMmPerSecond;
-        stuckMs_ = (jammed && assist >= breakawayLimitPwm - 1.0) ? stuckMs_ + elapsed : 0;
+        stuckMs_ = (jammed && assist >= profile.assistLimitPwm - 1.0) ? stuckMs_ + elapsed : 0;
         const double direction = error < 0.0 ? -1.0 : 1.0;
         const double effort = proportionalGain * error - velocityDamping * speed + direction * assist;
-        const double desired = driveForEffort(effort);
+        const double desired = driveForEffort(effort, profile.driveLimitPwm);
         const double change = maxSlewPWMPerSecond * seconds;
         drive = clamp(desired, drive - change, drive + change);
         lastPosition = position;
@@ -111,5 +144,6 @@ private:
     uint32_t lastTime = 0;
     uint32_t stuckMs_ = 0;
     double lastPosition = 0, reference = 0, drive = 0, speed = 0, assist = 0;
+    double driveLimit = maxDrivePWM;  // authority of the profile currently in use
 };
 } // namespace MaslowCalibrationHold

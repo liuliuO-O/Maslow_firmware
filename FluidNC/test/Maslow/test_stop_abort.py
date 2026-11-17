@@ -83,6 +83,13 @@ struct Maslow_ {
  bool error=false,watchdogFired=false;
  int panicCount=0;
  String errorMessage;
+ // eStop() also reports the belt state the machine will come back in, so the
+ // mock needs the two accessors it reads.
+ struct Calibration {
+  int state=7;
+  int getCurrentState() const {return state;}
+  const char* stateName() const {return "Ready To Cut";}
+ } calibration;
  void stopMotors(){pwm=false;}
  void stop(){
   stopMotors();  // Production stop() also disables PWM before stopJob.

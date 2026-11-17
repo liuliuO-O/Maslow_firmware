@@ -62,6 +62,9 @@ public:
     //State machine functions
     int  getCurrentState();
     void printCurrentState();
+    // Human-readable name of the current state, for logs the operator reads
+    // straight off the console (e.g. after an emergency stop).
+    const char* stateName() const { return stateNames[currentState].name; }
     bool requestStateChange(int newState);
 
     // Set extended state variables (used when restoring from NVS)
@@ -138,6 +141,12 @@ private:
         uint32_t motionSettlingStarted = 0, motionWithinToleranceSince = 0;
         uint32_t longestMotionWithinToleranceMs = 0;
         double motionPeakError[ARM_COUNT] = {};
+        // Belt length when this settle attempt started: the failure log needs
+        // "did it travel at all", which the error alone cannot answer.
+        double motionStartLength[ARM_COUNT] = {};
+        // Jam window: pinned at full duty with no travel (see detectMotionStall).
+        uint32_t motionStallSince[ARM_COUNT] = {};
+        double motionStallAnchor[ARM_COUNT] = {};
         unsigned motionOutsideToleranceMask = 0;
         unsigned samplePositionMask = 0, samplePwmMask = 0;
         MaslowCalibrationStability::Diagnostics sampleDiagnostics;
@@ -157,13 +166,22 @@ private:
     uint32_t holdTraceStart = 0, holdTraceNext = 0;
     uint8_t  holdTraceSamples = 0;
     bool beginApplyTension();
-    bool failApplyTension(const char* reason, bool referenceInvalid);
+    // mechanicalStall marks a jam (full duty, no travel) rather than a precision
+    // miss: the belt reference stays valid but the machine must not keep pushing.
+    bool failApplyTension(const char* reason, bool referenceInvalid, bool mechanicalStall = false);
     bool applyTensionFeedbackHealthy(uint32_t now);
     bool savedAnchorHoldSettled();
     bool keepSettledSavedAnchorHold();
     bool updateApplyTensionHold(uint32_t now);
     void logSavedAnchorSettling(const char* result, uint32_t now) const;
     void logSavedAnchorSampling(const char* result) const;
+    // Bitmask of arms pinned at `fullDuty` with less than stallMinMotionMm of
+    // travel; the same signature the motion-stage guard uses, applied to the
+    // settle and Ready-hold phases.
+    unsigned detectMotionStall(uint32_t now, double fullDuty);
+    void     logStalledAxes(unsigned mask) const;
+    void     logUnsettledAxes(unsigned mask) const;
+    void     resetMotionStallTracking();
 
     // Store the previous state before entering RELEASE_TENSION
     int previousState = UNKNOWN;

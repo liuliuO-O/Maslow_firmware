@@ -268,6 +268,8 @@ double MotorUnit::getPositionError() {
 // Recomputes the PID and drives the output
 double MotorUnit::recomputePID() {
     calibrationHold.reset();
+    settleHold.reset();
+    settleHoldSequence = 0;
     _commandPWM = positionPID.getOutput(getPosition(), setpoint);
 
     motor.runAtPWM(_commandPWM);
@@ -286,6 +288,8 @@ bool MotorUnit::recomputeMotionPID() {
 
     motionPIDSequence = encoderSampleSequence;
     calibrationHold.reset();
+    settleHold.reset();
+    settleHoldSequence = 0;
     const double effort = positionPID.getOutput(position, setpoint);
     _commandPWM = std::lround(MaslowCalibrationHold::Controller::driveForEffort(effort, 1023.0));
     motor.runAtPWMDirect(static_cast<long>(_commandPWM));
@@ -309,6 +313,39 @@ bool MotorUnit::recomputeCalibrationHold() {
     }
     calibrationHoldSequence = encoderSampleSequence;
     _commandPWM = std::lround(calibrationHold.output());
+    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
+    return true;
+}
+
+// Fresh controller state for one settle attempt.  A repeated jog can land on the
+// same belt targets as the previous attempt, in which case Controller::update()
+// would not reset itself and would compute a velocity against a timestamp from
+// minutes ago.
+void MotorUnit::resetSettleHold() {
+    settleHoldSequence = 0;
+    settleHold.reset();
+}
+
+// Settle the belts to the final planned lengths with the breakaway assist.
+// 2026-11-17 11:15 field session A: this phase used recomputeMotionPID() (pure
+// P, no assist, 1023 cap).  BL stopped 3.398 mm short, stayed there for the
+// whole 4 s window (longest_in_tolerance_ms=0) and the operator could not tell
+// "no authority left" from "no force applied".  Same loop as the Ready hold,
+// different profile: assist up to maxDrivePWM, output up to the full 1023.
+bool MotorUnit::recomputeSettlePID() {
+    const double position = getPosition();
+    if (!hasFreshEncoderFeedback(static_cast<uint32_t>(millis())) || !std::isfinite(position) || !std::isfinite(setpoint)) {
+        stop();
+        return false;
+    }
+    if (settleHold.active() && settleHoldSequence == encoderSampleSequence) return true;
+
+    if (!settleHold.update(encoderSampleMillis, position, setpoint, MaslowCalibrationHold::settleProfile)) {
+        stop();
+        return false;
+    }
+    settleHoldSequence = encoderSampleSequence;
+    _commandPWM = std::lround(settleHold.output());
     motor.runAtPWMDirect(static_cast<long>(_commandPWM));
     return true;
 }
@@ -541,7 +578,9 @@ double MotorUnit::getCurrent() {
 void MotorUnit::stop() {
     calibrationHoldSequence = 0;
     motionPIDSequence = 0;
+    settleHoldSequence = 0;
     calibrationHold.reset();
+    settleHold.reset();
     motor.stop();
     _commandPWM = 0;
 }
@@ -625,7 +664,9 @@ void MotorUnit::reset() {
 void MotorUnit::resetPID() {
     calibrationHoldSequence = 0;
     motionPIDSequence = 0;
+    settleHoldSequence = 0;
     calibrationHold.reset();
+    settleHold.reset();
     positionPID.reset();
 }
 
