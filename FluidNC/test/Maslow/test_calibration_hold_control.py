@@ -201,6 +201,32 @@ int main(){
 }
 """)
 
+    def test_bootstrap_hold_matches_archived_damped_response(self):
+        self.run_cpp(r"""
+#include "CalibrationHoldController.h"
+#include <cassert>
+#include <cmath>
+using namespace MaslowCalibrationHold;
+int main() {
+    Controller c;
+    double position = 0, previous = 0, speed = 0, drive = 0;
+    assert(c.update(0, position, 0, bootstrapSampleProfile));
+    for (uint32_t tick = 1; tick <= 1800; ++tick) {
+        position = tick < 600 ? -1.1 : (tick < 1200 ? 3.4 : 0.0);
+        speed += (0.004 / 0.024) * ((position - previous) / 0.004 - speed);
+        const double effort = -300.0 * position - 8.0 * speed;
+        const double boost = 75.0 * std::clamp(effort / 150.0, -1.0, 1.0);
+        const double desired = std::clamp(effort * (948.0 / 1023.0) + boost, -600.0, 600.0);
+        drive = std::clamp(desired, drive - 10.0, drive + 10.0);
+        assert(c.update(tick * 4, position, 0, bootstrapSampleProfile));
+        assert(std::abs(c.output() - drive) < 1e-8 && c.assistOutput() == 0);
+        if (tick == 599) assert(c.stuckMs() == 0);
+        if (tick == 1199) assert(c.stuckMs() >= breakawayStuckLimitMs);
+        previous = position;
+    }
+}
+""")
+
     def test_motor_hold_uses_fresh_feedback_and_resets_on_stop(self):
         source=(ROOT/'FluidNC/src/Maslow/MotorUnit.cpp').read_text(encoding='utf-8-sig')
         header=(ROOT/'FluidNC/src/Maslow/MotorUnit.h').read_text(encoding='utf-8-sig')
@@ -236,7 +262,7 @@ public:
  bool stallUnloadActive(uint32_t now) const { return static_cast<int32_t>(unloadUntilMs-now)>0; }
  double getPosition(){return actual;}
  bool hasFreshEncoderFeedback(uint32_t now) const { return encoderSampleSequence && now-encoderSampleMillis<=100; }
- bool recomputeCalibrationHold();void stop();double recomputePID();bool recomputeMotionPID();void resetPID();
+ bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile = MaslowCalibrationHold::holdProfile);void stop();double recomputePID();bool recomputeMotionPID();void resetPID();
  bool recomputeSettlePID();void resetSettleHold();
 };
 PRODUCTION

@@ -107,8 +107,12 @@ struct Axis {
     void reset(){}
     void resetPID(){}
     double recomputePID(){++pids;pwm=std::max(-1023.0,std::min(1023.0,(target-position)*300));return pwm;}
-    bool recomputeCalibrationHold(){if(!holdHealthy){pwm=0;return false;}recomputePID();return true;}
-    bool pull_tight(int){++pulls;pwm=-500;if(pulls>=finishAfter){stop();return true;}return false;}
+    bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile){
+        if(!holdHealthy){pwm=0;return false;}
+        recomputePID();pwm=std::clamp(pwm,-profile.driveLimitPwm,profile.driveLimitPwm);return true;
+    }
+    bool lastHoldAfterTight=true;
+    bool pull_tight(int,bool holdAfterTight=true){lastHoldAfterTight=holdAfterTight;++pulls;pwm=-500;if(pulls>=finishAfter){stop();return true;}return false;}
 };
 using MotorUnit = Axis;
 struct Machine {
@@ -150,6 +154,7 @@ bool snapshot(Calibration& c,float out[4]) {
 int main() {
     float out[4]={};
     Calibration c;setup(c);prime(c,out);
+    for(auto& axis:Maslow.axis) assert(!axis.lastHoldAfterTight);
     int pulls[4],sets[4];double targets[4];
     for(int i=0;i<4;i++){pulls[i]=Maslow.axis[i].pulls;sets[i]=Maslow.axis[i].sets;targets[i]=Maslow.axis[i].target;}
     // Warm-ups and retained samples observe the same references and preload.
@@ -200,7 +205,7 @@ int main() {
     for(const auto& line:logs){
         if(line.find("8 秒稳定窗口诊断")!=std::string::npos)sawDiagnostic=true;
         if(line.find("8 秒内未能稳定采样")!=std::string::npos)sawTimeout=true;
-        if(line.find("右下(BR)")!=std::string::npos&&line.find("偏差 11.7 mm，PWM -1023")!=std::string::npos
+        if(line.find("右下(BR)")!=std::string::npos&&line.find("偏差 11.7 mm，PWM -600")!=std::string::npos
            &&line.find("电流 0 ADC，读取失败 0")!=std::string::npos)sawArmDetail=true;
     }
     assert(sawDiagnostic&&sawTimeout&&sawArmDetail);
@@ -218,9 +223,17 @@ int main() {
     // The new policy is limited to active horizontal calibration's first six points.
     Calibration tension;setup(tension);tension.calibrationInProgress=false;
     assert(!step(tension,out));assert(tension.horizontalSampling.point==-1);
+    Calibration precision;setup(precision);precision.calibrationBootstrap17=false;prime(precision,out);
+    Maslow.axis[_TR].position+=3;assert(!step(precision,out));
+    assert(Maslow.axis[_TR].pwm==-800 && Maslow.axis[_BR].lastHoldAfterTight);
     Calibration vertical;setup(vertical);vertical.orientation=VERTICAL;
     step(vertical,out);assert(vertical.horizontalSampling.point==-1);
-    Calibration grid;setup(grid);step(grid,out,6);assert(grid.horizontalSampling.point==-1);
+    Calibration grid;setup(grid);assert(step(grid,out,6) && grid.horizontalSampling.point==-1);
+    assert(!Maslow.axis[_BL].lastHoldAfterTight && !Maslow.axis[_BR].lastHoldAfterTight);
+    assert(step(grid,out,6)); // Both pulls can qualify again at the same waypoint.
+    Calibration latePrecision;setup(latePrecision);latePrecision.calibrationBootstrap17=false;
+    assert(step(latePrecision,out,6));
+    assert(Maslow.axis[_BL].lastHoldAfterTight && Maslow.axis[_BR].lastHoldAfterTight);
 }
 """.replace("PRODUCTION",production))
 

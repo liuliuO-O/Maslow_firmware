@@ -1,5 +1,29 @@
 <img src="https://github.com/bdring/FluidNC/wiki/images/logos/FluidNC.svg" width="600">
 
+## Maslow S3 水平 17 点建锚校准（2026-11-18）
+
+11 月 10 日 18:51 的实机完成了水平 `Find Anchors / bootstrap17`。该轮 17 点拟合 RMS 为 **1.524 mm**，最大单带残差为 **3.633 mm**。这些数值描述历史带长拟合结果。新构建的拟合结果和实际刀尖 XY 精度均需分别实测。
+
+### 恢复了哪些动作
+
+- 前六点沿用「四带初拉紧 → 固定上方两带参考 → 下方两带依次拉紧 → 带长稳定后采样」。水平建锚的判紧动作恢复为达标即停。采集器再次请求拉紧时，占空比从零重新爬升，包括第 7 至 17 点的重复采集。
+- 前六点采样保位恢复历史阻尼控制，位置增益 300，速度阻尼 8，速度滤波 20 ms，输出上限 600 PWM，变化率上限 2500 PWM/s。此阶段关闭后来加入的静摩擦辅助加力。25 mm 持续满输出保护按实际的 600 PWM 上限判断。
+- 改动限于水平 17 点建锚。日常收带、Apply Tension、点动和运动后落定沿用各自的控制参数。固件保留编码器反馈检查、拉紧堵转断输出、急停和后段四带轨迹跟踪。稳定采样仍要求四带同时处于目标 ±1 mm 内，连续 750 ms 内波动 ≤0.5 mm。
+
+### 版本依据和复验
+
+11 月 10 日晚间日志从第 13 点开始，保留了最终 17 组数据。由归档 CSV 的 68 个带长残差复算得到 RMS 1.52453 mm、最大值 3.63372 mm。次日上午刷机前的 8 MB 备份中，启动分区 app0 的应用与 `maslow-s3-calibration-hold-damped-20261110.bin` 逐字节相同，SHA-256 为 `0cd999d7110e8b003d9cec6576e2274ad362bb23bd2d77727b5306b06606f2a5`。11 月 11 日 15:28 完成的另一轮实机日志记录了前六点的 600 PWM 保位参数。11 月 10 日成功当刻的镜像哈希仍缺少直接记录。
+
+历史记录可在开发机 `D:/MaslowDev/logs/` 下按文件名复查：
+
+- `calibration17-user-success-20261110-snapshot-20261111.log` 和 `calibration17-user-success-20261110-measurements.csv` 保存晚间成功轮的串口输出和带长数据。
+- `saved-anchor-restore-preflash-20261111.bin` 和 `saved-anchor-recovery-before-20261111-102459/manifest.json` 可用于核对镜像和源码快照。
+- `calibration17-recheck-20261111.log` 保存次日从前六点到全部完成的记录。
+
+本次验证使用 `platformio run -e wifi_s3` 和 `python -m unittest discover -s FluidNC/test/Maslow -p "test_*.py" -v`。S3 编译成功，76 项主机测试通过 74 项。新增回归逐帧对照旧版阻尼输出，并覆盖重复判紧和故障断输出。其余两项在 `test_encoder_feedback.py` 提取旧源码片段时出错，已在改动前的 `6d32f82` 复现。
+
+实机对照时，使用相同的水平 17 点配置、工作面和起始摆位，记录本次固件版本、从第 1 点起的串口输出和最终拟合结果。特别比较第 2 点采完到第 3 点移动时的左上目标与实测带长。11 月 18 日故障轮该处曾差 296.293 mm；前六点按计划 XY 判定移动结束，这次恢复仍保留该历史行为。最终以完整 17 点、各点带长及拟合 RMS／最大残差评估恢复效果。
+
 ## Introduction
 
 **FluidNC** is a CNC firmware optimized for the ESP32 controller. It is the next generation of firmware from the creators of Grbl_ESP32. It includes a web based UI and the flexibility to operate a wide variety of machine types. This includes the ability to control machines with multiple tool types such as laser plus spindle or a tool changer.  

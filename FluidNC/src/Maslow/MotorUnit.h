@@ -175,7 +175,7 @@ public:
     }
     double   recomputePID();
     bool     recomputeMotionPID();
-    bool     recomputeCalibrationHold();
+    bool     recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile = MaslowCalibrationHold::holdProfile);
     // Post-jog settle to the final planned belt lengths.  Uses the breakaway
     // assist with the full bridge range instead of the pure-P motion loop, so a
     // millimetre-scale static-friction residual still has authority to move.
@@ -197,7 +197,7 @@ public:
     bool     comply();
     bool     retract();
     bool     extend(double targetLength);
-    bool     pull_tight(int currentThreshold);
+    bool     pull_tight(int currentThreshold, bool holdAfterTight = true);
     // Latching diagnostics for the tensioning path.  A latched fault suppresses
     // all further pull_tight output until reset()/stop(), so a jam cannot turn
     // into a sustained full-duty command that trips the driver protection.

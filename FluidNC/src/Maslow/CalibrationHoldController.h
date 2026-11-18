@@ -83,6 +83,8 @@ struct Profile {
     bool     releaseOnMotion   = false;
 };
 
+// Fixed-reference sampling used by the November 10 horizontal bootstrap build.
+constexpr Profile bootstrapSampleProfile{0.0, 600.0};
 constexpr Profile holdProfile{};
 // Settle profile.  2026-11-17 11:15 field session A: the post-jog settle ran
 // the pure-P motion controller (P 300, I 0, D 0, no assist, 1023 cap) and BL
@@ -159,7 +161,9 @@ public:
         // jammed: resting at the edge of the assist band is a normal hold.
         const bool jammed = std::fabs(error) > profile.jamErrorMm
                         && std::fabs(speed) < breakawaySpeedMmPerSecond;
-        stuckMs_ = (jammed && assist >= profile.assistLimitPwm - 1.0) ? stuckMs_ + elapsed : 0;
+        // With no breakaway assist, only time at the actual drive limit counts.
+        const bool saturated = profile.assistLimitPwm > 0.0 ? assist >= profile.assistLimitPwm - 1.0 : atLimit();
+        stuckMs_ = (jammed && saturated) ? stuckMs_ + elapsed : 0;
         const double direction = error < 0.0 ? -1.0 : 1.0;
         const double effort = proportionalGain * error - velocityDamping * speed + direction * assist;
         const double desired = driveForEffort(effort, profile.driveLimitPwm);

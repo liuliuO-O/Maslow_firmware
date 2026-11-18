@@ -411,14 +411,14 @@ bool MotorUnit::recomputeMotionPID() {
 //------------------------------------------------------ Homing/calibration functions
 //------------------------------------------------------
 
-bool MotorUnit::recomputeCalibrationHold() {
+bool MotorUnit::recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile) {
     if (!hasFreshEncoderFeedback(static_cast<uint32_t>(millis()))) {
         stop();
         return false;
     }
     if (calibrationHold.active() && calibrationHoldSequence == encoderSampleSequence) return true;
 
-    if (!calibrationHold.update(encoderSampleMillis, getPosition(), setpoint)) {
+    if (!calibrationHold.update(encoderSampleMillis, getPosition(), setpoint, profile)) {
         stop();
         return false;
     }
@@ -510,7 +510,7 @@ bool MotorUnit::retract() {
 }
 
 // Pulls the belt until we hit a current treshold; returns true when done
-bool MotorUnit::pull_tight(int currentThreshold) {
+bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight) {
     const unsigned long now = millis();
     //call at most every 5ms
     if (now - lastCallToRetract < 4) {
@@ -531,11 +531,14 @@ bool MotorUnit::pull_tight(int currentThreshold) {
     // Once tight, hold the duty that produced that decision instead of ramping up
     // from zero again.  Every re-ramp used to add another inward nudge every
     // ~130 ms for as long as a neighbouring belt was still tightening.
-    if (tightOutcome_ == TIGHT_OK) {
+    if (holdAfterTight && tightOutcome_ == TIGHT_OK) {
         motor.backward(tightHoldPwm);
         _commandPWM = -tightHoldPwm;
         return false;
     }
+
+    // Bootstrap acquisition starts a fresh ramp on the next call after success.
+    tightOutcome_ = TIGHT_PULLING;
 
     //Gradually increase the pulling speed
     if (random(0, 2) == 1) {
@@ -618,7 +621,7 @@ bool MotorUnit::pull_tight(int currentThreshold) {
             retract_speed    = 0;
             retract_baseline = 700;
             tightOutcome_    = TIGHT_OK;
-            tightHoldPwm     = holdPwm;
+            tightHoldPwm     = holdAfterTight ? holdPwm : 0;
             // One INFO line per belt per tensioning attempt: the operator needs the
             // decision and the held duty without turning on Debug (Debug also emits
             // CALDIAG trace every 500 ms during calibration).
@@ -627,14 +630,14 @@ bool MotorUnit::pull_tight(int currentThreshold) {
                      << " | 判据 "
                      << (diagnosticAbsolute ? (diagnosticIncrement ? "绝对+增量" : "绝对电流")
                                             : "电流增量")
-                     << " | 保持占空比 " << holdPwm << " (上限 " << tightHoldPwmCap << ")");
+                     << " | 保持占空比 " << tightHoldPwm << " (上限 " << tightHoldPwmCap << ")");
             log_debug("CALDIAG tight_success axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
                      << " reason=" << (diagnosticAbsolute ? (diagnosticIncrement ? "both" : "absolute") : "increment")
                      << " adc=" << currentMeasurement << " threshold=" << currentThreshold
                      << " baseline=" << diagnosticBaseline
                      << " delta=" << (currentMeasurement - diagnosticBaseline)
                      << " delta_threshold=" << incrementalThreshold << " hits=" << diagnosticHits
-                     << " pwm_before_stop=" << diagnosticPWM << " hold_pwm=" << holdPwm << " pos=" << getPosition());
+                     << " pwm_before_stop=" << diagnosticPWM << " hold_pwm=" << tightHoldPwm << " pos=" << getPosition());
             return true;
         } else {
             return false;

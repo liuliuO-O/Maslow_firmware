@@ -81,7 +81,7 @@ struct MotorUnit {
     double getPosition() { return pos; }
     double getMotorCurrent() { return motor.current; }
     void   stop() { motor.stop(); _commandPWM = 0; }
-    bool   pull_tight(int currentThreshold);
+    bool   pull_tight(int currentThreshold, bool holdAfterTight = true);
 };
 
 BLOCK
@@ -155,6 +155,25 @@ int main() {
             assert(taut.motor.pwm == held);
             assert(!taut.tightFault());
         }
+    }
+
+    // Bootstrap can acquire consecutive samples. A fault still wins over a new ramp.
+    {
+        MotorUnit sample;
+        sample.motor.current = 1350;
+        for (int acquisition = 0; acquisition < 2; ++acquisition) {
+            bool tight = false;
+            for (int i = 0; i < 200 && !tight; ++i) {
+                clockMs += 4;
+                tight = sample.pull_tight(1300, false);
+            }
+            assert(tight && sample.motor.pwm == 0 && sample.tightHoldPwm == 0);
+        }
+        clockMs += 4;
+        assert(!sample.pull_tight(1300, false) && sample.retract_speed <= 1);
+        sample.tightOutcome_ = MotorUnit::TIGHT_STALLED;
+        clockMs += 4;
+        assert(!sample.pull_tight(1300, false) && sample.motor.pwm == 0);
     }
 
     // 5) Reset clears the latch so a later phase can tension again.

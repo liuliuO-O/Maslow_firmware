@@ -2219,6 +2219,8 @@ bool Calibration::failHorizontalSampling(const char* reason, unsigned affectedBe
 }
 
 bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, int point) {
+    const auto& profile = calibrationBootstrap17 ? MaslowCalibrationHold::bootstrapSampleProfile : MaslowCalibrationHold::holdProfile;
+    const bool holdAfterTight = !calibrationBootstrap17;
     const unsigned long now = millis();
     constexpr unsigned long tensionTimeoutMs = 30000;
     constexpr unsigned long settlingTimeoutMs = 8000;
@@ -2258,7 +2260,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
                                                       : "初次拉紧时带长不变化（堵转，已停止加力）",
                                               1U << arm);
             }
-            if (belt.pull_tight(current)) horizontalTight[arm] = true;
+            if (belt.pull_tight(current, holdAfterTight)) horizontalTight[arm] = true;
         }
         diagnosticTightMask = (horizontalTight[_TL] ? 1U : 0U) | (horizontalTight[_TR] ? 2U : 0U)
                            | (horizontalTight[_BL] ? 4U : 0U) | (horizontalTight[_BR] ? 8U : 0U);
@@ -2277,7 +2279,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
         horizontalSampling.phaseStarted = now;
         log_debug("CALDIAG hold_policy kp=" << MaslowCalibrationHold::proportionalGain
                  << " kd=" << MaslowCalibrationHold::velocityDamping
-                 << " effective_pwm_limit=" << MaslowCalibrationHold::maxDrivePWM
+                 << " effective_pwm_limit=" << profile.driveLimitPwm
                  << " pwm_slew_per_s=" << MaslowCalibrationHold::maxSlewPWMPerSecond);
         log_debug("CALDIAG fixed_reference wp=" << point << " TL=" << Maslow.axis[_TL].getTarget()
                  << " TR=" << Maslow.axis[_TR].getTarget());
@@ -2301,19 +2303,19 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
             return failHorizontalSampling("下方皮带拉紧超过 30 秒", pending);
         }
         for (int arm = _TL; arm <= _TR; ++arm) {
-            if (!Maslow.axis[arm].recomputeCalibrationHold())
+            if (!Maslow.axis[arm].recomputeCalibrationHold(profile))
                 return failHorizontalSampling("保位编码器数据过期或无效", 1U << arm, true);
         }
         // Keep a completed bottom belt at its captured position while the other
         // belt tightens. Previously it was left without active position control.
         for (int arm = _BL; arm <= _BR; ++arm) {
-            if (horizontalTight[arm] && !Maslow.axis[arm].recomputeCalibrationHold())
+            if (horizontalTight[arm] && !Maslow.axis[arm].recomputeCalibrationHold(profile))
                 return failHorizontalSampling("保位编码器数据过期或无效", 1U << arm, true);
         }
         const int first = horizontalSampling.firstBottom;
         const int second = first == _BL ? _BR : _BL;
         const int pulling = !horizontalTight[first] ? first : second;
-        if (!horizontalTight[pulling] && Maslow.axis[pulling].pull_tight(current)) {
+        if (!horizontalTight[pulling] && Maslow.axis[pulling].pull_tight(current, holdAfterTight)) {
             horizontalTight[pulling] = true;
             Maslow.axis[pulling].setTarget(Maslow.axis[pulling].getPosition());
             Maslow.axis[pulling].resetPID();
@@ -2327,7 +2329,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
     } else {
         diagnosticStage("horizontal_settle_fixed_reference");
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-            if (!Maslow.axis[arm].recomputeCalibrationHold())
+            if (!Maslow.axis[arm].recomputeCalibrationHold(profile))
                 return failHorizontalSampling("保位编码器数据过期或无效", 1U << arm, true);
         }
         diagnosticTightMask = 15U;
@@ -2347,7 +2349,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         if ((arm == _TL || arm == _TR || horizontalTight[arm])
             && std::fabs(Maslow.axis[arm].getPosition() - Maslow.axis[arm].getTarget()) > 25.0
-            && std::fabs(Maslow.axis[arm].getMotorPower()) >= MaslowCalibrationHold::maxDrivePWM - 1.0)
+            && std::fabs(Maslow.axis[arm].getMotorPower()) >= profile.driveLimitPwm - 1.0)
             holdConflict |= 1U << arm;
     }
     if (holdConflict) {
@@ -2367,7 +2369,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
             auto& belt = Maslow.axis[arm];
             if (std::fabs(belt.getPosition() - belt.getTarget()) > MaslowCalibrationStability::maxPositionErrorMm)
                 errMask |= 1U << arm;
-            if (std::fabs(belt.getMotorPower()) >= 1000.0) fullPwmMask |= 1U << arm;
+            if (std::fabs(belt.getMotorPower()) >= profile.driveLimitPwm - 1.0) fullPwmMask |= 1U << arm;
             if (belt.getDriveLossEvents() > 0) driveLossMask |= 1U << arm;
         }
         log_error("校准停止 | 第 " << horizontalSampling.point + 1
@@ -2719,10 +2721,11 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
             holdAxis1->recomputePID();
             holdAxis2->recomputePID();
 
-            if (pullAxis1->pull_tight(current)) {
+            const bool holdAfterTight = !(calibrationInProgress && calibrationBootstrap17);
+            if (pullAxis1->pull_tight(current, holdAfterTight)) {
                 pull1_tight = true;
             }
-            if (pullAxis2->pull_tight(current)) {
+            if (pullAxis2->pull_tight(current, holdAfterTight)) {
                 pull2_tight = true;
             }
 
