@@ -2718,10 +2718,21 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
                     }
                     break;
             }
-            holdAxis1->recomputePID();
-            holdAxis2->recomputePID();
+            const bool bootstrap = calibrationInProgress && calibrationBootstrap17;
+            if (bootstrap) {
+                for (auto* belt : {holdAxis1, holdAxis2}) {
+                    if (!belt->recomputeCalibrationHold(MaslowCalibrationHold::bootstrapSampleProfile)) {
+                        const unsigned mask = 1U << (belt - Maslow.axis);
+                        horizontalSampling.point = waypoint;
+                        return failHorizontalSampling("采样保位反馈过期或无效", mask, true);
+                    }
+                }
+            } else {
+                holdAxis1->recomputePID();
+                holdAxis2->recomputePID();
+            }
 
-            const bool holdAfterTight = !(calibrationInProgress && calibrationBootstrap17);
+            const bool holdAfterTight = !bootstrap;
             if (pullAxis1->pull_tight(current, holdAfterTight)) {
                 pull1_tight = true;
             }
@@ -3039,6 +3050,17 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         Maslow.eStop("Invalid calibration movement coordinates");
         return false;
     }
+    const bool bootstrapTravel = calibrationBootstrap17 && orientation == HORIZONTAL;
+    if (bootstrapTravel) {
+        Maslow.serviceMotionDrive();
+        const auto now = static_cast<uint32_t>(millis());
+        for (auto& belt : Maslow.axis) {
+            if (!belt.hasFreshEncoderFeedback(now) || !std::isfinite(belt.getPosition())) {
+                Maslow.eStop("Calibration move lost belt feedback");
+                return false;
+            }
+        }
+    }
     if (std::abs(toX - fromX) < 1e-6 && std::abs(toY - fromY) < 1e-6) {
         for (int arm = 0; arm < ARM_COUNT; ++arm) {
             Maslow.axis[arm].setTarget(Maslow.axis[arm].getPosition());
@@ -3053,8 +3075,8 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
     const bool withSlack = waypoint <= recomputePoints[0];
     diagnosticMoveTracking(withSlack);
 
-    if (calibrationBootstrap17 && orientation == HORIZONTAL && !withSlack) {
-        return moveCalibratedHorizontal(fromX, fromY, toX, toY);
+    if (bootstrapTravel && (!withSlack || measurementState.travelStarted)) {
+        return moveCalibratedHorizontal(fromX, fromY, toX, toY, withSlack);
     }
 
     //This runs once at the beginning of the move
@@ -3098,11 +3120,12 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
             brExtending = false;
         }
 
-        //Set the target to the starting position
+        // A sampled axis must not keep its last hold output during slack release.
+        if (bootstrapTravel) Maslow.stopMotors();
         Maslow.setTargets(fromX, fromY, 0);
     }
 
-    //Decompress belts for 500ms...this happens by returning right away before running any of the rest of the code
+    //Decompress belts for 750ms...this happens by returning right away before running any of the rest of the code
     if (millis() - moveBeginTimer < 750 && withSlack) {
         if (orientation == VERTICAL) {
             Maslow.axis[_TL].recomputePID();
@@ -3139,6 +3162,8 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         Maslow.stopMotors();
         return false;
     }
+
+    if (bootstrapTravel) return moveCalibratedHorizontal(fromX, fromY, toX, toY, true);
 
     //Set the targets
     Maslow.setTargets(Maslow.getTargetX() + xStepSize, Maslow.getTargetY() + yStepSize, 0);
@@ -3238,8 +3263,8 @@ void Calibration::finishCalibrationMove(int direction) {
     measurementState.moveNeedsInit = true;
 }
 
-// Once the first anchor fit is available, advance all four belts on a shared XY trajectory.
-bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY) {
+// Before the first fit only the retracting sides track position. After it, all four do.
+bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack) {
     constexpr double peakSpeedMmPerSecond = 30.0;
     constexpr double endpointToleranceMm = 2.0;
     constexpr unsigned long settledMs = 150;
@@ -3251,13 +3276,25 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     const double durationMs = std::max(500.0, 1875.0 * std::hypot(dx, dy) / peakSpeedMmPerSecond);
     const unsigned long now = millis();
     auto& move = measurementState;
-    if (move.moveNeedsInit) {
+    const bool slack[ARM_COUNT] = {
+        withSlack && move.tlExtending, withSlack && move.trExtending,
+        withSlack && move.blExtending, withSlack && move.brExtending
+    };
+    if (!move.travelStarted) {
+        if (std::all_of(slack, slack + ARM_COUNT, [](bool releasing) { return releasing; })) {
+            Maslow.eStop("Calibration move has no tracking belt");
+            return false;
+        }
         if (!getKinematics()) {
             Maslow.eStop("Kinematics unavailable for calibration move");
             return false;
         }
         move.moveNeedsInit = false;
+        move.travelStarted = true;
+        move.progressArm = -1;
+        for (auto& excursion : move.excursion) excursion = {};
         move.moveBegin = move.moveLastUpdate = now;
+        Maslow.stopMotors();
         move.moveElapsedMs = 0;
         move.stabilizeTimer = 0;
         Maslow.setTargets(fromX, fromY, 0);
@@ -3269,35 +3306,72 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             axis.setTarget(axis.getPosition());
             axis.resetPID();
         }
+        log_info("校准转点 | 第 " << waypoint + 1 << " 点 | 起点实测减几何带长 TL/TR/BL/BR (mm) "
+                 << move.moveBeltOffset[_TL] << "/" << move.moveBeltOffset[_TR] << "/"
+                 << move.moveBeltOffset[_BL] << "/" << move.moveBeltOffset[_BR]);
         log_debug("CALDIAG move_profile wp=" << waypoint << " duration_ms=" << durationMs
                  << " peak_speed_mm_s=" << peakSpeedMmPerSecond);
     }
 
-    if (now - move.moveBegin >= 3.0 * durationMs + 3000.0) {
-        int worstArm = _TL;
-        for (int arm = _TR; arm < ARM_COUNT; ++arm) {
-            if (std::fabs(Maslow.axis[arm].getPositionError()) > std::fabs(Maslow.axis[worstArm].getPositionError()))
-                worstArm = arm;
+    int worstArm = -1;
+    int oscillatingArm = -1;
+    double maxError = 0.0;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        const double signedError = Maslow.axis[arm].getPositionError();
+        const double error = std::fabs(signedError);
+        if (!std::isfinite(error)) {
+            Maslow.eStop("Calibration move lost belt feedback");
+            return false;
         }
-        auto& belt = Maslow.axis[worstArm];
+        if (slack[arm]) continue;
+        // Ignore small zero crossings. Count excursions beyond both pause limits
+        // even if a different belt has the largest error on the next update.
+        if (error >= calibrationMovePauseTrackingErrorMm) {
+            auto& excursion = move.excursion[arm];
+            const int side = signedError > 0 ? 1 : -1;
+            if (excursion.side && side != excursion.side) {
+                if (excursion.reversed && now - excursion.lastReversal <= 2000) oscillatingArm = arm;
+                excursion.lastReversal = now;
+                excursion.reversed = true;
+            }
+            excursion.side = side;
+        }
+        if (worstArm < 0 || error > maxError) {
+            worstArm = arm;
+            maxError = error;
+        }
+    }
+
+    // A paused segment must see real recovery. One encoder count must not renew
+    // the timer. The absolute timeout also bounds alternating errors across arms.
+    if (maxError < calibrationMovePauseTrackingErrorMm) {
+        move.progressArm = -1;
+    } else if (move.progressArm != worstArm || move.progressError - maxError >= 0.5) {
+        move.progressArm = worstArm;
+        move.progressError = maxError;
+        move.progressCheckedAt = now;
+    }
+    const bool stalled = move.progressArm >= 0 && now - move.progressCheckedAt >= 2000;
+    if (oscillatingArm >= 0 || stalled || now - move.moveBegin >= 3.0 * durationMs + 3000.0) {
+        const int faultArm = oscillatingArm >= 0 ? oscillatingArm : worstArm;
+        auto& belt = Maslow.axis[faultArm];
         const int point = waypoint + 1;
         const bool stillMoving = move.moveElapsedMs < durationMs;
         const double actual = belt.getPosition(), target = belt.getTarget();
         const double pwm = belt.getMotorPower(), current = belt.getMotorCurrent();
-        const auto readFailures = static_cast<unsigned>(belt.getEncoderReadFailures() - diagnosticEncoderBaseline[worstArm]);
+        const auto readFailures = static_cast<unsigned>(belt.getEncoderReadFailures() - diagnosticEncoderBaseline[faultArm]);
         const char* labels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
         Maslow.eStop("Calibration move failed to track or settle");
-        log_error("校准停止 | 第 " << point << " 点 | " << (stillMoving ? "移动跟踪超时" : "到点后稳定超时")
-                  << " | 偏差最大 " << labels[worstArm] << "，实测 " << actual << " / 目标 " << target
+        const char* reason = stillMoving ? "移动跟踪超时" : "到点后稳定超时";
+        if (stalled) reason = "暂停后跟踪无进展";
+        if (oscillatingArm >= 0) reason = "带长反复越过目标";
+        log_error("校准停止 | 第 " << point << " 点 | " << reason
+                  << " | 触发带 " << labels[faultArm] << "，实测 " << actual << " / 目标 " << target
                   << " mm，偏差 " << actual - target << " mm，PWM " << pwm << "，电流 " << current
                   << " ADC，读取失败 " << readFailures);
         return false;
     }
 
-    double maxError = 0.0;
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        maxError = std::max(maxError, std::fabs(Maslow.axis[arm].getPositionError()));
-    }
     // Slow the common trajectory as any belt falls behind. Bound the advance after loop delays.
     const double pace = std::max(0.0, std::min(1.0, (calibrationMovePauseTrackingErrorMm - maxError)
                                                       / (calibrationMovePauseTrackingErrorMm - endpointToleranceMm)));
@@ -3310,11 +3384,16 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         auto& axis = Maslow.axis[arm];
         axis.setTarget(axis.getTarget() + move.moveBeltOffset[arm]);
+        if (slack[arm]) {
+            axis.comply();
+        } else if (!axis.recomputeCalibrationHold(MaslowCalibrationHold::bootstrapTravelProfile)) {
+            Maslow.eStop("Calibration move lost tracking feedback");
+            return false;
+        }
     }
-    Maslow.recomputePID();
     if (!calibrationInProgress) return false;
 
-    // Keep tracking the same final targets until all four belts are in tolerance.
+    // Only position-controlled belts have a meaningful endpoint tolerance.
     if (t < 1.0 || maxError > endpointToleranceMm) {
         move.stabilizeTimer = 0;
         return false;
@@ -3325,6 +3404,10 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     move.stabilizeTimer = 0;
     log_debug("CALDIAG move_settled wp=" << waypoint << " max_error_mm=" << maxError
              << " elapsed_ms=" << static_cast<unsigned int>(now - move.moveBegin));
+    // The acquisition starts after a pause. Do not leave the travel drive or
+    // its filtered velocity active across that transition to a fixed reference.
+    Maslow.stopMotors();
+    move.travelStarted = false;
     finishCalibrationMove(get_direction(fromX, fromY, toX, toY));
     return true;
 }

@@ -512,8 +512,11 @@ void Maslow_::recomputePID() {
         }
     }
 
-    digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
+    serviceMotionDrive();
+}
 
+void Maslow_::serviceMotionDrive() {
+    digitalWrite(coolingFanPin, HIGH);
     static bool driveFaultActive = false;
     const bool driveFault = digitalRead(SERVOFAULT) == 1;
     if (driveFault && !driveFaultActive) {

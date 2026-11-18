@@ -93,6 +93,7 @@ public:
     double getTargetY();
     double getTargetZ();
     void   recomputePID();
+    void   serviceMotionDrive();
     /** Drives all four belts to the final planned lengths with the breakaway
      *  assist settle profile.  Returns false if an axis has no fresh encoder
      *  sample.  Used only by the post-jog settle; real motion keeps using

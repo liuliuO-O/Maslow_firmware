@@ -81,10 +81,17 @@ struct Profile {
     // traversed on a saturated drive plus a standing assist overshoots, and the
     // settle only needs the assist long enough to break static friction.
     bool     releaseOnMotion   = false;
+    bool     movingReference   = false;  // Keep filter and slew history across trajectory samples.
 };
 
 // Fixed-reference sampling used by the November 10 horizontal bootstrap build.
 constexpr Profile bootstrapSampleProfile{0.0, 600.0};
+constexpr Profile bootstrapTravelProfile = [] {
+    Profile p = bootstrapSampleProfile;
+    p.driveLimitPwm = 800.0;
+    p.movingReference = true;
+    return p;
+}();
 constexpr Profile holdProfile{};
 // Settle profile.  2026-11-17 11:15 field session A: the post-jog settle ran
 // the pure-P motion controller (P 300, I 0, D 0, no assist, 1023 cap) and BL
@@ -123,7 +130,7 @@ public:
     }
     bool update(uint32_t now, double position, double target, const Profile& profile) {
         if (!std::isfinite(position) || !std::isfinite(target)) { reset(); return false; }
-        if (!initialized || target != reference) {
+        if (!initialized || (!profile.movingReference && target != reference)) {
             initialized = true;
             reference = target;
             lastPosition = position;

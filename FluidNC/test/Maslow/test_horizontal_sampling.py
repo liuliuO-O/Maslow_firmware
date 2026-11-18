@@ -1,5 +1,6 @@
 """Exercise fixed-reference bootstrap sampling with production C++ and simulated I/O."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,6 +19,196 @@ class HorizontalSamplingTest(unittest.TestCase):
             subprocess.run(compiler_command(root)+["-std=c++17","-O0","-I",str(folder),
                 "-I",str(root/"FluidNC/src/Maslow"),str(cpp),"-o",str(binary)],check=True)
             subprocess.run([str(binary)],check=True)
+
+    def test_bootstrap_travel_tracks_measured_lengths_and_stops_on_faults(self):
+        root = Path(__file__).resolve().parents[3]
+        source = (root / "FluidNC/src/Maslow/Calibration.cpp").read_text(encoding="utf-8-sig")
+        constants = "\n".join(re.findall(
+            r"^\s*(?:constexpr double (?:FITNESS_|calibrationMovePauseTrackingErrorMm)|static constexpr float BOOTSTRAP17_).*?;",
+            source, re.MULTILINE))
+        production = constants + "\n" + "\n".join(extract_function(source, signature) for signature in (
+            "bool Calibration::generate_calibration_grid(",
+            "int Calibration::get_direction(", "void Calibration::finishCalibrationMove(",
+            "bool Calibration::move_with_slack(", "bool Calibration::moveCalibratedHorizontal(",
+        ))
+        self.compile_and_run(r"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <sstream>
+#include <string>
+#define private public
+#include "Calibration.h"
+#undef private
+using std::abs;
+unsigned long clockMs = 100;
+unsigned long millis() { return clockMs; }
+void serviceCalibrationWatchdogs(bool) {}
+std::string M = "Maslow";
+std::string lastError;
+#define log_info(message) do { std::ostringstream s; s << message; } while(false)
+#define log_debug(message) log_info(message)
+#define log_error(message) do { std::ostringstream s; s << message; lastError=s.str(); } while(false)
+struct Geometry {
+    float getTlX() { return 0; }
+    float getTrX() { return 1000; }
+    float getBlY() { return 0; }
+    float getTlY() { return 1100; }
+    double computeTL(double x,double y,int) { return 1000+x+y/2; }
+    double computeTR(double x,double y,int) { return 1000-x+y/2; }
+    double computeBL(double x,double y,int) { return 1000+x-y/2; }
+    double computeBR(double x,double y,int) { return 1000-x-y/2; }
+} geometry;
+Geometry* getKinematics() { return &geometry; }
+struct Axis {
+    double position=1000, target=1000, drive=0, peak=0;
+    unsigned tracks=0, releases=0;
+    bool fresh=true;
+    MaslowCalibrationHold::Controller controller;
+    bool hasFreshEncoderFeedback(unsigned long) { return fresh; }
+    double getPosition() { return position; }
+    double getTarget() { return target; }
+    void setTarget(double value) { target=value; }
+    double getPositionError() { return position-target; }
+    double getMotorCurrent() { return 0; }
+    double getMotorPower() { return drive; }
+    unsigned getEncoderReadFailures() { return 0; }
+    void stop() { drive=0; controller.reset(); }
+    void reset() {}
+    void resetPID() {}
+    void recomputePID() { assert(false && "bootstrap used legacy position PID"); }
+    void decompressBelt() { ++releases; }
+    void comply() { ++releases; }
+    bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile) {
+        assert(profile.movingReference && profile.driveLimitPwm==800 && profile.assistLimitPwm==0);
+        ++tracks;
+        if (!controller.update(clockMs,position,target,profile)) return false;
+        const double next=controller.output();
+        assert(std::fabs(next-drive)<=10.0001 && std::fabs(next)<=800); // 4 ms ticks
+        drive=next;
+        peak=std::max(peak,std::fabs(drive));
+        return true;
+    }
+};
+struct Machine {
+    Axis axis[4];
+    float workAreaX=800,workAreaY=800;
+    double x=0,y=0;
+    bool stopped=false;
+    void stopMotors() { for(auto& a:axis) a.stop(); }
+    void eStop(const char*) { stopped=true; stopMotors(); }
+    void serviceMotionDrive() {}
+    double getTargetX() { return x; }
+    double getTargetY() { return y; }
+    void setTargets(double px,double py,int z) {
+        x=px; y=py;
+        axis[_TL].target=geometry.computeTL(x,y,z); axis[_TR].target=geometry.computeTR(x,y,z);
+        axis[_BL].target=geometry.computeBL(x,y,z); axis[_BR].target=geometry.computeBR(x,y,z);
+    }
+} Maslow;
+Calibration::Calibration() {}
+void Calibration::diagnosticStage(const char*) {}
+void Calibration::diagnosticMoveTracking(bool) {}
+float grid[17][2] = {};
+void Calibration::allocateCalibrationMemory() { calibrationGrid=grid; }
+PRODUCTION
+void setup(Calibration& c,int point) {
+    c.orientation=HORIZONTAL; c.calibrationInProgress=true; c.calibrationBootstrap17=true;
+    c.recomputePoints[0]=5; c.waypoint=point-1;
+    Maslow=Machine{}; clockMs=100; lastError.clear();
+}
+int main() {
+    Calibration early;
+    setup(early,5);
+    Maslow.axis[_TL].position+=210;
+    Maslow.axis[_BL].position-=160;
+    bool arrived=false;
+    for(int i=0;i<4000 && !arrived;++i,clockMs+=4) {
+        for(auto& a:Maslow.axis) a.position+=0.004*0.12*a.drive;
+        arrived=early.move_with_slack(0,0,-60,0);
+        assert(!Maslow.stopped);
+        if(i==200) { // End of decompression, before the reference starts to move.
+            assert(Maslow.axis[_TL].target==1210 && Maslow.axis[_BL].target==840);
+        }
+    }
+    assert(arrived && std::fabs(Maslow.axis[_TL].position-1150)<=2);
+    assert(std::fabs(Maslow.axis[_BL].position-780)<=2);
+    assert(Maslow.axis[_TL].peak>0 && Maslow.axis[_TR].tracks==0 && Maslow.axis[_BR].releases>0);
+    // The next segment runs with four controlled belts after the first fit.
+    early.waypoint=6;
+    arrived=false;
+    for(int i=0;i<3000 && !arrived;++i,clockMs+=4) {
+        for(auto& a:Maslow.axis) a.position+=0.004*0.12*a.drive;
+        arrived=early.move_with_slack(-60,0,-60,30);
+    }
+    assert(arrived && !Maslow.stopped);
+    for(auto& a:Maslow.axis) assert(a.tracks && a.peak>0 && a.drive==0);
+    // Drive the entire generated bootstrap grid with the same model. The first six
+    // points are seeded relative to the first measurement, here centered at zero.
+    Calibration full;
+    setup(full,1);
+    assert(full.generate_calibration_grid() && full.pointCount==16);
+    int coarse[6][2]={{0,0},{1,0},{1,1},{0,1},{-1,1},{-1,0}};
+    for(int i=0;i<6;++i) {
+        grid[i][0]=coarse[i][0]*full.coarseStepX;
+        grid[i][1]=coarse[i][1]*full.coarseStepY;
+    }
+    for(int i=1;i<=full.pointCount;++i) {
+        full.waypoint=i;
+        arrived=false;
+        for(int tick=0;tick<20000 && !arrived;++tick,clockMs+=4) {
+            for(auto& a:Maslow.axis) a.position+=0.004*0.12*a.drive;
+            arrived=full.move_with_slack(grid[i-1][0],grid[i-1][1],grid[i][0],grid[i][1]);
+            assert(!Maslow.stopped);
+        }
+        assert(arrived);
+    }
+    // A frozen retracting side in the coarse phase must not reach sampling.
+    Calibration frozen;
+    setup(frozen,5);
+    for(int tick=0;tick<3000 && !Maslow.stopped;++tick,clockMs+=4) {
+        Maslow.axis[_TL].position+=0.004*0.12*Maslow.axis[_TL].drive;
+        assert(!frozen.move_with_slack(0,0,-60,0));
+    }
+    assert(Maslow.stopped && Maslow.x>-60 && lastError.find("左下(BL)")!=std::string::npos);
+    for(int point : {7,8}) {
+        Calibration c;
+        setup(c,point);
+        assert(!c.move_with_slack(0,0,0,60));
+        for(int i=0;i<700 && !Maslow.stopped;++i) {
+            clockMs+=4;
+            auto& a=Maslow.axis[point==8 ? _BL : _TL];
+            a.position=a.target+(point==8 ? 4.094 : (i%2 ? -5.0 : 21.0));
+            assert(!c.move_with_slack(0,0,0,60));
+        }
+        assert(Maslow.stopped && clockMs<=2200 && Maslow.y==0);
+        assert(lastError.find(point==8 ? "左下(BL)" : "左上(TL)")!=std::string::npos);
+        for(auto& a:Maslow.axis) assert(a.drive==0);
+    }
+    // Logged point 8. Even when another belt is worse, BR crosses each side
+    // of the paused target repeatedly. It must be named and stopped.
+    Calibration oscillating;
+    setup(oscillating,8);
+    assert(!oscillating.move_with_slack(0,0,0,60));
+    const double brErrors[]={14.317,-6.178,27.560};
+    for(int tick=0;tick<=250 && !Maslow.stopped;++tick) {
+        clockMs+=4;
+        int phase=tick/125;
+        Maslow.axis[_BR].position=Maslow.axis[_BR].target+brErrors[phase];
+        Maslow.axis[_TL].position=Maslow.axis[_TL].target+(phase==1 ? 17.714 : 0);
+        assert(!oscillating.move_with_slack(0,0,0,60));
+        if(tick<250) assert(!Maslow.stopped);
+    }
+    assert(Maslow.stopped && lastError.find("右下(BR)")!=std::string::npos);
+    assert(lastError.find("带长反复越过目标")!=std::string::npos);
+    Calibration stale;
+    setup(stale,5);
+    Maslow.axis[_TR].fresh=false;
+    assert(!stale.move_with_slack(0,0,-60,0) && Maslow.stopped);
+    for(auto& a:Maslow.axis) assert(a.tracks==0 && a.releases==0);
+}
+""".replace("PRODUCTION", production))
 
     def test_stability_rejects_drift_gaps_invalid_feedback_and_handles_clock_wrap(self):
         self.compile_and_run(r"""
@@ -230,7 +421,10 @@ int main() {
     step(vertical,out);assert(vertical.horizontalSampling.point==-1);
     Calibration grid;setup(grid);assert(step(grid,out,6) && grid.horizontalSampling.point==-1);
     assert(!Maslow.axis[_BL].lastHoldAfterTight && !Maslow.axis[_BR].lastHoldAfterTight);
-    assert(step(grid,out,6)); // Both pulls can qualify again at the same waypoint.
+    Maslow.axis[_TL].position+=5;
+    assert(step(grid,out,6) && Maslow.axis[_TL].pwm==-600);
+    Maslow.axis[_TR].holdHealthy=false;
+    assert(!step(grid,out,6) && grid.horizontalMeasurementFault);
     Calibration latePrecision;setup(latePrecision);latePrecision.calibrationBootstrap17=false;
     assert(step(latePrecision,out,6));
     assert(Maslow.axis[_BL].lastHoldAfterTight && Maslow.axis[_BR].lastHoldAfterTight);

@@ -232,6 +232,15 @@ private:
         unsigned long moveBegin = 0;
         unsigned long moveLastUpdate = 0;
         double moveElapsedMs = 0;
+        bool travelStarted = false;
+        unsigned long progressCheckedAt = 0;
+        double progressError = 0;
+        int progressArm = -1;
+        struct BeltExcursion {
+            int side = 0;
+            bool reversed = false;
+            unsigned long lastReversal = 0;
+        } excursion[ARM_COUNT] = {};
         double moveBeltOffset[ARM_COUNT] = {};
         uint32_t moveDiagnosticLastSample = 0;
         uint32_t moveReadFailures[ARM_COUNT] = {};
@@ -246,7 +255,7 @@ private:
         unsigned long settlingStart = 0;
     } measurementState;
     void diagnosticMoveTracking(bool withSlack);
-    bool moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY);
+    bool moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack);
     void finishCalibrationMove(int direction);
     void resetMeasurementState();
     void resetHorizontalSampling();
