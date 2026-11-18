@@ -1530,6 +1530,36 @@ void Maslow_::eStop(String message) {
              << "其余状态请先点『张紧』，否则点动不会驱动电机");
 }
 
+// 2026-11-17 field session: a circle stopped at 1/4 turn with ALARM:3 while TL
+// sat at -1023 PWM / 1110.9 ADC and moved 0.011 mm in 600 ms.  The operator
+// cleared $X, jogged again, and it ran: $X only clears the error latch, so the
+// thing that actually freed the belt was the duty restarting from zero.  The
+// recovery below reproduces that "ease off -> re-power -> re-measure" sequence.
+// It never calls stop()/plan_reset()/stopJob(), so the planner keeps running the
+// current line/arc.  A belt that is physically jammed still gets the original
+// eStop after a bounded number of attempts.
+namespace {
+constexpr uint32_t kStallWindowMs     = 600;   // unchanged from the original guard
+constexpr double   kStallMinMotionMm  = 0.4;
+constexpr uint8_t  kStallMaxRetries   = 2;
+constexpr uint32_t kStallUnloadMs     = 60;    // real de-energised rest, not low duty
+constexpr uint32_t kStallRampMs       = MotorUnit::defaultStallRampMs;
+// Worst case: 600 + (60+140+600) + (60+140+600) = 2200 ms.  The cap is the
+// hard stop: even with a slow loop or a state change, a decision is forced by
+// 2800 ms from the first detection.
+constexpr uint32_t kStallTotalLimitMs = 2800;
+
+enum class StallPhase : uint8_t { Idle, Unloading, Retrying };
+struct StallRecovery {
+    uint32_t   firstMs          = 0;  // first full-output no-motion sample of this episode
+    uint32_t   sinceMs          = 0;  // start of the current measurement window
+    uint32_t   skipTrackGuardMs = 0;  // bounded 15 mm-guard hold-off while catching up
+    double     anchorPos        = 0.0;
+    uint8_t    retries          = 0;
+    StallPhase phase            = StallPhase::Idle;
+};
+}  // namespace
+
 //This is the function that should prevent machine from damaging itself
 void Maslow_::safety_control() {
     //We need to keep track of average belt speeds and motor currents for every axis
@@ -1587,37 +1617,119 @@ void Maslow_::safety_control() {
         }
 
         // A belt pinned at full output without moving is jammed, not accelerating:
-        // at 800 mm/min a healthy axis covers 8 mm in 600 ms.  Stop here instead of
-        // waiting for the 15 mm deviation, which on 2026-11-16 10:4x meant ~1.2 s of
-        // stall current (BR -1023 PWM / 1191.9 ADC) pushed into the driver.  The
-        // window restarts whenever the belt actually moves, so acceleration and
-        // slow travel do not trip it.
-        static uint32_t stallSinceMs[4]   = { 0, 0, 0, 0 };
-        static double   stallAnchorPos[4] = { 0, 0, 0, 0 };
-        const double    pwmNow            = axis[i].getMotorPower();
-        if (moving && std::fabs(pwmNow) >= 1000.0) {
-            if (stallSinceMs[i] == 0) {
-                stallSinceMs[i]   = millis();
-                stallAnchorPos[i] = axis[i].getPosition();
-            } else if (millis() - stallSinceMs[i] >= 600 && std::fabs(axis[i].getPosition() - stallAnchorPos[i]) < 0.4) {
-                const double travelled = std::fabs(axis[i].getPosition() - stallAnchorPos[i]);
-                const double length = axis[i].getPosition(), target = axis[i].getTarget();
-                const double current = axis[i].getMotorCurrent();
-                stallSinceMs[i]      = 0;
-                eStop("运动堵转 | 满输出 600 ms 无位移");
-                log_error((sys.state() == State::Jog ? "点动" : "加工") << "停止 | "
-                          << axis_id_to_label(encoderLines[i]).c_str() << " | 满输出 600 ms 仅位移 " << travelled
-                          << " mm，PWM " << pwmNow << "，电流 " << current << " ADC，实测 " << length << " / 目标 "
-                          << target << " mm，请先查该轴卷轴与带路径");
-                return;
+        // at 800 mm/min a healthy axis covers 8 mm in 600 ms.  The original guard
+        // eStopped on the first such window; on 2026-11-17 that aborted a circle
+        // at 1/4 turn even though the mechanical stick-slip was recoverable.
+        // Try a bounded unload/re-power first, then keep the original protective
+        // stop for a belt that still will not move.  The window restarts whenever
+        // the belt actually moves, so acceleration and slow travel do not trip it.
+        static StallRecovery stall[4];
+        auto&        rec    = stall[i];
+        const uint32_t nowMs  = static_cast<uint32_t>(millis());
+        const double   pwmNow = axis[i].getMotorPower();
+        const double   posNow = axis[i].getPosition();
+        const String   label  = axis_id_to_label(encoderLines[i]);
+
+        if (!moving) {
+            // Leaving Jog/Cycle (including a protective eStop) must never leave
+            // an axis suppressed for the next move after $X.
+            if (rec.phase != StallPhase::Idle || rec.sinceMs != 0) {
+                if (axis[i].stallUnloadActive(nowMs)) axis[i].finishStallUnload(nowMs, 0);
+                rec = StallRecovery{};
             }
+        } else if (rec.phase == StallPhase::Unloading) {
+            if (!axis[i].stallUnloadActive(nowMs)) {
+                // Rest over: hand the unchanged planner target back through a
+                // short duty ramp and start a fresh full-output window.
+                axis[i].finishStallUnload(nowMs, kStallRampMs);
+                rec.phase   = StallPhase::Retrying;
+                rec.sinceMs = 0;
+                rec.anchorPos = posNow;
+            }
+        } else if (std::fabs(pwmNow) < 1000.0) {
+            // During the re-power ramp the duty is intentionally below the
+            // guard threshold; do not spend the retry budget on it.
+            if (rec.phase == StallPhase::Idle) {
+                rec.sinceMs = 0;
+                rec.firstMs = 0;
+            } else {
+                rec.sinceMs   = 0;
+                rec.anchorPos = posNow;
+            }
+        } else if (rec.sinceMs == 0) {
+            rec.sinceMs   = nowMs;
+            rec.anchorPos = posNow;
+            if (rec.firstMs == 0) rec.firstMs = nowMs;
         } else {
-            stallSinceMs[i] = 0;
+            const double travelled = std::fabs(posNow - rec.anchorPos);
+            if (nowMs - rec.sinceMs >= kStallWindowMs && travelled < kStallMinMotionMm) {
+                const bool canRetry = rec.retries < kStallMaxRetries
+                                   && nowMs - rec.firstMs <= kStallTotalLimitMs;
+                if (canRetry) {
+                    ++rec.retries;
+                    // The planner keeps advancing while the belt is pinned; at
+                    // 800 mm/min a 2.2 s recovery adds ~29 mm of target lead.
+                    // The 15 mm tracking guard below would abort mid-retry and
+                    // turn a recoverable stick-slip back into ALARM:3.  Hold it
+                    // off only for this bounded episode; the stall state machine
+                    // still forces a protective stop if the belt never moves.
+                    rec.skipTrackGuardMs = nowMs + kStallTotalLimitMs + 1000;
+                    log_warn("运动卡滞 | " << label.c_str() << " | 满输出 " << kStallWindowMs
+                             << " ms 仅位移 " << travelled << " mm，PWM " << pwmNow << "，电流 "
+                             << axis[i].getMotorCurrent() << " ADC | 卸力 " << kStallUnloadMs
+                             << "ms + 重新给电 " << kStallRampMs << "ms 重试 " << static_cast<unsigned>(rec.retries)
+                             << "/" << static_cast<unsigned>(kStallMaxRetries) << "，当前 G-code 指令继续");
+                    axis[i].beginStallUnload(nowMs, kStallUnloadMs);
+                    rec.phase   = StallPhase::Unloading;
+                    rec.sinceMs = 0;
+                } else {
+                    const double length = posNow, target = axis[i].getTarget();
+                    const double current = axis[i].getMotorCurrent();
+                    const unsigned attempts = rec.retries;
+                    // Capture before eStop(): stopEverything() switches the
+                    // system to Alarm, which would otherwise rename a jog as
+                    // "加工" in the failure report.
+                    const bool jogging = sys.state() == State::Jog;
+                    rec = StallRecovery{};
+                    eStop("运动堵转 | 满输出 600 ms 无位移");
+                    log_error((jogging ? "点动" : "加工") << "停止 | "
+                              << label.c_str() << " | 满输出 600 ms 仅位移 " << travelled
+                              << " mm，PWM " << pwmNow << "，电流 " << current << " ADC，实测 " << length << " / 目标 "
+                              << target << " mm，请先查该轴卷轴与带路径"
+                              << " | 卸力重试 " << attempts << " 次后仍卡滞，已保护性停止");
+                    return;
+                }
+            } else if (travelled >= kStallMinMotionMm) {
+                const bool wasRetrying = rec.phase == StallPhase::Retrying;
+                // 2026-11-17 QA round 1 / test_C: the belt starts moving again
+                // while the planner is still ~20 mm ahead.  Preserve the
+                // existing 15 mm-guard hold-off across this state reset;
+                // otherwise the NEXT moving frame sees travelled>=0.4 again,
+                // clears the window, and eStops a successfully freed belt.
+                const uint32_t guardHoldOff = rec.skipTrackGuardMs;
+                if (wasRetrying) {
+                    log_warn("卡滞已解除 | " << label.c_str() << " | 卸力重试后位移 " << travelled
+                             << " mm，继续执行当前 G-code 指令（目标 " << axis[i].getTarget() << " mm 不变）");
+                }
+                rec = StallRecovery{};
+                // The belt may still be several mm behind the planner after a
+                // long rest.  Give the normal position loop 1.5 s to close that
+                // lead before the 15 mm guard is armed again.  Keeping the old
+                // deadline (rather than only setting it on this one frame)
+                // makes the hold-off survive the whole catch-up; leaving motion
+                // still takes the !moving branch above, which clears it to 0 so
+                // $X + a fresh jog never inherits a disabled guard.
+                rec.skipTrackGuardMs = guardHoldOff;
+                if (wasRetrying) rec.skipTrackGuardMs = nowMs + 1500;
+            }
         }
 
         //If the motor has a position error greater than 15mm and we are running a file or jogging
+        // During a stall recovery the planner keeps moving while the belt rests,
+        // so this guard is held off by the bounded window above.  The stall
+        // state machine still protects a belt that never starts moving again.
         const double errorMm = axis[i].getPositionError();
-        if (moving && std::fabs(errorMm) > 15.0) {
+        if (moving && std::fabs(errorMm) > 15.0 && nowMs >= rec.skipTrackGuardMs) {
             if (++positionErrorCounter[i] > 5) {
                 const bool jogging = sys.state() == State::Jog;
                 const double length = axis[i].getPosition(), target = axis[i].getTarget();

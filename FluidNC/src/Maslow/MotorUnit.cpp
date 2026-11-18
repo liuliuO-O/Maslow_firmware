@@ -269,8 +269,47 @@ double MotorUnit::getPositionError() {
     return getPosition() - setpoint;
 }
 
+// 2026-11-17 stall recovery: fully remove drive for a bounded window so the
+// 1110+ ADC stall current actually decays.  Equal-low bridge outputs are the
+// existing "stop/highZ" state in DCMotor; no reverse pulse is used because a
+// reverse pulse would move the encoder and desynchronise `setpoint` from the
+// planner's step target.  Only the duty is touched - the belt reference, the
+// cumulative encoder position and the planner target all stay put.
+void MotorUnit::beginStallUnload(uint32_t now, uint32_t durationMs) {
+    if (durationMs == 0) durationMs = 60;
+    unloadUntilMs      = now + durationMs;
+    rampStartMs        = 0;
+    rampUntilMs        = 0;
+    // A fresh sample must be evaluated after the rest; do not let a stale
+    // sequence number or an integral built up while pinned re-assert full duty.
+    calibrationHoldSequence = 0;
+    motionPIDSequence       = 0;
+    settleHoldSequence      = 0;
+    motionSampleValid       = false;
+    motionVelocity          = 0.0;
+    motionSetpointVelocity  = 0.0;
+    positionPID.reset();
+    motor.highZ();
+    _commandPWM = 0.0;
+}
+
+void MotorUnit::finishStallUnload(uint32_t now, uint32_t rampMs) {
+    unloadUntilMs = 0;
+    if (rampMs == 0) rampMs = defaultStallRampMs;
+    rampStartMs       = now;
+    rampUntilMs       = now + rampMs;
+    motionPIDSequence = 0;
+    // The settle/hold controllers were reset by beginStallUnload() and will
+    // likewise re-ramp through their own slew limit when next called.
+}
+
 // Recomputes the PID and drives the output
 double MotorUnit::recomputePID() {
+    const uint32_t nowMs = static_cast<uint32_t>(millis());
+    if (stallUnloadActive(nowMs)) {
+        _commandPWM = 0.0;
+        return _commandPWM;
+    }
     calibrationHold.reset();
     settleHold.reset();
     settleHoldSequence = 0;
@@ -295,8 +334,16 @@ double MotorUnit::recomputePID() {
 // IMPORTANT: while motionTune is at its defaults this function computes exactly
 // what it computed before (MiniPID output -> driveForEffort, bit for bit).
 bool MotorUnit::recomputeMotionPID() {
+    const uint32_t nowMs = static_cast<uint32_t>(millis());
+    if (stallUnloadActive(nowMs)) {
+        // The safety_control() recovery owns the output for these few tens of
+        // milliseconds.  Position feedback keeps arriving, so when the window
+        // closes the same planner target is tracked from the same belt length.
+        _commandPWM = 0.0;
+        return true;
+    }
     const double position = getPosition();
-    if (!hasFreshEncoderFeedback(static_cast<uint32_t>(millis())) || !std::isfinite(position) || !std::isfinite(setpoint)) {
+    if (!hasFreshEncoderFeedback(nowMs) || !std::isfinite(position) || !std::isfinite(setpoint)) {
         stop();
         return false;
     }
@@ -343,6 +390,18 @@ bool MotorUnit::recomputeMotionPID() {
             desired = std::clamp(desired, _commandPWM - maxChange, _commandPWM + maxChange);
         }
         _commandPWM = std::lround(desired);
+    }
+    // 2026-11-17: after the unload, let the current climb again instead of
+    // slamming 1023 straight back onto a belt that was just stuck.  This is the
+    // "re-power" half of the $X + jog recovery the operator used on site.  It
+    // is capped in time by finishStallUnload(), so a real jam only sees the
+    // normal 600 ms full-output window before the next decision.
+    if (static_cast<int32_t>(rampUntilMs - nowMs) > 0) {
+        const uint32_t span = rampUntilMs - rampStartMs;
+        const double fraction = span == 0 ? 1.0
+                                          : std::min(1.0, static_cast<double>(nowMs - rampStartMs) / span);
+        const double cap = 1023.0 * std::max(0.12, fraction);
+        _commandPWM = std::clamp(static_cast<double>(_commandPWM), -cap, cap);
     }
     motor.runAtPWMDirect(static_cast<long>(_commandPWM));
     return true;
@@ -628,6 +687,11 @@ double MotorUnit::getCurrent() {
 
 // Stops the motor
 void MotorUnit::stop() {
+    // Anything that stops the machine must also cancel a pending recovery
+    // unload, otherwise a later $X + jog would be silently undriven.
+    unloadUntilMs = 0;
+    rampStartMs   = 0;
+    rampUntilMs   = 0;
     calibrationHoldSequence = 0;
     motionPIDSequence = 0;
     settleHoldSequence = 0;
@@ -720,6 +784,9 @@ void MotorUnit::reset() {
 // Resets PID state to clear any accumulated integral term.
 // Call this after a hard stop to prevent residual I-term motion.
 void MotorUnit::resetPID() {
+    unloadUntilMs = 0;
+    rampStartMs   = 0;
+    rampUntilMs   = 0;
     calibrationHoldSequence = 0;
     motionPIDSequence = 0;
     settleHoldSequence = 0;

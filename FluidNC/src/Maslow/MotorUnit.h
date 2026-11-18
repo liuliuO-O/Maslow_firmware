@@ -215,6 +215,20 @@ public:
     double getMotorPower();
     void   update();
     bool   onTarget(double precision);
+
+    // 2026-11-17 field session: a belt pinned at 1110+ ADC with no travel came
+    // back to life after $X + a fresh jog.  $X only clears the error latch; the
+    // real recovery was the duty restarting from zero, i.e. "ease off, then
+    // pull again" broke the static-friction bite.  These three calls reproduce
+    // that sequence without touching `setpoint` or the encoder count, so the
+    // planner target and the belt reference stay valid and the current G-code
+    // block simply carries on after the rest.
+    //   beginStallUnload(): equal-low bridge outputs, current decays to ~0.
+    //   finishStallUnload(): hand drive back with a short duty ramp.
+    void     beginStallUnload(uint32_t now, uint32_t durationMs);
+    bool     stallUnloadActive(uint32_t now) const { return static_cast<int32_t>(unloadUntilMs - now) > 0; }
+    void     finishStallUnload(uint32_t now, uint32_t rampMs = defaultStallRampMs);
+    static constexpr uint32_t defaultStallRampMs = 140;
     // Lifetime count of latched "commanded but no current and no motion" events.
     // Diagnostic only: never alters motor output or calibration state.
     uint32_t getDriveLossEvents() const { return driveLossEvents; }
@@ -256,6 +270,10 @@ private:
     int     _numPosErrors                      = 0;  //Keeps track of the number of position errors in a row to detect a stall
     double  _lastPosition                      = 0.0;
     double  _commandPWM                        = 0;  //The last PWM duty cycle sent to the motor
+    // Bounded stall-recovery window (see beginStallUnload above).  All times in
+    // millis(); wrap-safe comparisons are used at every read site.
+    uint32_t unloadUntilMs = 0, rampStartMs = 0, rampUntilMs = 0;
+
     double  mostRecentCumulativeEncoderReading = 0;
     double  encoderReadFailurePrintTime        = millis();
     //unsigned long lastCallGetPos = millis();

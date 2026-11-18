@@ -231,6 +231,9 @@ public:
  bool motionSampleValid=false;uint32_t motionSampleMillis=0;
  double motionSamplePosition=0,motionSampleSetpoint=0,motionVelocity=0,motionSetpointVelocity=0;
  double actual=-1,setpoint=0,_commandPWM=0;
+ // Mirror the production stall-recovery fields referenced by the extracted bodies.
+ uint32_t unloadUntilMs=0,rampStartMs=0,rampUntilMs=0;
+ bool stallUnloadActive(uint32_t now) const { return static_cast<int32_t>(unloadUntilMs-now)>0; }
  double getPosition(){return actual;}
  bool hasFreshEncoderFeedback(uint32_t now) const { return encoderSampleSequence && now-encoderSampleMillis<=100; }
  bool recomputeCalibrationHold();void stop();double recomputePID();bool recomputeMotionPID();void resetPID();

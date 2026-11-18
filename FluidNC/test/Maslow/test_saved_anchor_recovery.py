@@ -102,6 +102,10 @@ enum class State { Idle, Homing, Alarm };
 struct { State value=State::Idle; void set_state(State s){value=s;} State state() const {return value;} } sys;
 struct Axis {
     double position=0, target=0, settledLength=0, pwm=0, velocity=0, assist=0;
+    // 2026-11-17 残差容忍回归：允许显式注入电流与保持 PWM。默认 0 表示沿用
+    // 旧行为，既有卡死/落定断言的电流与占空比完全不变。
+    double adc=0;
+    bool usePwmOverride=false;
     bool fresh=true, holdHealthy=true, noCurrent=false;
     int pulls=0, holds=0, finishAfter=1, targets=0;
     uint32_t failures=0, steps=0;
@@ -117,7 +121,7 @@ struct Axis {
     void resetPID() {}
     void resetSettleHold() {}
     void setTarget(double p) { target=p; ++targets; }
-    double getMotorCurrent() const { return noCurrent ? 0 : pulls>=finishAfter && pwm<0 ? 765 : 250; }
+    double getMotorCurrent() const { return adc!=0 ? adc : (noCurrent ? 0 : pulls>=finishAfter && pwm<0 ? 765 : 250); }
     double getBeltSpeed() const { return 0; }
     double getCalibrationHoldVelocity() const { return velocity; }
     double getCalibrationHoldAssist() const { return assist; }
@@ -128,7 +132,8 @@ struct Axis {
     }
     bool recomputeCalibrationHold() {
         ++holds;
-        pwm=std::clamp(300*(target-position),-MaslowCalibrationHold::maxDrivePWM,MaslowCalibrationHold::maxDrivePWM);
+        if (!usePwmOverride)
+            pwm=std::clamp(300*(target-position),-MaslowCalibrationHold::maxDrivePWM,MaslowCalibrationHold::maxDrivePWM);
         return holdHealthy;
     }
 };

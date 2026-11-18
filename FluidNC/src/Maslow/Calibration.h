@@ -147,6 +147,17 @@ private:
         // Jam window: pinned at full duty with no travel (see detectMotionStall).
         uint32_t motionStallSince[ARM_COUNT] = {};
         double motionStallAnchor[ARM_COUNT] = {};
+        // 2026-11-17 Ready-hold saturation-without-progress detector (see
+        // updateApplyTensionHold).  A jam stops the machine directly; there is
+        // deliberately no unload state here, so no relief timers are needed.
+        uint32_t holdSaturatedSince[ARM_COUNT] = {};
+        double   holdSaturatedError[ARM_COUNT] = {};
+        // 2026-11-17 有界固有残差容忍窗口：记录每轴开始容忍时的误差基准、
+        // 观察窗起点和节流日志时间。与 holdSaturated* 分开，避免容忍判据
+        // 被饱和检测的重置清掉，也避免把真卡死的发散误当作正常残差。
+        uint32_t holdResidualSince[ARM_COUNT] = {};
+        double   holdResidualError[ARM_COUNT] = {};
+        uint32_t holdResidualLogAt[ARM_COUNT] = {};
         unsigned motionOutsideToleranceMask = 0;
         unsigned samplePositionMask = 0, samplePwmMask = 0;
         MaslowCalibrationStability::Diagnostics sampleDiagnostics;

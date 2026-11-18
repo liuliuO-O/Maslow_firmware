@@ -40,6 +40,32 @@ constexpr double breakawayDecayPwmPerSecond = 1200.0;
 constexpr double breakawayJamErrorMm = 1.0;       // still outside the sampling gate
 constexpr uint32_t breakawayStuckLimitMs = 2000;  // at the cap this long = jam
 
+// 2026-11-17 HOLD_TRACE field evidence: TL/TR errors frozen at 0.894/1.251 mm,
+// assist ramped to its 380 cap on all four belts, duty -676/-775 PWM and NOT
+// decaying.  That is saturation with no progress, but the duty never reaches
+// maxDrivePWM=800, so the existing output-limit jam guard stays silent until a
+// jog pushes the same belts to 1023 and alarms.  Detect it here instead: a
+// near-limit command with the assist saturated and an error that does not
+// shrink over a bounded window.  Gated by savedAnchorHoldActive so preload and
+// sampling (where holding against friction is legal) are untouched.
+constexpr double   holdNearLimitFraction = 0.80;   // 640 of 800 PWM
+constexpr double   holdMinErrorMm        = 0.60;   // > 2x the assist band
+constexpr double   holdProgressMm        = 0.15;   // less shrink than this = stuck
+constexpr uint32_t holdSaturationWindowMs = 1200;
+
+// 2026-11-17 现场：张紧按用户配置 limit_mm=5mm 放行，RESTORE fit 反算后机器
+// 固有几何残差约 x +2mm / y +0.5mm，单带误差恒定 1.2~1.7mm，assist 爬到 380
+// 封顶、PWM 到 -800、电流 840~1129 ADC。这是有界的几何/高张力对抗，保持环
+// 不得据此停机；重标定后残差应 <0.2mm，届时这些常量只会降低误保护概率。
+// 2mm 刻意小于张紧 limit 5mm：放宽到 5mm 会把真卡死也吞掉。
+constexpr double   holdTolerableResidualMm      = 2.0;    // 固有残差上限，非标定放行限
+constexpr double   holdTolerableCurrentMinAdc   = 700.0;  // 现场最小 840ADC，留 140 裕量；更低视为无出力
+constexpr double   holdTolerableCurrentMaxAdc   = 1250.0; // 现场最大 1129ADC，堵转样本 1300+ADC，留 50 裕量
+constexpr double   holdResidualDriftMm          = 0.30;   // 一个观察窗内允许的误差游走，超出即发散
+constexpr uint32_t holdResidualLogIntervalMs    = 5000;   // 容忍日志节流，每轴 5s 一行
+// A detected jam stops the machine; it must NOT unload a held belt (that slid
+// the sled +/-5..8 mm in the field).  No unload duration/retry constants here.
+
 // One loop, two jobs: the low-duty Ready hold and the post-jog settle.  They
 // differ only in how much authority each may use, so the differences live in a
 // profile instead of in a second copy of this controller.

@@ -1579,17 +1579,137 @@ bool Calibration::updateApplyTensionHold(uint32_t now) {
             (std::fabs(axis.getPosition() - axis.getTarget()) > 5.0
              && std::fabs(axis.getMotorPower()) >= MaslowCalibrationHold::maxDrivePWM - 1.0);
     }
+    // 2026-11-17: only the Ready hold may tolerate the known bounded residual.
+    // Clear the per-arm tolerance windows outside that phase so a fresh tension
+    // (or a settle that disarmed the hold) cannot inherit a stale baseline.
+    if (!savedAnchorHoldActive) {
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            recovery.holdResidualSince[arm] = 0;
+            recovery.holdResidualError[arm] = 0.0;
+            recovery.holdResidualLogAt[arm] = 0;
+        }
+    }
     // Jam guard for the Ready hold.  Since a missed settle now keeps Ready and
     // lets the hold pull the residual in (see failApplyTension), a mechanically
     // stuck belt would otherwise sit at maxDrivePWM forever: the 5 mm / 1.5 s
     // conflict above cannot see a 3 mm jam (BL 3.398 mm on 2026-11-17 11:15).
     // Only armed in the Ready hold - during tensioning the same duty is a legal
     // preload state, so this must not preempt takeSlackFunc().
+    // 2026-11-17 16:32 field verification: an earlier revision tried a bounded
+    // axis.stop() unload here.  On a multi-belt jam that unload released the
+    // fragile force balance and the sled physically slid +/-5..8 mm, which is
+    // far worse than holding firm until an alarm.  The Ready hold therefore
+    // NEVER unloads: a detected jam/stall only logs and stops driving.
     if (savedAnchorHoldActive) {
-        const unsigned stalled = detectMotionStall(now, MaslowCalibrationHold::maxDrivePWM);
+        // 有界固有残差容忍：张紧按 limit_mm=5mm 放行的 1~2mm 几何残差在保持环
+        // 里表现为 assist 380 封顶 + PWM -800 + 恒定误差。只有误差 <=2mm、
+        // 电流 700~1250 ADC（现场高张力 840~1129，堵转 1300+，无出力 0~34）
+        // 且误差在观察窗内没有持续发散时才放行；其余情况一律保留原停机保护。
+        // 这是调用侧的过滤，detectMotionStall() 本身（settle 也在用）不动。
+        const auto tolerableResidual = [&](int arm) -> bool {
+            auto& axis = Maslow.axis[arm];
+            const double error = std::fabs(axis.getPositionError());
+            const double adc = std::fabs(axis.getMotorCurrent());
+            if (!std::isfinite(error) || !std::isfinite(adc)
+                || error > MaslowCalibrationHold::holdTolerableResidualMm
+                || adc < MaslowCalibrationHold::holdTolerableCurrentMinAdc
+                || adc > MaslowCalibrationHold::holdTolerableCurrentMaxAdc) {
+                recovery.holdResidualSince[arm] = 0;
+                recovery.holdResidualError[arm] = 0.0;
+                return false;
+            }
+            if (recovery.holdResidualSince[arm] == 0) {
+                // 0 是"未起窗"标记，绝不存字面 0。
+                recovery.holdResidualSince[arm] = now == 0 ? 1 : now;
+                recovery.holdResidualError[arm] = error;
+            } else {
+                // 误差相对本窗基准增长超过 0.30mm = 持续发散，立即撤销容忍；
+                // 基准不刷新，让后续帧继续保持"发散"状态直到原保护停机。
+                if (error > recovery.holdResidualError[arm]
+                               + MaslowCalibrationHold::holdResidualDriftMm) {
+                    return false;
+                }
+                const bool windowElapsed =
+                    now - recovery.holdResidualSince[arm]
+                    >= MaslowCalibrationHold::holdSaturationWindowMs;
+                const bool improved =
+                    error < recovery.holdResidualError[arm]
+                                - MaslowCalibrationHold::holdResidualDriftMm;
+                if (windowElapsed || improved) {
+                    recovery.holdResidualSince[arm] = now == 0 ? 1 : now;
+                    recovery.holdResidualError[arm] = error;
+                }
+            }
+            if (recovery.holdResidualLogAt[arm] == 0
+                || now - recovery.holdResidualLogAt[arm]
+                       >= MaslowCalibrationHold::holdResidualLogIntervalMs) {
+                recovery.holdResidualLogAt[arm] = now == 0 ? 1 : now;
+                const char* labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
+                log_info("HOLD_RESIDUAL_TOLERATED axis=" << labels[arm]
+                         << " err_mm=" << axis.getPositionError()
+                         << " adc=" << axis.getMotorCurrent()
+                         << " pwm=" << axis.getMotorPower()
+                         << " | 有界几何残差，保持环不停机；重标定后应 <0.2mm");
+            }
+            return true;
+        };
+        unsigned tolerated = 0;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            if (tolerableResidual(arm)) tolerated |= 1u << arm;
+        }
+        const unsigned stalled = detectMotionStall(now, MaslowCalibrationHold::maxDrivePWM) & ~tolerated;
         if (stalled) {
             logStalledAxes(stalled);
             failApplyTension("position hold stalled at output limit", false, true);
+            return false;
+        }
+        // 2026-11-17 HOLD_TRACE: assist 380/380/380/380 (all at cap), duty
+        // -676/-775 with TL/TR errors frozen at 0.894/1.251 mm.  The duty never
+        // reached 800, so the guard above could not see it and the belts were
+        // still pushing when the next jog hit 1023 and threw ALARM:3.  Catch
+        // "near limit + assist capped + error not shrinking" well before that.
+        unsigned saturated = 0;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            auto& axis = Maslow.axis[arm];
+            const double duty = std::fabs(axis.getMotorPower());
+            const double error = std::fabs(axis.getPositionError());
+            const bool nearLimit = duty >= MaslowCalibrationHold::holdProfile.driveLimitPwm
+                                            * MaslowCalibrationHold::holdNearLimitFraction - 1.0;
+            const bool assistCapped = axis.getCalibrationHoldAssist()
+                                    >= MaslowCalibrationHold::breakawayLimitPwm - 1.0;
+            if (nearLimit && assistCapped && error > MaslowCalibrationHold::holdMinErrorMm) {
+                if (recovery.holdSaturatedSince[arm] == 0) {
+                    // 0 is the "not armed" marker, so never store a literal 0.
+                    recovery.holdSaturatedSince[arm] = now == 0 ? 1 : now;
+                    recovery.holdSaturatedError[arm] = error;
+                } else if (now - recovery.holdSaturatedSince[arm]
+                               >= MaslowCalibrationHold::holdSaturationWindowMs
+                           && error >= recovery.holdSaturatedError[arm]
+                                           - MaslowCalibrationHold::holdProgressMm) {
+                    saturated |= 1u << arm;
+                }
+            } else {
+                recovery.holdSaturatedSince[arm] = 0;
+                recovery.holdSaturatedError[arm] = 0.0;
+            }
+        }
+        // 同一份容忍判据用于 assist 封顶的饱和停机分支；被容忍的轴不判停机，
+        // 但上面的 saturate 计时仍在走，一旦电流/误差越界立刻恢复原保护。
+        saturated &= ~tolerated;
+        if (saturated) {
+            // Keep the same named, field-rich report as MOTION_STALL; this arm
+            // never reached 800 PWM, so detectMotionStall() has no anchor for it.
+            const char* labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
+            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                if (!(saturated & (1u << arm))) continue;
+                auto& axis = Maslow.axis[arm];
+                log_error("HOLD_STALL axis=" << labels[arm] << " pwm=" << axis.getMotorPower()
+                          << " adc=" << axis.getMotorCurrent() << " err_mm=" << axis.getPositionError()
+                          << " assist=" << axis.getCalibrationHoldAssist() << " pos=" << axis.getPosition()
+                          << " target=" << axis.getTarget()
+                          << " | assist 380 饱和且误差不衰减，直接停机；卷轴/带路径需检查");
+            }
+            failApplyTension("position hold saturated without progress", false, true);
             return false;
         }
     }
@@ -1654,6 +1774,15 @@ void Calibration::resetMotionStallTracking() {
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         recovery.motionStallSince[arm]  = 0;
         recovery.motionStallAnchor[arm] = 0.0;
+        // The saturation-without-progress detector shares this reset point so a
+        // fresh settle/jog never inherits a stale "saturated with no progress" timer.
+        recovery.holdSaturatedSince[arm] = 0;
+        recovery.holdSaturatedError[arm] = 0.0;
+        // 容忍窗口同样按一次新的 jog/settle 重新起算，防止上一次的残差基准
+        // 把一个新终点上的真发散误判为正常。
+        recovery.holdResidualSince[arm] = 0;
+        recovery.holdResidualError[arm] = 0.0;
+        recovery.holdResidualLogAt[arm] = 0;
     }
 }
 
