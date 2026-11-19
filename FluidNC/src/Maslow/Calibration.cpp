@@ -3130,8 +3130,10 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         Maslow.setTargets(fromX, fromY, 0);
     }
 
-    //Decompress belts for 750ms...this happens by returning right away before running any of the rest of the code
-    if (millis() - moveBeginTimer < 750 && withSlack) {
+    // The left pair needs less slack before a rightward bootstrap move.
+    const unsigned long releaseMs = bootstrapTravel && direction == RIGHT ? 250UL : 750UL;
+    const unsigned long elapsedMs = millis() - moveBeginTimer;
+    if (withSlack && elapsedMs < releaseMs) {
         if (orientation == VERTICAL) {
             Maslow.axis[_TL].recomputePID();
             Maslow.axis[_TR].recomputePID();
@@ -3161,9 +3163,8 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         return false;
     }
 
-    //Stop for 50ms
-    //we need to stop motors after decompression was finished once
-    else if (millis() - moveBeginTimer < 800) {
+    // Let the belts settle for 50 ms before tracking starts.
+    if (elapsedMs < releaseMs + 50UL) {
         Maslow.stopMotors();
         return false;
     }
@@ -3272,7 +3273,17 @@ void Calibration::finishCalibrationMove(int direction) {
 bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack) {
     constexpr double peakSpeedMmPerSecond = 30.0;
     // The first six horizontal points run on the initial frame estimate.
+    // endpointToleranceMm is the settle/endpoint gate only — keep it independent
+    // from the trajectory slowdown start so tuning one never silently moves the other.
     const double endpointToleranceMm = withSlack ? 5.0 : 2.0;
+    // Slowdown start must sit BELOW the 4.0 mm reversal/eStop threshold for coarse
+    // travel. Previously this reused endpointToleranceMm (5.0 mm), so an error
+    // oscillating in the 4..5 mm band already tripped the reversal detector while
+    // the trajectory still advanced at full pace — the belt had no time to catch
+    // up and the swing grew until eStop (bootstrap17 "移向第 3 个采集点" fault).
+    // 3.0 mm leaves a 1.0 mm catching margin below the 4.0 mm threshold without
+    // slowing the whole segment; precision travel keeps its original 2.0 mm start.
+    const double decelerationStartMm = withSlack ? 3.0 : 2.0;
     const double pauseToleranceMm = withSlack ? 12.0 : calibrationMovePauseTrackingErrorMm;
     constexpr unsigned long settledMs = 150;
     constexpr unsigned long maxUpdateMs = 20;
@@ -3337,9 +3348,27 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             auto& excursion = move.excursion[arm];
             const int side = signedError > 0 ? 1 : -1;
             if (excursion.side && side != excursion.side) {
+                const int prevSide = excursion.side;
                 if (excursion.reversed && now - excursion.lastReversal <= 2000) oscillatingArm = arm;
                 excursion.lastReversal = now;
                 excursion.reversed = true;
+                // Capture belt state at the exact out-of-range sign reversal so a field
+                // report can tell "target overran belt" from "belt overshot target".
+                // Throttle per belt (250 ms) plus log_warn level gating keeps dithering
+                // around the threshold from flooding the log.
+                if (now - excursion.reversalLogMs >= 250UL) {
+                    excursion.reversalLogMs = now;
+                    const char* labels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
+                    auto& traceBelt = Maslow.axis[arm];
+                    const char* crossing = prevSide > 0
+                        ? "偏差由正转负（实测由领先转落后，目标追过带长）"
+                        : "偏差由负转正（实测由落后转领先，带长冲过目标）";
+                    log_warn("CALTRACK | 第 " << waypoint + 1 << " 点 | " << labels[arm]
+                             << " | 越界换边 " << crossing
+                             << " | 目标 " << traceBelt.getTarget() << " mm，实测 " << traceBelt.getPosition()
+                             << " mm，偏差 " << signedError << " mm，PWM " << traceBelt.getMotorPower()
+                             << "，电流 " << traceBelt.getMotorCurrent() << " ADC");
+                }
             }
             excursion.side = side;
         }
@@ -3383,8 +3412,10 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     }
 
     // Slow the common trajectory as any belt falls behind. Bound the advance after loop delays.
+    // Use the dedicated slowdown start (not the endpoint tolerance) so coarse travel
+    // decelerates before the 4.0 mm reversal threshold is reached.
     const double pace = std::max(0.0, std::min(1.0, (pauseToleranceMm - maxError)
-                                                      / (pauseToleranceMm - endpointToleranceMm)));
+                                                      / (pauseToleranceMm - decelerationStartMm)));
     const unsigned long deltaMs = std::min(now - move.moveLastUpdate, maxUpdateMs);
     move.moveLastUpdate = now;
     move.moveElapsedMs = std::min(durationMs, move.moveElapsedMs + deltaMs * pace);

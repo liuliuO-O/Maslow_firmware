@@ -241,6 +241,7 @@ private:
             int side = 0;
             bool reversed = false;
             unsigned long lastReversal = 0;
+            unsigned long reversalLogMs = 0;  // 上次换边诊断日志时间，仅用于节流，不参与急停判据
         } excursion[ARM_COUNT] = {};
         double moveBeltOffset[ARM_COUNT] = {};
         uint32_t moveDiagnosticLastSample = 0;

@@ -49,6 +49,7 @@ std::string M = "Maslow";
 std::string lastError;
 #define log_info(message) do { std::ostringstream s; s << message; } while(false)
 #define log_debug(message) log_info(message)
+#define log_warn(message) log_info(message)
 #define log_error(message) do { std::ostringstream s; s << message; lastError=s.str(); } while(false)
 struct Geometry {
     float getTlX() { return 0; }
@@ -163,6 +164,20 @@ int main() {
             assert(!Maslow.stopped);
         }
         assert(arrived);
+    }
+    // Point 2 releases only the left pair for 250 ms, then rests for 50 ms.
+    Calibration release;
+    setup(release,2);
+    const auto start=clockMs;
+    for(unsigned elapsed : {0u,249u,250u,299u,300u}) {
+        clockMs=start+elapsed;
+        assert(!release.move_with_slack(0,0,60,0));
+        if(elapsed<300) {
+            const unsigned expected=elapsed==0 ? 1u : 2u;
+            assert(Maslow.axis[_TL].releases==expected && Maslow.axis[_BL].releases==expected);
+            assert(Maslow.axis[_TR].releases==0 && Maslow.axis[_BR].releases==0);
+        }
+        assert(release.measurementState.travelStarted==(elapsed==300));
     }
     // Replay the steady 4 mm tracking lag from point 2 against the coarse gates.
     Calibration lagging;
