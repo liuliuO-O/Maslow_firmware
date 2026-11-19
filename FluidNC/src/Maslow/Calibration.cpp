@@ -2222,6 +2222,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
     const auto& profile = calibrationBootstrap17 ? MaslowCalibrationHold::bootstrapSampleProfile : MaslowCalibrationHold::holdProfile;
     const bool holdAfterTight = !calibrationBootstrap17;
     const unsigned long now = millis();
+    const uint16_t rampMs = calibrationBootstrap17 ? takeUpRampMs : 0;
     constexpr unsigned long tensionTimeoutMs = 30000;
     constexpr unsigned long settlingTimeoutMs = 8000;
     if (horizontalSampling.point != point) {
@@ -2242,7 +2243,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
 
     if (!horizontalInitialTensionComplete) {
         diagnosticStage("horizontal_initial_tighten");
-        if (static_cast<unsigned long>(now - horizontalSampling.phaseStarted) >= tensionTimeoutMs) {
+        if (now - horizontalSampling.phaseStarted >= tensionTimeoutMs) {
             unsigned pending = 0;
             for (int arm = _TL; arm < ARM_COUNT; ++arm)
                 if (!horizontalTight[arm]) pending |= 1U << arm;
@@ -2260,7 +2261,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
                                                       : "初次拉紧时带长不变化（堵转，已停止加力）",
                                               1U << arm);
             }
-            if (belt.pull_tight(current, holdAfterTight)) horizontalTight[arm] = true;
+            if (belt.pull_tight(current, holdAfterTight, rampMs)) horizontalTight[arm] = true;
         }
         diagnosticTightMask = (horizontalTight[_TL] ? 1U : 0U) | (horizontalTight[_TR] ? 2U : 0U)
                            | (horizontalTight[_BL] ? 4U : 0U) | (horizontalTight[_BR] ? 8U : 0U);
@@ -2315,8 +2316,10 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
         const int first = horizontalSampling.firstBottom;
         const int second = first == _BL ? _BR : _BL;
         const int pulling = !horizontalTight[first] ? first : second;
-        if (!horizontalTight[pulling] && Maslow.axis[pulling].pull_tight(current, holdAfterTight)) {
+        if (!horizontalTight[pulling] && Maslow.axis[pulling].pull_tight(current, holdAfterTight, rampMs)) {
             horizontalTight[pulling] = true;
+            // Each sequential bootstrap pull gets its own timeout.
+            if (calibrationBootstrap17 && pulling == first) horizontalSampling.phaseStarted = now;
             Maslow.axis[pulling].setTarget(Maslow.axis[pulling].getPosition());
             Maslow.axis[pulling].resetPID();
         }
@@ -2363,17 +2366,18 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
     if (static_cast<unsigned long>(now - horizontalSampling.phaseStarted) >= settlingTimeoutMs) {
         // Explain WHY the window never closed, not just who is off target now.
         // The held flag also fails on full pwm (>=1000), so an arm can block
-        // sampling without currently being outside the 1 mm tolerance.
+        // sampling even when the reported position is within tolerance.
         unsigned errMask = 0, fullPwmMask = 0, driveLossMask = 0;
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
             auto& belt = Maslow.axis[arm];
-            if (std::fabs(belt.getPosition() - belt.getTarget()) > MaslowCalibrationStability::maxPositionErrorMm)
+            if (std::fabs(belt.getPosition() - belt.getTarget()) > MaslowCalibrationStability::maxWaypointPositionErrorMm)
                 errMask |= 1U << arm;
             if (std::fabs(belt.getMotorPower()) >= profile.driveLimitPwm - 1.0) fullPwmMask |= 1U << arm;
             if (belt.getDriveLossEvents() > 0) driveLossMask |= 1U << arm;
         }
         log_error("校准停止 | 第 " << horizontalSampling.point + 1
-                  << " 点 | 8 秒稳定窗口诊断 | 偏差超1mm掩码=" << errMask << " 满输出掩码=" << fullPwmMask
+                  << " 点 | 8 秒稳定窗口诊断 | 偏差超" << MaslowCalibrationStability::maxWaypointPositionErrorMm
+                  << "mm掩码=" << errMask << " 满输出掩码=" << fullPwmMask
                   << " 跨度复位掩码=" << horizontalSampling.stabilityDiagnostics.spanResetMask
                   << " 观测间隙复位=" << horizontalSampling.stabilityDiagnostics.observationGapResets
                   << " 次 | 驱动失灵累计掩码=" << driveLossMask
@@ -2389,7 +2393,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         position[arm] = Maslow.axis[arm].getPosition();
         held = held && std::fabs(position[arm] - Maslow.axis[arm].getTarget())
-                           <= MaslowCalibrationStability::maxPositionErrorMm
+                           <= MaslowCalibrationStability::maxWaypointPositionErrorMm
                     && std::fabs(Maslow.axis[arm].getMotorPower()) < 1000.0;
     }
     if (!horizontalSampling.stability.update(static_cast<uint32_t>(now), position, held,
@@ -2733,10 +2737,11 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
             }
 
             const bool holdAfterTight = !bootstrap;
-            if (pullAxis1->pull_tight(current, holdAfterTight)) {
+            const uint16_t rampMs = bootstrap ? takeUpRampMs : 0;
+            if (pullAxis1->pull_tight(current, holdAfterTight, rampMs)) {
                 pull1_tight = true;
             }
-            if (pullAxis2->pull_tight(current, holdAfterTight)) {
+            if (pullAxis2->pull_tight(current, holdAfterTight, rampMs)) {
                 pull2_tight = true;
             }
 
@@ -3266,7 +3271,9 @@ void Calibration::finishCalibrationMove(int direction) {
 // Before the first fit only the retracting sides track position. After it, all four do.
 bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack) {
     constexpr double peakSpeedMmPerSecond = 30.0;
-    constexpr double endpointToleranceMm = 2.0;
+    // The first six horizontal points run on the initial frame estimate.
+    const double endpointToleranceMm = withSlack ? 5.0 : 2.0;
+    const double pauseToleranceMm = withSlack ? 12.0 : calibrationMovePauseTrackingErrorMm;
     constexpr unsigned long settledMs = 150;
     constexpr unsigned long maxUpdateMs = 20;
 
@@ -3324,7 +3331,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             return false;
         }
         if (slack[arm]) continue;
-        // Ignore small zero crossings. Count excursions beyond both pause limits
+        // Ignore small zero crossings. Count excursions beyond the tracking warning threshold
         // even if a different belt has the largest error on the next update.
         if (error >= calibrationMovePauseTrackingErrorMm) {
             auto& excursion = move.excursion[arm];
@@ -3344,7 +3351,10 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
 
     // A paused segment must see real recovery. One encoder count must not renew
     // the timer. The absolute timeout also bounds alternating errors across arms.
-    if (maxError < calibrationMovePauseTrackingErrorMm) {
+    // Coarse travel slows continuously towards the pause limit. Encoder quantization
+    // can leave a frozen belt just below it without ever crossing the exact value.
+    const double progressCheckMm = withSlack ? pauseToleranceMm - 0.05 : pauseToleranceMm;
+    if (maxError < progressCheckMm) {
         move.progressArm = -1;
     } else if (move.progressArm != worstArm || move.progressError - maxError >= 0.5) {
         move.progressArm = worstArm;
@@ -3373,8 +3383,8 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     }
 
     // Slow the common trajectory as any belt falls behind. Bound the advance after loop delays.
-    const double pace = std::max(0.0, std::min(1.0, (calibrationMovePauseTrackingErrorMm - maxError)
-                                                      / (calibrationMovePauseTrackingErrorMm - endpointToleranceMm)));
+    const double pace = std::max(0.0, std::min(1.0, (pauseToleranceMm - maxError)
+                                                      / (pauseToleranceMm - endpointToleranceMm)));
     const unsigned long deltaMs = std::min(now - move.moveLastUpdate, maxUpdateMs);
     move.moveLastUpdate = now;
     move.moveElapsedMs = std::min(durationMs, move.moveElapsedMs + deltaMs * pace);

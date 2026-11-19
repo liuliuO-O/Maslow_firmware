@@ -66,6 +66,7 @@ struct MotorUnit {
     int      incrementalThreshold = 125;
     int      incrementalThresholdHits = 0;
     float    alpha = 0.2f;
+    unsigned long takeUpStartedMs = 0;
     unsigned long lastCallToRetract = 0;
     TightOutcome  tightOutcome_ = TIGHT_PULLING;
     uint16_t      tightHoldPwm  = 0;
@@ -81,7 +82,7 @@ struct MotorUnit {
     double getPosition() { return pos; }
     double getMotorCurrent() { return motor.current; }
     void   stop() { motor.stop(); _commandPWM = 0; }
-    bool   pull_tight(int currentThreshold, bool holdAfterTight = true);
+    bool   pull_tight(int currentThreshold, bool holdAfterTight = true, uint16_t takeUpRampMs = 0);
 };
 
 BLOCK
@@ -174,6 +175,35 @@ int main() {
         sample.tightOutcome_ = MotorUnit::TIGHT_STALLED;
         clockMs += 4;
         assert(!sample.pull_tight(1300, false) && sample.motor.pwm == 0);
+    }
+
+    // The time-based bootstrap ramp takes 20 s even with an irregular loop.
+    {
+        MotorUnit loose;
+        loose.motor.current = 500;
+        const auto start = clockMs;
+        for (unsigned long elapsed : {0UL, 8000UL, 10000UL, 19900UL, 20000UL}) {
+            clockMs = start + elapsed;
+            loose.pos -= 1;
+            assert(!loose.pull_tight(1300, false, 20000));
+            assert(loose.retract_speed == 1 + elapsed * 1022 / 20000);
+            assert(!loose.tightFault());
+        }
+        for (int i=0; i<6; ++i) {
+            clockMs += 100;
+            loose.pull_tight(1300, false, 20000);
+        }
+        assert(loose.tightFault() && loose.motor.pwm == 0);
+    }
+    {
+        MotorUnit taut;
+        taut.motor.current = 500;
+        assert(!taut.pull_tight(1300, false, 20000));
+        clockMs += 500;
+        taut.motor.current = 1350;
+        assert(taut.pull_tight(1300, false, 20000) && taut.motor.pwm == 0);
+        clockMs += 4;
+        assert(!taut.pull_tight(1300, false, 20000) && taut.retract_speed == 1);
     }
 
     // 5) Reset clears the latch so a later phase can tension again.

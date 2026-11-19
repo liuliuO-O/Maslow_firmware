@@ -221,6 +221,7 @@ private:
     bool   lastRecomputePassed = false;  // Set true only when all fitness gates pass
 
     // State belongs to a run, not to function statics: abort/retry must start clean.
+    static constexpr uint16_t takeUpRampMs = 20000;
     struct MeasurementState {
         int run = 0;
         int retries = 0;

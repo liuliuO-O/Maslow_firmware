@@ -6,7 +6,8 @@ namespace MaslowCalibrationStability {
 constexpr uint32_t stableDurationMs = 750;
 constexpr uint32_t maxObservationGapMs = 100;
 constexpr float maxSpanMm = 0.5f;
-constexpr float maxPositionErrorMm = 1.0f;
+constexpr float maxPositionErrorMm = 1.0f;  // Apply Tension with saved anchors
+constexpr float maxWaypointPositionErrorMm = 2.5f;  // Find Anchors sampling
 // Settling gate after a jog/cycle.  It must tolerate the machine's own geometry
 // residual: on 2026-11-13 the best achievable four-belt residual was 2.26 mm, so
 // a 1 mm gate could never be met once the sled moved (TR parked at 2.08 mm and

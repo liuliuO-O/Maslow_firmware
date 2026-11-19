@@ -510,7 +510,7 @@ bool MotorUnit::retract() {
 }
 
 // Pulls the belt until we hit a current treshold; returns true when done
-bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight) {
+bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight, uint16_t takeUpRampMs) {
     const unsigned long now = millis();
     //call at most every 5ms
     if (now - lastCallToRetract < 4) {
@@ -540,8 +540,12 @@ bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight) {
     // Bootstrap acquisition starts a fresh ramp on the next call after success.
     tightOutcome_ = TIGHT_PULLING;
 
-    //Gradually increase the pulling speed
-    if (random(0, 2) == 1) {
+    if (takeUpRampMs) {
+        // Let the spool take up loose wraps before applying full torque.
+        if (retract_speed == 0) takeUpStartedMs = now;
+        const unsigned long elapsed = now - takeUpStartedMs;
+        retract_speed = elapsed >= takeUpRampMs ? 1023 : 1 + elapsed * 1022 / takeUpRampMs;
+    } else if (random(0, 2) == 1) {
         retract_speed = min(retract_speed + 1, 1023);
     }
 

@@ -164,6 +164,32 @@ int main() {
         }
         assert(arrived);
     }
+    // Replay the steady 4 mm tracking lag from point 2 against the coarse gates.
+    Calibration lagging;
+    setup(lagging,2);
+    arrived=false;
+    for(int tick=0;tick<4000 && !arrived;++tick,clockMs+=4) {
+        for(auto& a:Maslow.axis) a.position=a.target;
+        if(lagging.measurementState.travelStarted) Maslow.axis[_TR].position+=4.0;
+        arrived=lagging.move_with_slack(0,0,60,0);
+        assert(!Maslow.stopped);
+    }
+    assert(arrived);
+    // Point 5: BL can fall 8 mm behind during travel, but must catch up at the endpoint.
+    Calibration point5;
+    setup(point5,5);
+    arrived=false;
+    unsigned ticksAtEndpoint=0;
+    for (int tick=0;tick<5000 && !arrived;++tick,clockMs+=4) {
+        for(auto& a:Maslow.axis) a.position=a.target;
+        if(point5.measurementState.travelStarted && ticksAtEndpoint<50)
+            Maslow.axis[_BL].position+=8.0;
+        arrived=point5.move_with_slack(0,0,-60,0);
+        assert(!Maslow.stopped);
+        if(std::fabs(Maslow.x+60)<1e-6) ++ticksAtEndpoint;
+        if(ticksAtEndpoint<=50) assert(!arrived);
+    }
+    assert(ticksAtEndpoint>50 && arrived);
     // A frozen retracting side in the coarse phase must not reach sampling.
     Calibration frozen;
     setup(frozen,5);
@@ -303,7 +329,8 @@ struct Axis {
         recomputePID();pwm=std::clamp(pwm,-profile.driveLimitPwm,profile.driveLimitPwm);return true;
     }
     bool lastHoldAfterTight=true;
-    bool pull_tight(int,bool holdAfterTight=true){lastHoldAfterTight=holdAfterTight;++pulls;pwm=-500;if(pulls>=finishAfter){stop();return true;}return false;}
+    uint16_t lastRampMs=0;
+    bool pull_tight(int,bool holdAfterTight=true,uint16_t rampMs=0){lastRampMs=rampMs;lastHoldAfterTight=holdAfterTight;++pulls;pwm=-500;if(pulls>=finishAfter){stop();return true;}return false;}
 };
 using MotorUnit = Axis;
 struct Machine {
@@ -332,7 +359,8 @@ bool step(Calibration& c,float out[4],int point=0,unsigned long ms=25) {
     clockMs+=ms;return c.take_measurement(out,UP,0,850,point);
 }
 void prime(Calibration& c,float out[4]) {
-    assert(!step(c,out)); // One preload.
+    assert(!step(c,out)); // Start preload at this point.
+    for (const auto& axis : Maslow.axis) assert(axis.lastRampMs==(c.calibrationBootstrap17 ? 20000 : 0));
     assert(c.horizontalInitialTensionComplete);
     assert(!step(c,out)); // First bottom belt reaches tension.
     assert(!step(c,out)); // Second bottom belt reaches tension.
@@ -345,7 +373,7 @@ bool snapshot(Calibration& c,float out[4]) {
 int main() {
     float out[4]={};
     Calibration c;setup(c);prime(c,out);
-    for(auto& axis:Maslow.axis) assert(!axis.lastHoldAfterTight);
+    for(auto& axis:Maslow.axis) assert(!axis.lastHoldAfterTight && axis.lastRampMs==20000);
     int pulls[4],sets[4];double targets[4];
     for(int i=0;i<4;i++){pulls[i]=Maslow.axis[i].pulls;sets[i]=Maslow.axis[i].sets;targets[i]=Maslow.axis[i].target;}
     // Warm-ups and retained samples observe the same references and preload.
@@ -388,6 +416,20 @@ int main() {
     Calibration invalid;setup(invalid);Maslow.axis[0].position=std::numeric_limits<double>::quiet_NaN();
     assert(!step(invalid,out) && invalid.horizontalMeasurementFault);
     for(auto& a:Maslow.axis)assert(a.pulls==0);
+    // A steady offset observed on BL passes; the waypoint limit is inclusive on both sides.
+    for (double offset : {1.095, 2.5, -2.5}) {
+        Calibration stable;setup(stable);prime(stable,out);
+        Maslow.axis[_BL].position += offset;
+        assert(snapshot(stable,out));
+    }
+    for (double offset : {2.51, -2.51}) {
+        Calibration outside;setup(outside);prime(outside,out);
+        Maslow.axis[_BL].position += offset;
+        assert(!snapshot(outside,out));
+        logs.clear();
+        assert(!step(outside,out,0,8000) && outside.horizontalMeasurementFault);
+        assert(logs.front().find("偏差超2.5mm掩码=4 ")!=std::string::npos);
+    }
     Calibration drifting;setup(drifting);prime(drifting,out);Maslow.axis[_BR].position+=11.7;
     logs.clear();
     assert(!step(drifting,out,0,8000) && drifting.horizontalMeasurementFault);
@@ -407,6 +449,14 @@ int main() {
     Calibration bottomTimeout;setup(bottomTimeout);
     assert(!step(bottomTimeout,out));Maslow.axis[_BR].finishAfter=100000;
     assert(!step(bottomTimeout,out,0,30000) && bottomTimeout.horizontalMeasurementFault);
+    // Two loose lower belts may take more than 30 s in total.
+    Calibration loose;setup(loose);assert(!step(loose,out));
+    Maslow.axis[_BR].finishAfter=Maslow.axis[_BL].finishAfter=3;
+    assert(!step(loose,out,0,17000) && !loose.horizontalSampling.holdingSamples);
+    assert(!step(loose,out,0,1000));
+    assert(!step(loose,out,0,17000) && !loose.horizontalSampling.holdingSamples);
+    assert(!step(loose,out,0,1000) && loose.horizontalSampling.holdingSamples);
+    assert(!loose.horizontalMeasurementFault);
     Calibration conflict;setup(conflict);prime(conflict,out);Maslow.axis[_TL].position+=50;
     assert(!step(conflict,out));assert(!step(conflict,out,0,1500));
     assert(conflict.horizontalMeasurementFault);
@@ -420,6 +470,7 @@ int main() {
     Calibration vertical;setup(vertical);vertical.orientation=VERTICAL;
     step(vertical,out);assert(vertical.horizontalSampling.point==-1);
     Calibration grid;setup(grid);assert(step(grid,out,6) && grid.horizontalSampling.point==-1);
+    assert(Maslow.axis[_BL].lastRampMs==20000);
     assert(!Maslow.axis[_BL].lastHoldAfterTight && !Maslow.axis[_BR].lastHoldAfterTight);
     Maslow.axis[_TL].position+=5;
     assert(step(grid,out,6) && Maslow.axis[_TL].pwm==-600);

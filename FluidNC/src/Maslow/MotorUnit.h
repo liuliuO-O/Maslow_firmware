@@ -197,7 +197,7 @@ public:
     bool     comply();
     bool     retract();
     bool     extend(double targetLength);
-    bool     pull_tight(int currentThreshold, bool holdAfterTight = true);
+    bool     pull_tight(int currentThreshold, bool holdAfterTight = true, uint16_t takeUpRampMs = 0);
     // Latching diagnostics for the tensioning path.  A latched fault suppresses
     // all further pull_tight output until reset()/stop(), so a jam cannot turn
     // into a sustained full-duty command that trips the driver protection.
@@ -306,6 +306,7 @@ private:
 
     //comply variables
     unsigned long lastCallToComply  = millis();
+    unsigned long takeUpStartedMs = 0;
     unsigned long lastCallToRetract = millis();
     double        lastPosition      = getPosition();
     double        amtToMove         = 0.1;
