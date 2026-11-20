@@ -2231,7 +2231,16 @@ bool Calibration::failHorizontalSampling(const char* reason, unsigned affectedBe
 
 bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, int point) {
     const auto& profile = calibrationBootstrap17 ? MaslowCalibrationHold::bootstrapSampleProfile : MaslowCalibrationHold::holdProfile;
-    const bool holdAfterTight = !calibrationBootstrap17;
+    // A belt that has just judged itself tight must keep holding that duty.  The
+    // former `!calibrationBootstrap17` gate released it to 0 PWM instead, and
+    // because pull_tight() then restarted its 20 s take-up ramp from PWM 1, every
+    // belt that finished early went limp while the last belt kept taking up.  On
+    // 2026-11-20 that dragged the sled ~136 mm during the point-8 initial
+    // tensioning: the next segment opened with belt offsets of
+    // +110/+61/-24/-102 mm against the geometry, and TR could never track.
+    // Holding also removes the re-ramp by itself, so a "skip already tight arms"
+    // guard is unnecessary here.
+    constexpr bool holdAfterTight = true;
     const unsigned long now = millis();
     const uint16_t rampMs = calibrationBootstrap17 ? takeUpRampMs : 0;
     constexpr unsigned long tensionTimeoutMs = 30000;
@@ -3349,6 +3358,40 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         log_info("水平17点宽松转点 | 第 " << waypoint + 1 << " 点 | 起点实测减几何带长 TL/TR/BL/BR (mm) "
                  << move.moveBeltOffset[_TL] << "/" << move.moveBeltOffset[_TR] << "/"
                  << move.moveBeltOffset[_BL] << "/" << move.moveBeltOffset[_BR]);
+        // The offsets above are the direct measure of how far the sled is from
+        // the point this segment is planned on.  A segment planned from geometry
+        // the sled is not standing on can never converge: one belt is asked for
+        // travel the rig cannot deliver and burns its full drive limit until the
+        // stall timer fires.  Healthy points measured ~2 mm; the 2026-11-20 run
+        // that had the sled dragged during tensioning measured 110 mm.  Refuse
+        // the segment and name the cause instead of driving towards a phantom
+        // point, which only hides the real fault behind a tracking alarm 30 s
+        // later.
+        constexpr double maxStartOffsetMm = 40.0;
+        double worstOffset = 0.0;
+        int    worstOffsetArm = _TL;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            const double offset = std::fabs(move.moveBeltOffset[arm]);
+            if (offset > worstOffset) {
+                worstOffset    = offset;
+                worstOffsetArm = arm;
+            }
+        }
+        const char* offsetLabels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
+        if (worstOffset > maxStartOffsetMm) {
+            Maslow.stopMotors();
+            move.travelStarted = false;
+            log_error("校准停止 | 第 " << waypoint + 1 << " 点 | 起点与几何不符，滑车不在标定点上"
+                      << " | 最大偏差 " << worstOffset << " mm (" << offsetLabels[worstOffsetArm] << ")"
+                      << "，上限 " << maxStartOffsetMm << " mm"
+                      << " | 四带 TL/TR/BL/BR " << move.moveBeltOffset[_TL] << "/" << move.moveBeltOffset[_TR]
+                      << "/" << move.moveBeltOffset[_BL] << "/" << move.moveBeltOffset[_BR]
+                      << " mm | 常见原因：张紧阶段滑车被拖动、或上一段未真正到点");
+            // Fixed string, like the neighbouring eStop calls: the detail lives in
+            // the error line above so the host harness does not need Arduino String.
+            Maslow.eStop("Calibration move started from a point that does not match the geometry");
+            return false;
+        }
         log_debug("CALDIAG move_profile wp=" << waypoint << " duration_ms=" << durationMs
                  << " peak_speed_mm_s=" << peakSpeedMmPerSecond);
     }

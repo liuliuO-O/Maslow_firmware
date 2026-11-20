@@ -405,7 +405,10 @@ bool snapshot(Calibration& c,float out[4]) {
 int main() {
     float out[4]={};
     Calibration c;setup(c);prime(c,out);
-    for(auto& axis:Maslow.axis) assert(!axis.lastHoldAfterTight && axis.lastRampMs==20000);
+    // Bootstrap tensioning now holds the duty that judged the belt tight instead
+    // of releasing it: a released belt restarted its 20 s ramp from PWM 1 and was
+    // dragged backwards while the remaining belts finished (2026-11-20).
+    for(auto& axis:Maslow.axis) assert(axis.lastHoldAfterTight && axis.lastRampMs==20000);
     int pulls[4],sets[4];double targets[4];
     for(int i=0;i<4;i++){pulls[i]=Maslow.axis[i].pulls;sets[i]=Maslow.axis[i].sets;targets[i]=Maslow.axis[i].target;}
     // Warm-ups and retained samples observe the same references and preload.
@@ -503,7 +506,7 @@ int main() {
     step(vertical,out);assert(vertical.horizontalSampling.point==-1);
     Calibration grid;setup(grid);assert(step(grid,out,6) && grid.horizontalSampling.point==-1);
     assert(Maslow.axis[_BL].lastRampMs==20000);
-    assert(!Maslow.axis[_BL].lastHoldAfterTight && !Maslow.axis[_BR].lastHoldAfterTight);
+    assert(Maslow.axis[_BL].lastHoldAfterTight && Maslow.axis[_BR].lastHoldAfterTight);
     Maslow.axis[_TL].position+=5;
     assert(step(grid,out,6) && Maslow.axis[_TL].pwm==-600);
     Maslow.axis[_TR].holdHealthy=false;
