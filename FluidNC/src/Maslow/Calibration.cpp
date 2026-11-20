@@ -3362,11 +3362,16 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         // the point this segment is planned on.  A segment planned from geometry
         // the sled is not standing on can never converge: one belt is asked for
         // travel the rig cannot deliver and burns its full drive limit until the
-        // stall timer fires.  Healthy points measured ~2 mm; the 2026-11-20 run
-        // that had the sled dragged during tensioning measured 110 mm.  Refuse
-        // the segment and name the cause instead of driving towards a phantom
-        // point, which only hides the real fault behind a tracking alarm 30 s
-        // later.
+        // stall timer fires.  Healthy post-fit points measured ~2 mm; the
+        // 2026-11-20 run that had the sled dragged during tensioning measured
+        // 110 mm.
+        //
+        // Only judge this AFTER the first fit.  The first six points deliberately
+        // run on whatever anchors are currently saved, and finding out how wrong
+        // those are is the whole purpose of the bootstrap: the 2026-11-20 restart
+        // opened with BL/BR at -61/-83 mm because the saved bottom anchors were
+        // that far out, which is a condition to measure, not to abort on.  The
+        // pre-fit phase still logs the value below so a genuine drag is visible.
         constexpr double maxStartOffsetMm = 40.0;
         double worstOffset = 0.0;
         int    worstOffsetArm = _TL;
@@ -3378,7 +3383,15 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             }
         }
         const char* offsetLabels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
-        if (worstOffset > maxStartOffsetMm) {
+        if (withSlack) {
+            if (worstOffset > maxStartOffsetMm) {
+                log_warn("校准提示 | 第 " << waypoint + 1 << " 点 | 拟合前起点偏差 " << worstOffset
+                         << " mm (" << offsetLabels[worstOffsetArm] << ")，几何基准待修正 | 四带 TL/TR/BL/BR "
+                         << move.moveBeltOffset[_TL] << "/" << move.moveBeltOffset[_TR] << "/"
+                         << move.moveBeltOffset[_BL] << "/" << move.moveBeltOffset[_BR]
+                         << " mm | 前六点即用于测量该偏差，继续");
+            }
+        } else if (worstOffset > maxStartOffsetMm) {
             Maslow.stopMotors();
             move.travelStarted = false;
             log_error("校准停止 | 第 " << waypoint + 1 << " 点 | 起点与几何不符，滑车不在标定点上"
@@ -3386,7 +3399,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
                       << "，上限 " << maxStartOffsetMm << " mm"
                       << " | 四带 TL/TR/BL/BR " << move.moveBeltOffset[_TL] << "/" << move.moveBeltOffset[_TR]
                       << "/" << move.moveBeltOffset[_BL] << "/" << move.moveBeltOffset[_BR]
-                      << " mm | 常见原因：张紧阶段滑车被拖动、或上一段未真正到点");
+                      << " mm | 常见原因：拟合后几何与实际不符、张紧阶段滑车被拖动、或上一段未真正到点");
             // Fixed string, like the neighbouring eStop calls: the detail lives in
             // the error line above so the host harness does not need Arduino String.
             Maslow.eStop("Calibration move started from a point that does not match the geometry");
