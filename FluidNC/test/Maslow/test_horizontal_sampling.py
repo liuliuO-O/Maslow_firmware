@@ -75,6 +75,8 @@ struct Axis {
     double getMotorCurrent() { return 0; }
     double getMotorPower() { return drive; }
     unsigned getEncoderReadFailures() { return 0; }
+    uint32_t steps=0;
+    uint32_t getEncoderLargeSteps() { return steps; }
     void stop() { drive=0; controller.reset(); }
     void reset() {}
     void resetPID() {}
