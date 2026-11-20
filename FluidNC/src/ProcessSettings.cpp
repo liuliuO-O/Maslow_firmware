@@ -669,26 +669,103 @@ static Error xmodem_send(const char* value, WebUI::AuthenticationLevel auth_leve
 }
 
 static Error dump_config(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    Channel* ss;
-    if (value) {
-        // Use a file on the local file system unless there is an explicit prefix like /sd/
-        std::error_code ec;
-
+    if (!value) {
+        // 直接输出到通道时也要把序列化失败报告给调用方，不能静默返回 Ok
         try {
-            //            ss = new FileStream(std::string(value), "", "w");
-            ss = new FileStream(value, "w", "");
-        } catch (Error err) { return err; }
-    } else {
-        ss = &out;
+            Configuration::Generator generator(out);
+            config->group(generator);
+        } catch (std::exception& ex) {
+            log_error("Config dump error: " << ex.what());
+            return Error::InvalidStatement;
+        } catch (...) {
+            log_error("Config dump error: unknown exception");
+            return Error::InvalidStatement;
+        }
+        return Error::Ok;
     }
+
+    // 先写同目录临时文件：序列化过程中出错或被中断时，正式配置保持原样，
+    // 不会留下"报告成功、文件却被截断"的配置。使用同一个默认文件系统解析
+    // 三个路径，保证 rename 发生在同一文件系统内（原子操作）。
+    const std::string tmpName = std::string(value) + ".tmp";
+    const std::string bakName = std::string(value) + ".bak";
+    FluidPath         targetPath(value, "");
+    FluidPath         tmpPath(tmpName.c_str(), "");
+    FluidPath         bakPath(bakName.c_str(), "");
+
+    FileStream* ss = nullptr;
+    try {
+        // Use a file on the local file system unless there is an explicit prefix like /sd/
+        ss = new FileStream(tmpName.c_str(), "w", "");
+    } catch (Error err) {
+        log_error("Cannot create temporary config file " << tmpName << " err=" << static_cast<int>(err));
+        std::error_code cleanupEc;
+        stdfs::remove(tmpPath, cleanupEc);
+        return err;
+    }
+
+    bool dumpFailed = false;
     try {
         Configuration::Generator generator(*ss);
         config->group(generator);
-    } catch (std::exception& ex) { log_info("Config dump error: " << ex.what()); }
-    if (value) {
-        drain_messages();
-        delete ss;
+    } catch (std::exception& ex) {
+        log_error("Config dump error: " << ex.what());
+        dumpFailed = true;
+    } catch (Error err) {
+        log_error("Config dump error: err=" << static_cast<int>(err));
+        dumpFailed = true;
+    } catch (...) {
+        log_error("Config dump error: unknown exception");
+        dumpFailed = true;
     }
+
+    // 先更新临时文件的文件系统哈希再关闭它，最后执行重命名，
+    // 保证新配置对 WebUI 立即可见；delete 只在这里发生一次。
+    ss->fpath().rehash_fs();
+    drain_messages();
+    delete ss;
+    ss = nullptr;
+
+    std::error_code ec;
+    if (dumpFailed) {
+        stdfs::remove(tmpPath, ec);
+        log_error("Config dump failed; removed " << tmpName << ", original config left untouched");
+        return Error::InvalidStatement;
+    }
+
+    // 保留上一份配置为 .bak（若存在先删除更早的一份），
+    // 使后续原子替换失败时仍能恢复旧配置。
+    stdfs::remove(bakPath, ec);
+    ec.clear();
+    const bool hadTarget = stdfs::exists(targetPath, ec);
+    ec.clear();
+    if (hadTarget) {
+        stdfs::rename(targetPath, bakPath, ec);
+        if (ec) {
+            log_error("Cannot back up " << value << " to " << bakName << ": " << ec.message());
+            std::error_code cleanupEc;
+            stdfs::remove(tmpPath, cleanupEc);
+            return Error::FsFailedCreateFile;
+        }
+    }
+
+    // 临时文件与目标在同一目录，rename 即原子替换。
+    stdfs::rename(tmpPath, targetPath, ec);
+    if (ec) {
+        log_error("Cannot replace " << value << " with " << tmpName << ": " << ec.message());
+        if (hadTarget) {
+            std::error_code restoreEc;
+            stdfs::rename(bakPath, targetPath, restoreEc);
+            if (restoreEc) {
+                log_error("Cannot restore " << value << " from " << bakName << ": " << restoreEc.message());
+            }
+        }
+        std::error_code cleanupEc;
+        stdfs::remove(tmpPath, cleanupEc);
+        return Error::FsFailedCreateFile;
+    }
+
+    targetPath.rehash_fs();
     return Error::Ok;
 }
 

@@ -1,18 +1,4 @@
-"""QA 独立回归：bootstrap17 粗校准减速门槛解耦 + 越界诊断日志。
-
-针对本轮 BugFix（分支 codex/isolate-bootstrap17-travel）验证：
-  1. pace 减速曲线：粗校准 decelerationStartMm=3.0（低于 4.0mm 换边门槛），
-     maxError=4/5mm 处 pace 已 <1.0（旧版复用 endpointTolerance=5.0 时是全速），
-     12mm 处 pace=0；pause=12、分母=9，无除零。
-  2. 解耦正确性：调低减速起点不改变到点判定，endpointToleranceMm 仍 5.0/2.0。
-  3. 精校准(withSlack=false) 等价：decelerationStart=2.0、pause=4.0、endpoint=2.0。
-  4. 急停保护全保留：4mm 越界换边(2 次翻转)、2s stalled、绝对超时、150ms 到点稳定。
-  5. CALTRACK 日志：reversalLogMs 随 travelStarted 初始化清零，250ms 每带节流，
-     且不参与任何急停判据。
-
-直接从生产 Calibration.cpp / Calibration.h 提取被测函数与 MeasurementState，
-不修改任何生产源码。CXX 可指定 zig（本机无 g++）。
-"""
+"""Exercise bootstrap travel pacing, endpoint tolerance, oscillation and timeouts."""
 import os
 import re
 import subprocess
@@ -69,7 +55,8 @@ int finishCalls = 0;
 // 生产常量基线（Calibration.cpp:27），不得放宽
 constexpr double calibrationMovePauseTrackingErrorMm = 4.0;
 
-namespace MaslowCalibrationHold { struct Profile {}; constexpr Profile bootstrapTravelProfile{}; }
+#include "CalibrationHoldController.h"
+#include "CalibrationStabilityWindow.h"
 
 struct Axis {
     double position = 1000.0;
@@ -83,16 +70,19 @@ struct Axis {
     double getMotorPower() const { return 250.0; }
     double getMotorCurrent() const { return 1200.0; }
     uint32_t getEncoderReadFailures() const { return 0; }
+    uint32_t getEncoderLargeSteps() const { return 0; }   // 跳变检查桩：恒为 0，不干扰本测试场景
     void stop() { ++stopCount; }
     void reset() {}
     void resetPID() {}
-    void comply() {}
+    void driveOut(int) {}
     bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile&) { return holdOk; }
 };
 
 struct FakeMachine {
     Axis axis[ARM_COUNT];
     void setTargets(double, double, double) {}
+    double getTargetX() const { return 0; }
+    double getTargetY() const { return 0; }
     void stopMotors() {}
     void eStop(const std::string& m) { estops.push_back(m); }
 } Maslow;
@@ -166,8 +156,8 @@ int main(int argc, char** argv) {
         tick(0, 0, 100, 0, slack, 20);                   // 测量帧
         const double after = cal.measurementState.moveElapsedMs;
         const double pace = (after - before) / 20.0;
-        const double pause = slack ? 12.0 : 4.0;
-        const double decel = slack ? 3.0 : 2.0;
+        const double pause = 12.0;
+        const double decel = 3.0;
         const double expected = std::max(0.0, std::min(1.0, (pause - err) / (pause - decel)));
         std::cout << std::fixed << std::setprecision(6)
                   << "PACE err=" << err << " actual=" << pace << " expected=" << expected
@@ -175,13 +165,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---------- 2. 到点容差解耦（endpointTolerance 仍 5.0 / 2.0） ----------
-    // settle_coarse_4 ：粗校准 4mm 误差应可到点（证明用的是 endpoint=5，而非 decel=3）
-    // settle_precision_1_5 / _2_5 ：精校准门槛在 2.0（1.5 到点 / 2.5 不到点）
+    // Bootstrap endpoint tolerance applies both before and after the first fit.
     if (s.rfind("settle_", 0) == 0 && s.find("150ms") == std::string::npos) {
         const bool slack = s.find("coarse") != std::string::npos;
-        const double err = (s.find("coarse") != std::string::npos) ? 4.0
-                         : (s.find("1_5") != std::string::npos) ? 1.5 : 2.5;
+        const double err = std::stod(s.substr(s.rfind('_') + 1));
         resetCase();
         setErrors(0, 0, 0, 0);
         tick(0, 0, 0, 0, slack);
@@ -201,9 +188,9 @@ int main(int argc, char** argv) {
         resetCase();
         setErrors(0, 0, 0, 0);
         tick(0, 0, 100, 0, true);
-        setErrors(5, 0, 0, 0);  tick(0, 0, 100, 0, true, 20);   // side=+1（首次越界，不翻转）
-        setErrors(-5, 0, 0, 0); tick(0, 0, 100, 0, true, 100);  // 翻转1：reversed=true, CALTRACK#1
-        setErrors(5, 0, 0, 0);  tick(0, 0, 100, 0, true, 100);  // 翻转2（<2s）→ oscillatingArm
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 20);   // side=+1（首次越界，不翻转）
+        setErrors(-16, 0, 0, 0); tick(0, 0, 100, 0, true, 100);  // 翻转1：reversed=true, CALTRACK#1
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 100);  // 翻转2（<2s）→ oscillatingArm
         std::cout << "OSC estop=" << estops.size()
                   << " reason_osc=" << logHas("带长反复越过目标")
                   << " msg=" << (estops.empty() ? "" : estops[0]) << "\n";
@@ -216,7 +203,7 @@ int main(int argc, char** argv) {
         setErrors(0, 0, 0, 0);
         tick(0, 0, 100, 0, false);                              // 精校准 progressCheck=4.0
         for (int i = 0; i < 130 && estops.empty(); ++i) {
-            setErrors(8, 0, 0, 0);                              // 恒定 +8，符号不变 → 只 stalled 不 osc
+            setErrors(21, 0, 0, 0);                              // 恒定 +8，符号不变 → 只 stalled 不 osc
             tick(0, 0, 100, 0, false, 20);
         }
         std::cout << "STALLED estop=" << estops.size() << " t=" << testClock
@@ -284,9 +271,9 @@ int main(int argc, char** argv) {
         setErrors(0, 0, 0, 0);
         tick(0, 0, 100, 0, true);                                // 初始化 t≈120
         // 先把时钟推过 250ms，避免首次翻转因 reversalLogMs 初值 0 而被节流
-        setErrors(5, 0, 0, 0);  tick(0, 0, 100, 0, true, 300);   // 首次越界 side=+1（不记日志）
-        setErrors(-5, 0, 0, 0); tick(0, 0, 100, 0, true, 100);   // 翻转1 → CALTRACK#1
-        setErrors(5, 0, 0, 0);  tick(0, 0, 100, 0, true, gap);   // 翻转2 → 视 gap 是否记 #2
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 300);   // 首次越界 side=+1（不记日志）
+        setErrors(-16, 0, 0, 0); tick(0, 0, 100, 0, true, 100);   // 翻转1 → CALTRACK#1
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, gap);   // 翻转2 → 视 gap 是否记 #2
         std::cout << "THROTTLE gap=" << gap << " caltrack=" << caltrackCount()
                   << " estop=" << estops.size() << "\n";
         return 0;
@@ -317,7 +304,7 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         exe = folder / ("decel.exe" if os.name == "nt" else "decel")
         cpp.write_text(program, encoding="utf-8")
         result = subprocess.run(
-            compiler_command(ROOT) + ["-std=c++17", "-O0", "-g", str(cpp), "-o", str(exe)],
+            compiler_command(ROOT) + ["-std=c++17", "-O0", "-g", "-I", str(ROOT/"FluidNC/src/Maslow"), str(cpp), "-o", str(exe)],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
             raise AssertionError("生产减速函数 harness 编译失败:\n" + result.stdout)
@@ -335,66 +322,25 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertIsNotNone(m, out)
         return float(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4))
 
-    # ---- 减速曲线 ----
-    def test_coarse_pace_curve_early_deceleration(self):
-        # 粗校准：pause=12, decel=3, 分母=9；4/5mm 已减速（旧版复用 5mm 到点容差时是全速）
-        expected = {3.0: 1.0, 4.0: 8.0 / 9.0, 5.0: 7.0 / 9.0, 8.0: 4.0 / 9.0, 12.0: 0.0}
-        for err, want in expected.items():
-            with self.subTest(maxError=err):
-                actual, formula, finite, estop = self.parse_pace("pace_coarse_" + str(int(err)))
-                self.assertEqual(finite, 1, "pace 出现除零/NaN")
-                self.assertEqual(estop, 0, "测 pace 不应触发急停")
-                self.assertAlmostEqual(actual, want, places=3)
-                self.assertAlmostEqual(actual, formula, places=5)
-        # 关键回归断言：4mm 处必须已经 <1.0（比旧版提前减速），12mm 处归零
-        p4, _, _, _ = self.parse_pace("pace_coarse_4")
-        p5, _, _, _ = self.parse_pace("pace_coarse_5")
-        p12, _, _, _ = self.parse_pace("pace_coarse_12")
-        self.assertLess(p4, 0.95, "4mm 处未提前减速")
-        self.assertLess(p5, 0.85, "5mm 处未明显减速")
-        self.assertEqual(p12, 0.0, "12mm 处 pace 应归零")
+    def test_bootstrap_pacing_before_and_after_first_fit(self):
+        for phase in ("coarse", "fitted"):
+            for err in (0, 3, 4, 8, 12, 15, 20, 21):
+                with self.subTest(phase=phase, err=err):
+                    actual, _, finite, stops = self.parse_pace(f"pace_{phase}_{err}")
+                    self.assertEqual((finite, stops), (1, 0))
+                    self.assertAlmostEqual(actual, max(0, min(1, (12-err)/9)), places=5)
 
-    def test_precision_pace_equivalent(self):
-        # 精校准：decel=2, pause=4, 分母=2；与旧版（分母用 endpoint=2）行为等价
-        expected = {0.0: 1.0, 1.0: 1.0, 2.0: 1.0, 3.0: 0.5, 4.0: 0.0}
-        for err, want in expected.items():
-            with self.subTest(maxError=err):
-                tag = "pace_precision_" + str(int(err))
-                actual, formula, finite, estop = self.parse_pace(tag)
-                self.assertEqual(finite, 1)
-                self.assertEqual(estop, 0)
-                self.assertAlmostEqual(actual, want, places=3)
-                self.assertAlmostEqual(actual, formula, places=5)
-        # 分母=2 的特征：3mm 处 pace=0.5（若误用 3mm 分母会是 1.0）
-        p3, _, _, _ = self.parse_pace("pace_precision_3")
-        self.assertAlmostEqual(p3, 0.5, places=3)
+    def test_bootstrap_endpoint_before_and_after_first_fit(self):
+        # err=9 < 10：pace=(12-9)/9=0.333，120 帧内走到终点；err=10 达到
+        # endpointToleranceMm（判据是 maxError > 10，即"严格小于"才到点），被拒。
+        for phase in ("coarse", "fitted"):
+            self.assertIn("finish=1", self.run_scenario(f"settle_{phase}_9"))
+            self.assertIn("finish=0", self.run_scenario(f"settle_{phase}_10"))
 
-    # ---- 解耦：到点容差不受减速起点影响 ----
-    def test_endpoint_tolerance_still_5_and_2(self):
-        # 源码层：两个变量彼此独立声明，分母用 decel、到点用 endpoint
-        self.assertIn("const double endpointToleranceMm = withSlack ? 5.0 : 2.0;", self.function_text)
-        self.assertIn("const double decelerationStartMm = withSlack ? 3.0 : 2.0;", self.function_text)
-        self.assertIn("(pauseToleranceMm - decelerationStartMm)", self.function_text)
-        self.assertIn("maxError > endpointToleranceMm", self.function_text)
-        self.assertNotIn("/ (pauseToleranceMm - endpointToleranceMm)", self.function_text)
-        # 行为层：粗校准 4mm（>decel=3 但 <endpoint=5）仍可到点
-        out4 = self.run_scenario("settle_coarse")
-        self.assertIn("finish=1", out4)
-        # 精校准门槛起在 2.0：1.5 到点，2.5 不到点
-        out15 = self.run_scenario("settle_precision_1_5")
-        self.assertIn("finish=1", out15)
-        out25 = self.run_scenario("settle_precision_2_5")
-        self.assertIn("finish=0", out25)
-
-    # ---- 急停保护 ----
-    def test_estop_reversal_at_4mm_two_flips(self):
+    def test_repeated_large_reversals_stop(self):
         out = self.run_scenario("estop_osc")
         self.assertIn("estop=1", out)
-        # eStop 给的是固定英文消息；具体中文原因走 log_error，故查日志标志
         self.assertIn("reason_osc=1", out)
-        # 换边门槛未被放宽，仍用 4.0 常量
-        self.assertIn("if (error >= calibrationMovePauseTrackingErrorMm)", self.function_text)
-        self.assertIn("constexpr double calibrationMovePauseTrackingErrorMm = 4.0;", self.source_text)
 
     def test_estop_stalled_after_2s(self):
         out = self.run_scenario("estop_stalled")

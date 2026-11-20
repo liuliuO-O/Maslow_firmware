@@ -23,16 +23,16 @@ kinematics:
   MaslowKinematics:
     tlX: -27.6
     tlY: 2064.9
-    tlZ: 100.0
+    tlZ: 35.0
     trX: 2924.3
     trY: 2066.5
-    trZ: 56.0
+    trZ: 35.0
     blX: 0.0
     blY: 0.0
-    blZ: 34.0
+    blZ: 35.0
     brX: 2953.2
     brY: 0.0
-    brZ: 78.0
+    brZ: 35.0
     beltEndExtension: 30.0
     armLength: 123.4
     beltToothSpacing: 1.9988  # mm between adjacent belt teeth

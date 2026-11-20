@@ -14,7 +14,11 @@ double heronTriangleArea(double a, double b, double c) {
 /*
 * Calculate side length of square ABCD given distances a, b, c, d
 * from interior point E to vertices using the Stack Exchange algorithm
-* 
+*
+* 参数约定：a,b,c,d 必须是绕框（相邻顶点）顺序，例如 TL,TR,BR,BL；
+* 若调用方持有的顺序是 TL,TR,BL,BR，必须先交换后两个再传入。
+* 下面的四个 heron 项依赖这一顺序，公式本身无需为不同排序做改动。
+*
 * The algorithm uses surface area decomposition:
 * 1. 4 orthogonal equilateral triangles contribute (a² + b² + c² + d²)/2
 * 2. 4 diagonal triangles with sides (a,√2*b,c), (b,√2*c,d), (c,√2*d,a), (d,√2*a,b)

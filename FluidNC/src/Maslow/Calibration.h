@@ -219,6 +219,11 @@ private:
     // Fitness tracking across recomputes
     double previousFitnessRms  = -1.0;  // RMS from prior recompute; -1.0 = no prior recompute
     bool   lastRecomputePassed = false;  // Set true only when all fitness gates pass
+    struct GeometrySnapshot {
+        bool valid = false;
+        float tlX = 0, tlY = 0, trX = 0, trY = 0, brX = 0, extendDistance = 0;
+    } geometryBeforeCalibration;
+    bool keepCalibrationGeometry = false;
 
     // State belongs to a run, not to function statics: abort/retry must start clean.
     static constexpr uint16_t takeUpRampMs = 20000;
@@ -247,6 +252,7 @@ private:
         uint32_t moveDiagnosticLastSample = 0;
         uint32_t moveReadFailures[ARM_COUNT] = {};
         uint32_t moveLargeSteps[ARM_COUNT] = {};
+        uint32_t moveSafetyLargeSteps[ARM_COUNT] = {};
         bool moveNeedsInit = true;
         int moveDirection = UP;
         float xStep = 0, yStep = 0;

@@ -41,7 +41,8 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
     }
     zero();
 
-    motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
+    //motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
+    motor.begin(backwardPin, forwardPin, readbackPin, channel1, channel2);
 
     positionPID.setPID(P, I, D);
     positionPID.setOutputLimits(-1023, 1023);

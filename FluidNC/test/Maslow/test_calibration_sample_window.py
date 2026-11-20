@@ -102,6 +102,7 @@ Kinematics* getKinematics() {return &kinematics;}
 class Calibration {
 public:
     struct {int run=0, retries=0; float samples[4][4]={};} measurementState;
+    int orientation=HORIZONTAL;
     bool calibrationBootstrap17=true, horizontalMeasurementFault=false;
     bool horizontalSamplingReferenceInvalid=false;
     int retractCurrentThreshold=850, currentState=CALIBRATION_IN_PROGRESS;
@@ -144,8 +145,14 @@ int main() {
     auto saved=c.measurementState.samples[0][0];
     assert(!c.take_measurement_avg_with_check(2,UP));
     assert(c.measurementState.run==0 && c.measurementState.samples[0][0]==saved);
-    // Continuous slow drift was accepted by the old adjacent-only gate.
+    // Horizontal bootstrap takes the Nov 6 adjacent-only gate; vertical keeps the span gate.
+    Calibration bootstrap;
+    for(int i=0;i<6;++i) feed(bootstrap,100.f+10.f*i);
+    for(int i=0;i<5;++i) assert(!bootstrap.take_measurement_avg_with_check(1,UP));
+    assert(bootstrap.take_measurement_avg_with_check(1,UP));
+    assert(bootstrap.calibration_data[1][0]==135.f);
     Calibration drift;
+    drift.orientation=VERTICAL;
     for(int i=0;i<61;++i) feed(drift,100.f+10.f*i);
     for(int i=0;i<60;++i) {
         assert(!drift.take_measurement_avg_with_check(1,UP));

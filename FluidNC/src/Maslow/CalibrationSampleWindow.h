@@ -12,6 +12,7 @@ struct Quality {
     float span = 0.0f;
     float adjacent = 0.0f;
     int arm = 0;
+    int adjacentArm = 0;
     int minimumSample = 0;
     int maximumSample = 0;
 };
@@ -23,14 +24,18 @@ inline Quality evaluate(const float (&samples)[sampleCount][armCount]) {
         for (int sample = 0; sample < sampleCount; ++sample) {
             if (!std::isfinite(samples[sample][arm]) || samples[sample][arm] <= 0.0f) {
                 quality.span = std::numeric_limits<float>::infinity();
-                quality.arm = arm;
+                quality.adjacent = quality.span;
+                quality.arm = quality.adjacentArm = arm;
                 return quality;
             }
             if (samples[sample][arm] < samples[minimum][arm]) minimum = sample;
             if (samples[sample][arm] > samples[maximum][arm]) maximum = sample;
             if (sample > 0) {
                 const float adjacent = std::fabs(samples[sample][arm] - samples[sample - 1][arm]);
-                if (adjacent > quality.adjacent) quality.adjacent = adjacent;
+                if (adjacent > quality.adjacent) {
+                    quality.adjacent = adjacent;
+                    quality.adjacentArm = arm;
+                }
             }
         }
         const float span = samples[maximum][arm] - samples[minimum][arm];

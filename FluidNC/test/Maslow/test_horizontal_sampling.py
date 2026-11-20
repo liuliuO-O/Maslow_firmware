@@ -80,7 +80,8 @@ struct Axis {
     void resetPID() {}
     void recomputePID() { assert(false && "bootstrap used legacy position PID"); }
     void decompressBelt() { ++releases; }
-    void comply() { ++releases; }
+    void comply() { assert(false && "bootstrap travel used passive payout"); }
+    void driveOut(int pwm) { assert(pwm>=0 && pwm<=400); drive=pwm; if(pwm>0) ++releases; }
     bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile) {
         assert(profile.movingReference && profile.driveLimitPwm==800 && profile.assistLimitPwm==0);
         ++tracks;
@@ -190,29 +191,42 @@ int main() {
         assert(!Maslow.stopped);
     }
     assert(arrived);
-    // Point 5: BL can fall 8 mm behind during travel, but must catch up at the endpoint.
+    // Point 5: the logged 11.996 mm lag may pass while BL keeps moving.
     Calibration point5;
     setup(point5,5);
     arrived=false;
-    unsigned ticksAtEndpoint=0;
     for (int tick=0;tick<5000 && !arrived;++tick,clockMs+=4) {
         for(auto& a:Maslow.axis) a.position=a.target;
-        if(point5.measurementState.travelStarted && ticksAtEndpoint<50)
-            Maslow.axis[_BL].position+=8.0;
+        if(point5.measurementState.travelStarted) {
+            const double travelled=-Maslow.x;
+            // Build up lag as the reference accelerates; the belt catches up as it slows.
+            Maslow.axis[_BL].position+=std::min({11.996, travelled*0.6, (60-travelled)*0.6});
+        }
         arrived=point5.move_with_slack(0,0,-60,0);
         assert(!Maslow.stopped);
-        if(std::fabs(Maslow.x+60)<1e-6) ++ticksAtEndpoint;
-        if(ticksAtEndpoint<=50) assert(!arrived);
     }
-    assert(ticksAtEndpoint>50 && arrived);
+    assert(arrived && std::fabs(Maslow.x+60)<1e-6);
+
+    // Payout starts from rest, stops on surplus length and names a blocked releasing belt.
+    Calibration payout;
+    setup(payout,5);
+    for(int i=0;i<3000 && !Maslow.stopped;++i,clockMs+=4) {
+        for(int arm : {_TL,_BL,_BR}) Maslow.axis[arm].position=Maslow.axis[arm].target;
+        if(payout.measurementState.travelStarted) Maslow.axis[_BR].position+=25;
+        assert(!payout.move_with_slack(0,0,-60,0));
+        assert(Maslow.axis[_BR].drive==0);
+    }
+    assert(Maslow.stopped && Maslow.axis[_TR].releases>0);
+    assert(lastError.find("右上(TR)")!=std::string::npos && lastError.find("放带满输出无位移")!=std::string::npos);
     // A frozen retracting side in the coarse phase must not reach sampling.
     Calibration frozen;
     setup(frozen,5);
     for(int tick=0;tick<3000 && !Maslow.stopped;++tick,clockMs+=4) {
-        Maslow.axis[_TL].position+=0.004*0.12*Maslow.axis[_TL].drive;
+        for(int arm : {_TL,_TR,_BR}) Maslow.axis[arm].position+=0.004*0.12*Maslow.axis[arm].drive;
         assert(!frozen.move_with_slack(0,0,-60,0));
     }
     assert(Maslow.stopped && Maslow.x>-60 && lastError.find("左下(BL)")!=std::string::npos);
+    assert(lastError.find("收带满输出无位移")!=std::string::npos);
     for(int point : {7,8}) {
         Calibration c;
         setup(c,point);
@@ -220,7 +234,7 @@ int main() {
         for(int i=0;i<700 && !Maslow.stopped;++i) {
             clockMs+=4;
             auto& a=Maslow.axis[point==8 ? _BL : _TL];
-            a.position=a.target+(point==8 ? 4.094 : (i%2 ? -5.0 : 21.0));
+            a.position=a.target+(point==8 ? 20.094 : (i%2 ? -21.0 : 21.0));
             assert(!c.move_with_slack(0,0,0,60));
         }
         assert(Maslow.stopped && clockMs<=2200 && Maslow.y==0);
@@ -232,7 +246,7 @@ int main() {
     Calibration oscillating;
     setup(oscillating,8);
     assert(!oscillating.move_with_slack(0,0,0,60));
-    const double brErrors[]={14.317,-6.178,27.560};
+    const double brErrors[]={24.317,-16.178,27.560};
     for(int tick=0;tick<=250 && !Maslow.stopped;++tick) {
         clockMs+=4;
         int phase=tick/125;

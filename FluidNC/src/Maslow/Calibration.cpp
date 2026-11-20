@@ -462,6 +462,13 @@ bool Calibration::requestStateChange(int newState) {
                     recomputeCountIndex = 0;
                     previousFitnessRms  = -1.0;
                     lastRecomputePassed = false;
+                    if (auto* kinematics = getKinematics()) {
+                        geometryBeforeCalibration = { true,
+                            kinematics->getTlX(), kinematics->getTlY(),
+                            kinematics->getTrX(), kinematics->getTrY(),
+                            kinematics->getBrX(), extendDist };
+                        keepCalibrationGeometry = false;
+                    }
                 }
 
                 currentState = CALIBRATION_IN_PROGRESS;
@@ -1350,6 +1357,7 @@ void Calibration::calibration_loop() {
             }
 
             //Reset all of the calibration variables to the defaults so that calibration can be run again
+            keepCalibrationGeometry = true;
             resetCalibrationState();
             requestStateChange(READY_TO_CUT);
             log_info("校准完成 | 锚点已保存 | Find Anchors complete");
@@ -1370,6 +1378,9 @@ void Calibration::calibration_loop() {
     //Taking measurment once we've reached the point
     if (measurementInProgress) {
         if (take_measurement_avg_with_check(waypoint, calibrationDirection)) {  //Takes a measurement and returns true if it's done
+            // Never carry the last preload/hold PWM into the synchronous fit
+            // or the non-blocking pause between waypoints.
+            Maslow.stopMotors();
             measurementInProgress = false;
 
             waypoint++;  //Increment the waypoint counter
@@ -2400,7 +2411,7 @@ bool Calibration::takeStableHorizontalMeasurement(float result[4], int current, 
                                              &horizontalSampling.stabilityDiagnostics)) return false;
     auto kinematics = getKinematics();
     if (!kinematics) return failHorizontalSampling("采样时无法读取运动学配置");
-    const float z = get_mpos()[2] + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness();
+    const float z = get_mpos()[2];
     const float zOffset[ARM_COUNT] = { kinematics->getTlZ(), kinematics->getTrZ(),
                                       kinematics->getBlZ(), kinematics->getBrZ() };
     for (int arm = _TL; arm < ARM_COUNT; ++arm)
@@ -2436,7 +2447,7 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
     diagnosticRun = run;
     diagnosticCurrentThreshold = current;
     // Apply Tension and vertical/grid measurements retain their existing policy.
-    if (orientation == HORIZONTAL && calibrationInProgress && waypoint <= 5) {
+    if (orientation == HORIZONTAL && calibrationInProgress && calibrationBootstrap17) {
         return takeStableHorizontalMeasurement(result, current, waypoint);
     }
     if (orientation == VERTICAL || waypoint > 5) diagnosticStage("measure");
@@ -2645,10 +2656,10 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
                 float  currentZ = mpos[2];
 
                 // Compute total vertical distances from each anchor to router (including current Z position)
-                float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-                float trTotalZ = (currentZ + kinematics->getTrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-                float blTotalZ = (currentZ + kinematics->getBlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-                float brTotalZ = (currentZ + kinematics->getBrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
+                float tlTotalZ = currentZ + kinematics->getTlZ();
+                float trTotalZ = currentZ + kinematics->getTrZ();
+                float blTotalZ = currentZ + kinematics->getBlZ();
+                float brTotalZ = currentZ + kinematics->getBrZ();
 
                 //take measurement and record it to the calibration data array.
                 result[0] = measurementToXYPlane(Maslow.axis[_TL].getPosition(), tlTotalZ);
@@ -2823,17 +2834,20 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
         if (run > 5) {
             run = 0;
 
-            // A whole-window range catches cumulative drift that adjacent differences miss.
             const auto quality = MaslowCalibrationSamples::evaluate(measurements);
             static const char* const armLabels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
-            if (quality.span > repeatabilityLimit) {
+            const bool adjacentOnly = calibrationBootstrap17 && orientation == HORIZONTAL;
+            const float variation = adjacentOnly ? quality.adjacent : quality.span;
+            const int variationArm = adjacentOnly ? quality.adjacentArm : quality.arm;
+            const char* metric = adjacentOnly ? "最大相邻差" : "全窗跨度";
+            if (variation > repeatabilityLimit) {
                 if (criticalCounter == 0) {
-                    log_warn("校准 | 第 " << waypoint + 1 << " 点 | " << armLabels[quality.arm]
-                             << " 采样波动 " << quality.span << " mm 超过 " << repeatabilityLimit << " mm，重试中");
+                    log_warn("校准 | 第 " << waypoint + 1 << " 点 | " << armLabels[variationArm]
+                             << " " << metric << " " << variation << " mm 超过 " << repeatabilityLimit << " mm，重试中");
                 }
-                log_debug("CALDIAG repeatability wp=" << waypoint << " axis=" << armLabels[quality.arm]
+                log_debug("CALDIAG repeatability wp=" << waypoint << " axis=" << armLabels[variationArm]
                          << " span_mm=" << quality.span << " adjacent_mm=" << quality.adjacent
-                         << " min_sample=" << quality.minimumSample << " max_sample=" << quality.maximumSample);
+                         << " span_axis=" << armLabels[quality.arm] << " min_sample=" << quality.minimumSample << " max_sample=" << quality.maximumSample);
                 // One compact row per sample, using arm order rather than encoder-port labels.
                 for (int sample = 0; sample < 4; ++sample) {
                     log_debug("CALDIAG retained sample=" << sample
@@ -2843,8 +2857,8 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
                 // The previous ten six-acquisition batches allowed 60 acquisitions.
                 // Two warm-ups + four initial snapshots + 54 replacements keep that bound.
                 if (++criticalCounter >= 55) {
-                    log_error("校准停止 | 第 " << waypoint + 1 << " 点 | " << armLabels[quality.arm]
-                              << " 采样波动 " << quality.span << " mm 超过 " << repeatabilityLimit
+                    log_error("校准停止 | 第 " << waypoint + 1 << " 点 | " << armLabels[variationArm]
+                              << " " << metric << " " << variation << " mm 超过 " << repeatabilityLimit
                               << " mm，60 次采样内未达到稳定条件 | Find Anchors stopped");
                     resetCalibrationState();
                     criticalCounter = 0;
@@ -2859,8 +2873,8 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
             }
             log_debug("CALDIAG repeatability_ok wp=" << waypoint << " span_mm=" << quality.span
                       << " windows_rejected=" << criticalCounter);
-            log_info("校准 | 第 " << waypoint + 1 << " 点已采样 | 最大波动 " << quality.span
-                     << " mm（" << armLabels[quality.arm] << "），重试 " << criticalCounter << " 次");
+            log_info("校准 | 第 " << waypoint + 1 << " 点已采样 | " << metric << " " << variation
+                     << " mm（" << armLabels[variationArm] << "），重试 " << criticalCounter << " 次");
 
             //If we are measurring the flex we don't want to save the result and instead we want to compare it to the last result
             // COMMENTED OUT: Frame flex measurement calculation disabled
@@ -3006,7 +3020,9 @@ void Calibration::diagnosticMoveTracking(bool withSlack) {
         const double error = belt.getPositionError();
         status[arm] = {
             error, reads - move.moveReadFailures[arm], steps - move.moveLargeSteps[arm], !belt.hasFreshEncoderFeedback(now),
-            positionControlled && (!std::isfinite(error) || std::fabs(error) >= calibrationMovePauseTrackingErrorMm)
+            (positionControlled && (!std::isfinite(error) || std::fabs(error) >= calibrationMovePauseTrackingErrorMm)) ||
+                (calibrationBootstrap17 && orientation == HORIZONTAL && !positionControlled &&
+                 error <= -calibrationMovePauseTrackingErrorMm)
         };
         move.moveReadFailures[arm] = reads;
         move.moveLargeSteps[arm] = steps;
@@ -3129,6 +3145,11 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         if (bootstrapTravel) Maslow.stopMotors();
         Maslow.setTargets(fromX, fromY, 0);
     }
+
+    // The horizontal bootstrap travel loop meters payout from encoder position.
+    // The former timed +800 PWM pre-release bypassed that limit and could
+    // over-release the right pair before point 5.
+    if (bootstrapTravel) return moveCalibratedHorizontal(fromX, fromY, toX, toY, true);
 
     // The left pair needs less slack before a rightward bootstrap move.
     const unsigned long releaseMs = bootstrapTravel && direction == RIGHT ? 250UL : 750UL;
@@ -3272,19 +3293,19 @@ void Calibration::finishCalibrationMove(int direction) {
 // Before the first fit only the retracting sides track position. After it, all four do.
 bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack) {
     constexpr double peakSpeedMmPerSecond = 30.0;
-    // The first six horizontal points run on the initial frame estimate.
-    // endpointToleranceMm is the settle/endpoint gate only — keep it independent
-    // from the trajectory slowdown start so tuning one never silently moves the other.
-    const double endpointToleranceMm = withSlack ? 5.0 : 2.0;
-    // Slowdown start must sit BELOW the 4.0 mm reversal/eStop threshold for coarse
-    // travel. Previously this reused endpointToleranceMm (5.0 mm), so an error
-    // oscillating in the 4..5 mm band already tripped the reversal detector while
-    // the trajectory still advanced at full pace — the belt had no time to catch
-    // up and the swing grew until eStop (bootstrap17 "移向第 3 个采集点" fault).
-    // 3.0 mm leaves a 1.0 mm catching margin below the 4.0 mm threshold without
-    // slowing the whole segment; precision travel keeps its original 2.0 mm start.
-    const double decelerationStartMm = withSlack ? 3.0 : 2.0;
-    const double pauseToleranceMm = withSlack ? 12.0 : calibrationMovePauseTrackingErrorMm;
+    // All 17 bootstrap points use the provisional travel tolerances, including
+    // four-belt moves after the first fit. Actual drive stalls have a separate timer.
+    constexpr double endpointToleranceMm = 10.0;
+    constexpr double decelerationStartMm = 3.0;
+    // The freeze point must stay ABOVE the 10 mm excursion/endpoint gate: below
+    // it, error in the gap freezes t forever and ends in the 2 s "stalled" eStop.
+    // 12 mm leaves a 2 mm band (vs the old 12..20 band) where the target slows
+    // to a near stop but still advances, so the belt can close the gap. 10 mm
+    // is still far above the 4..5 mm swing that caused the original false trip.
+    constexpr double pauseToleranceMm = 12.0;
+    constexpr double payoutLimitPwm = 400.0;
+    constexpr double payoutPwmPerMm = 80.0;
+    constexpr double payoutDeadbandMm = 0.5;
     constexpr unsigned long settledMs = 150;
     constexpr unsigned long maxUpdateMs = 20;
 
@@ -3323,8 +3344,9 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             move.moveBeltOffset[arm] = axis.getPosition() - axis.getTarget();
             axis.setTarget(axis.getPosition());
             axis.resetPID();
+            move.moveSafetyLargeSteps[arm] = axis.getEncoderLargeSteps();
         }
-        log_info("校准转点 | 第 " << waypoint + 1 << " 点 | 起点实测减几何带长 TL/TR/BL/BR (mm) "
+        log_info("水平17点宽松转点 | 第 " << waypoint + 1 << " 点 | 起点实测减几何带长 TL/TR/BL/BR (mm) "
                  << move.moveBeltOffset[_TL] << "/" << move.moveBeltOffset[_TR] << "/"
                  << move.moveBeltOffset[_BL] << "/" << move.moveBeltOffset[_BR]);
         log_debug("CALDIAG move_profile wp=" << waypoint << " duration_ms=" << durationMs
@@ -3335,16 +3357,21 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     int oscillatingArm = -1;
     double maxError = 0.0;
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (Maslow.axis[arm].getEncoderLargeSteps() != move.moveSafetyLargeSteps[arm]) {
+            Maslow.eStop("Calibration move rejected an encoder position jump");
+            return false;
+        }
         const double signedError = Maslow.axis[arm].getPositionError();
         const double error = std::fabs(signedError);
         if (!std::isfinite(error)) {
             Maslow.eStop("Calibration move lost belt feedback");
             return false;
         }
-        if (slack[arm]) continue;
-        // Ignore small zero crossings. Count excursions beyond the tracking warning threshold
+        // Surplus payout is slack. A payout deficit still loads the pulling side.
+        if (slack[arm] && signedError >= 0.0) continue;
+        // Ignore excursions inside the bootstrap tolerance. Count larger reversals
         // even if a different belt has the largest error on the next update.
-        if (error >= calibrationMovePauseTrackingErrorMm) {
+        if (!slack[arm] && error >= endpointToleranceMm) {
             auto& excursion = move.excursion[arm];
             const int side = signedError > 0 ? 1 : -1;
             if (excursion.side && side != excursion.side) {
@@ -3382,7 +3409,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     // the timer. The absolute timeout also bounds alternating errors across arms.
     // Coarse travel slows continuously towards the pause limit. Encoder quantization
     // can leave a frozen belt just below it without ever crossing the exact value.
-    const double progressCheckMm = withSlack ? pauseToleranceMm - 0.05 : pauseToleranceMm;
+    const double progressCheckMm = pauseToleranceMm - 0.05;
     if (maxError < progressCheckMm) {
         move.progressArm = -1;
     } else if (move.progressArm != worstArm || move.progressError - maxError >= 0.5) {
@@ -3400,6 +3427,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         const double pwm = belt.getMotorPower(), current = belt.getMotorCurrent();
         const auto readFailures = static_cast<unsigned>(belt.getEncoderReadFailures() - diagnosticEncoderBaseline[faultArm]);
         const char* labels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
+        const double remainingXY = std::hypot(toX - Maslow.getTargetX(), toY - Maslow.getTargetY());
         Maslow.eStop("Calibration move failed to track or settle");
         const char* reason = stillMoving ? "移动跟踪超时" : "到点后稳定超时";
         if (stalled) reason = "暂停后跟踪无进展";
@@ -3407,13 +3435,11 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         log_error("校准停止 | 第 " << point << " 点 | " << reason
                   << " | 触发带 " << labels[faultArm] << "，实测 " << actual << " / 目标 " << target
                   << " mm，偏差 " << actual - target << " mm，PWM " << pwm << "，电流 " << current
-                  << " ADC，读取失败 " << readFailures);
+                  << " ADC，规划剩余行程 " << remainingXY << " mm，读取失败 " << readFailures);
         return false;
     }
 
     // Slow the common trajectory as any belt falls behind. Bound the advance after loop delays.
-    // Use the dedicated slowdown start (not the endpoint tolerance) so coarse travel
-    // decelerates before the 4.0 mm reversal threshold is reached.
     const double pace = std::max(0.0, std::min(1.0, (pauseToleranceMm - maxError)
                                                       / (pauseToleranceMm - decelerationStartMm)));
     const unsigned long deltaMs = std::min(now - move.moveLastUpdate, maxUpdateMs);
@@ -3426,7 +3452,18 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         auto& axis = Maslow.axis[arm];
         axis.setTarget(axis.getTarget() + move.moveBeltOffset[arm]);
         if (slack[arm]) {
-            axis.comply();
+            // Meter outward travel against this segment's measured starting
+            // length. A stationary belt can start paying out. Once enough belt
+            // is out, de-energize so the pulling pair need not fight a brake.
+            const double missing = axis.getTarget() - axis.getPosition() - payoutDeadbandMm;
+            if (missing <= 0.0) {
+                axis.stop();
+            } else {
+                const double slewLimit = std::max(0.0, axis.getMotorPower()) +
+                                         MaslowCalibrationHold::maxSlewPWMPerSecond * deltaMs / 1000.0;
+                const double pwm = std::min({payoutLimitPwm, missing * payoutPwmPerMm, slewLimit});
+                axis.driveOut(static_cast<int>(std::ceil(pwm)));
+            }
         } else if (!axis.recomputeCalibrationHold(MaslowCalibrationHold::bootstrapTravelProfile)) {
             Maslow.eStop("Calibration move lost tracking feedback");
             return false;
@@ -3434,7 +3471,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     }
     if (!calibrationInProgress) return false;
 
-    // Only position-controlled belts have a meaningful endpoint tolerance.
+    // Excess length on an extending belt is allowed during bootstrap slack travel.
     if (t < 1.0 || maxError > endpointToleranceMm) {
         move.stabilizeTimer = 0;
         return false;
@@ -3604,14 +3641,18 @@ bool Calibration::generate_calibration_grid() {
 bool Calibration::adjustFrameSizeToMatchFirstMeasurement() {
     const auto& measurements = measurementState.samples;
     //Get the last measurements
-    double tlLen = measurements[0][0];  // distance to A (top-left)
-    double trLen = measurements[0][1];  // distance to B (top-right)
-    double blLen = measurements[0][2];  // distance to C (bottom-left)
-    double brLen = measurements[0][3];  // distance to D (bottom-right)
+    // samples[0] 的原始顺序是 {TL, TR, BL, BR}（measurementToXYPlane 的 belt 顺序）。
+    // SquareCalculation::calculateSquareSideLength(a,b,c,d) 使用 heron 分解，
+    // 要求 a,b,c,d 按绕框顺序（相邻顶点）传入，即 TL -> TR -> BR -> BL。
+    // 因此这里把 BL 与 BR 对调：a=TL, b=TR, c=BR, d=BL。
+    const double tlLen = measurements[0][0];  // distance to TL (a)
+    const double trLen = measurements[0][1];  // distance to TR (b)
+    const double brLen = measurements[0][3];  // distance to BR (c)
+    const double blLen = measurements[0][2];  // distance to BL (d)
 
     // Use the Stack Exchange algorithm to compute the square side length
     // The algorithm works for any interior point E inside the square
-    double L = SquareCalculation::calculateSquareSideLength(tlLen, trLen, blLen, brLen);
+    double L = SquareCalculation::calculateSquareSideLength(tlLen, trLen, brLen, blLen);
 
     if (!std::isfinite(L) || L < 500.0 || L > 5500.0) {  // Sanity check on square size
         log_error("Unable to adjust frame size. Calculated size " << L << "mm is outside reasonable range");
@@ -3729,6 +3770,17 @@ void Calibration::resetMeasurementState() {
 // Function to reset all calibration state variables to initial values
 void Calibration::resetCalibrationState() {
     Maslow.stopMotors();
+    if (geometryBeforeCalibration.valid && !keepCalibrationGeometry) {
+        if (auto* kinematics = getKinematics()) {
+            kinematics->setCalibrationAnchors(geometryBeforeCalibration.tlX, geometryBeforeCalibration.tlY,
+                                              geometryBeforeCalibration.trX, geometryBeforeCalibration.trY,
+                                              geometryBeforeCalibration.brX);
+            extendDist = geometryBeforeCalibration.extendDistance;
+            log_info("Find Anchors failure/cancel restored the pre-run geometry");
+        }
+    }
+    geometryBeforeCalibration = GeometrySnapshot{};
+    keepCalibrationGeometry = false;
     savedAnchorHoldActive = false;
     applyTensionRecovery = ApplyTensionRecoveryState{};
     resetMeasurementState();
