@@ -3354,7 +3354,6 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     }
 
     int worstArm = -1;
-    int oscillatingArm = -1;
     double maxError = 0.0;
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         if (Maslow.axis[arm].getEncoderLargeSteps() != move.moveSafetyLargeSteps[arm]) {
@@ -3369,36 +3368,6 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         }
         // Surplus payout is slack. A payout deficit still loads the pulling side.
         if (slack[arm] && signedError >= 0.0) continue;
-        // Ignore excursions inside the bootstrap tolerance. Count larger reversals
-        // even if a different belt has the largest error on the next update.
-        if (!slack[arm] && error >= endpointToleranceMm) {
-            auto& excursion = move.excursion[arm];
-            const int side = signedError > 0 ? 1 : -1;
-            if (excursion.side && side != excursion.side) {
-                const int prevSide = excursion.side;
-                if (excursion.reversed && now - excursion.lastReversal <= 2000) oscillatingArm = arm;
-                excursion.lastReversal = now;
-                excursion.reversed = true;
-                // Capture belt state at the exact out-of-range sign reversal so a field
-                // report can tell "target overran belt" from "belt overshot target".
-                // Throttle per belt (250 ms) plus log_warn level gating keeps dithering
-                // around the threshold from flooding the log.
-                if (now - excursion.reversalLogMs >= 250UL) {
-                    excursion.reversalLogMs = now;
-                    const char* labels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
-                    auto& traceBelt = Maslow.axis[arm];
-                    const char* crossing = prevSide > 0
-                        ? "偏差由正转负（实测由领先转落后，目标追过带长）"
-                        : "偏差由负转正（实测由落后转领先，带长冲过目标）";
-                    log_warn("CALTRACK | 第 " << waypoint + 1 << " 点 | " << labels[arm]
-                             << " | 越界换边 " << crossing
-                             << " | 目标 " << traceBelt.getTarget() << " mm，实测 " << traceBelt.getPosition()
-                             << " mm，偏差 " << signedError << " mm，PWM " << traceBelt.getMotorPower()
-                             << "，电流 " << traceBelt.getMotorCurrent() << " ADC");
-                }
-            }
-            excursion.side = side;
-        }
         if (worstArm < 0 || error > maxError) {
             worstArm = arm;
             maxError = error;
@@ -3418,8 +3387,8 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         move.progressCheckedAt = now;
     }
     const bool stalled = move.progressArm >= 0 && now - move.progressCheckedAt >= 2000;
-    if (oscillatingArm >= 0 || stalled || now - move.moveBegin >= 3.0 * durationMs + 3000.0) {
-        const int faultArm = oscillatingArm >= 0 ? oscillatingArm : worstArm;
+    if (stalled || now - move.moveBegin >= 3.0 * durationMs + 3000.0) {
+        const int faultArm = worstArm;
         auto& belt = Maslow.axis[faultArm];
         const int point = waypoint + 1;
         const bool stillMoving = move.moveElapsedMs < durationMs;
@@ -3431,7 +3400,6 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         Maslow.eStop("Calibration move failed to track or settle");
         const char* reason = stillMoving ? "移动跟踪超时" : "到点后稳定超时";
         if (stalled) reason = "暂停后跟踪无进展";
-        if (oscillatingArm >= 0) reason = "带长反复越过目标";
         log_error("校准停止 | 第 " << point << " 点 | " << reason
                   << " | 触发带 " << labels[faultArm] << "，实测 " << actual << " / 目标 " << target
                   << " mm，偏差 " << actual - target << " mm，PWM " << pwm << "，电流 " << current

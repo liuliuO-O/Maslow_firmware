@@ -241,8 +241,9 @@ int main() {
         assert(lastError.find(point==8 ? "左下(BL)" : "左上(TL)")!=std::string::npos);
         for(auto& a:Maslow.axis) assert(a.drive==0);
     }
-    // Logged point 8. Even when another belt is worse, BR crosses each side
-    // of the paused target repeatedly. It must be named and stopped.
+    // Logged point 8: BR crosses each side of the paused target repeatedly even
+    // while another belt is worse. With the oscillation criterion removed this
+    // 1 s replay must stay below both the 2 s no-progress and absolute timeouts.
     Calibration oscillating;
     setup(oscillating,8);
     assert(!oscillating.move_with_slack(0,0,0,60));
@@ -253,10 +254,10 @@ int main() {
         Maslow.axis[_BR].position=Maslow.axis[_BR].target+brErrors[phase];
         Maslow.axis[_TL].position=Maslow.axis[_TL].target+(phase==1 ? 17.714 : 0);
         assert(!oscillating.move_with_slack(0,0,0,60));
-        if(tick<250) assert(!Maslow.stopped);
+        assert(!Maslow.stopped);
     }
-    assert(Maslow.stopped && lastError.find("右下(BR)")!=std::string::npos);
-    assert(lastError.find("带长反复越过目标")!=std::string::npos);
+    assert(!Maslow.stopped);
+    assert(lastError.find("带长反复越过目标")==std::string::npos);
     Calibration stale;
     setup(stale,5);
     Maslow.axis[_TR].fresh=false;

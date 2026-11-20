@@ -1,4 +1,4 @@
-"""Exercise bootstrap travel pacing, endpoint tolerance, oscillation and timeouts."""
+"""Exercise bootstrap travel pacing, endpoint tolerance, stalls and timeouts."""
 import os
 import re
 import subprocess
@@ -183,16 +183,17 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---------- 3. 急停：4mm 越界换边（2 次符号翻转） ----------
+    // ---------- 3. 越界反复换边：振荡判据已删除，不得急停也不得记日志 ----------
     if (s == "estop_osc") {
         resetCase();
         setErrors(0, 0, 0, 0);
         tick(0, 0, 100, 0, true);
-        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 20);   // side=+1（首次越界，不翻转）
-        setErrors(-16, 0, 0, 0); tick(0, 0, 100, 0, true, 100);  // 翻转1：reversed=true, CALTRACK#1
-        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 100);  // 翻转2（<2s）→ oscillatingArm
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 20);   // 首次越界
+        setErrors(-16, 0, 0, 0); tick(0, 0, 100, 0, true, 100);  // 换边1（旧实现：CALTRACK#1）
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 100);  // 换边2（旧实现：<2s → 振荡急停）
         std::cout << "OSC estop=" << estops.size()
                   << " reason_osc=" << logHas("带长反复越过目标")
+                  << " caltrack=" << caltrackCount()
                   << " msg=" << (estops.empty() ? "" : estops[0]) << "\n";
         return 0;
     }
@@ -262,18 +263,17 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---------- 8. CALTRACK 每带 250ms 节流 ----------
-    // throttle_100：第二次翻转间隔 100ms(<250) → 仅 1 条 CALTRACK
-    // throttle_300：间隔 300ms(>=250) → 2 条 CALTRACK
+    // ---------- 8. 换边日志已删除：100ms / 300ms 间隔均不再产生 CALTRACK ----------
+    // 保留两种激励的时间轴，用于回归确认日志限流与振荡急停已一并移除。
     if (s.rfind("throttle_", 0) == 0) {
         const unsigned long gap = (s.find("100") != std::string::npos) ? 100UL : 300UL;
         resetCase();
         setErrors(0, 0, 0, 0);
         tick(0, 0, 100, 0, true);                                // 初始化 t≈120
-        // 先把时钟推过 250ms，避免首次翻转因 reversalLogMs 初值 0 而被节流
-        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 300);   // 首次越界 side=+1（不记日志）
-        setErrors(-16, 0, 0, 0); tick(0, 0, 100, 0, true, 100);   // 翻转1 → CALTRACK#1
-        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, gap);   // 翻转2 → 视 gap 是否记 #2
+        // 与原节流场景保持相同时间轴，便于对比删除前后的行为
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, 300);   // 首次越界
+        setErrors(-16, 0, 0, 0); tick(0, 0, 100, 0, true, 100);   // 换边1（旧实现：CALTRACK#1）
+        setErrors(16, 0, 0, 0);  tick(0, 0, 100, 0, true, gap);   // 换边2（旧实现：视 gap 记 #2）
         std::cout << "THROTTLE gap=" << gap << " caltrack=" << caltrackCount()
                   << " estop=" << estops.size() << "\n";
         return 0;
@@ -337,10 +337,13 @@ class CalibrationDecelerationQATest(unittest.TestCase):
             self.assertIn("finish=1", self.run_scenario(f"settle_{phase}_9"))
             self.assertIn("finish=0", self.run_scenario(f"settle_{phase}_10"))
 
-    def test_repeated_large_reversals_stop(self):
+    def test_repeated_large_reversals_no_longer_stop(self):
         out = self.run_scenario("estop_osc")
-        self.assertIn("estop=1", out)
-        self.assertIn("reason_osc=1", out)
+        self.assertIn("estop=0", out)
+        self.assertIn("reason_osc=0", out)
+        self.assertIn("caltrack=0", out)
+        self.assertNotIn("oscillatingArm", self.function_text)
+        self.assertNotIn("带长反复越过目标", self.function_text)
 
     def test_estop_stalled_after_2s(self):
         out = self.run_scenario("estop_stalled")
@@ -373,18 +376,17 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertIn("reversed=0", out)
         self.assertIn("for (auto& excursion : move.excursion) excursion = {};", self.function_text)
 
-    def test_caltrack_throttled_250ms_and_not_in_estop(self):
-        out100 = self.run_scenario("throttle_100")
-        out300 = self.run_scenario("throttle_300")
-        self.assertIn("caltrack=1", out100, "100ms 内重复换边应被节流为 1 条")
-        self.assertIn("caltrack=2", out300, "间隔 300ms 应能记录第 2 条")
-        self.assertIn("estop=1", out100)  # 节流不得削弱急停
-        # reversalLogMs 只出现在初始化结构体字段 + 节流判断/赋值，绝不进入 eStop 判据
-        estop_line = [l for l in self.function_text.splitlines()
-                      if "oscillatingArm >= 0 || stalled" in l]
-        self.assertTrue(estop_line, "未找到 eStop 判据行")
-        self.assertNotIn("reversalLogMs", estop_line[0])
-        self.assertIn("if (now - excursion.reversalLogMs >= 250UL)", self.function_text)
+    def test_no_caltrack_log_and_no_oscillation_estop_criterion(self):
+        for scenario in ("throttle_100", "throttle_300"):
+            with self.subTest(scenario=scenario):
+                out = self.run_scenario(scenario)
+                self.assertIn("caltrack=0", out, "换边日志已删除，不应再产生 CALTRACK")
+                self.assertIn("estop=0", out, "振荡不再触发急停")
+        self.assertNotIn("CALTRACK", self.function_text)
+        self.assertNotIn("reversalLogMs", self.function_text)
+        self.assertIn("if (stalled || now - move.moveBegin >= 3.0 * durationMs + 3000.0)",
+                      self.function_text)
+        # 字段本身保留（dead field 无害），初始化清零行为仍受 test_reversal_log_ms_initialized_clean 覆盖
         self.assertIn("unsigned long reversalLogMs = 0;", self.header_text)
 
 
