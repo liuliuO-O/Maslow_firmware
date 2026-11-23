@@ -10,6 +10,47 @@ from test_calibration_bootstrap import compiler_command, extract_function
 ROOT = Path(__file__).resolve().parents[3]
 
 class CalibrationHoldControlTest(unittest.TestCase):
+    def test_bootstrap_travel_profile_damps_moving_reference(self):
+        """2026-11-20 wp=9: kp=300/kd=8 saturated at 2.67 mm and limit-cycled."""
+        header = (ROOT / 'FluidNC/src/Maslow/CalibrationHoldController.h').read_text(encoding='utf-8-sig')
+        for token in ('p.kp = 80.0;', 'p.kd = 16.0;', 'p.driveLimitPwm = 800.0;'):
+            self.assertIn(token, header)
+        self.run_cpp(r"""
+#include "CalibrationHoldController.h"
+#include <cassert>
+#include <cmath>
+using namespace MaslowCalibrationHold;
+
+double outputAtError(const Profile& profile) {
+    Controller c;
+    uint32_t now = 0;
+    const double pos = -3.5;                // just above the old 2.67 mm saturation point
+    assert(c.update(now, pos, 0.0, profile));
+    for (int i = 0; i < 150; ++i) {         // 600 ms: settle past the 2500 PWM/s slew limit
+        now += 4;
+        assert(c.update(now, pos, 0.0, profile));
+    }
+    return c.output();
+}
+
+int main() {
+    assert(bootstrapTravelProfile.movingReference);
+    assert(bootstrapTravelProfile.assistLimitPwm == 0.0);
+    assert(bootstrapTravelProfile.driveLimitPwm == 800.0);
+    assert(bootstrapTravelProfile.kp == 80.0 && bootstrapTravelProfile.kd == 16.0);
+    assert(holdProfile.kp == proportionalGain && holdProfile.kd == velocityDamping);
+    assert(settleProfile.kp == proportionalGain && settleProfile.kd == velocityDamping);
+    // Same 3.5 mm error: the fixed-reference gains pin the drive at the cap,
+    // while the travel profile keeps enough headroom to brake instead of
+    // slamming from +800 to -800 on every crossing.
+    const double oldDrive = outputAtError(holdProfile);
+    const double travelDrive = outputAtError(bootstrapTravelProfile);
+    assert(std::fabs(oldDrive) >= maxDrivePWM - 1.0);
+    assert(std::fabs(travelDrive) < maxDrivePWM - 1.0);
+    assert(std::fabs(travelDrive) < std::fabs(oldDrive) * 0.8);
+}
+""")
+
     def run_cpp(self, program):
         with tempfile.TemporaryDirectory(prefix='maslow-hold-') as folder:
             cpp = Path(folder) / 'test.cpp'

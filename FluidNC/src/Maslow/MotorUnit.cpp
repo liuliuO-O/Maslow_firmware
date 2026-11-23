@@ -511,7 +511,7 @@ bool MotorUnit::retract() {
 }
 
 // Pulls the belt until we hit a current treshold; returns true when done
-bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight, uint16_t takeUpRampMs) {
+bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight, uint16_t takeUpRampMs, bool confirmTension) {
     const unsigned long now = millis();
     //call at most every 5ms
     if (now - lastCallToRetract < 4) {
@@ -612,7 +612,19 @@ bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight, uint16_t t
         // here would stop normal retraction from ever completing.
         const bool absolute = currentMeasurement > currentThreshold;
         const bool increment = incrementalThresholdHits > 2;
-        if (absolute || increment) {
+        bool confirmed = absolute;
+        if (confirmTension) {
+            // Reject a current spike or incremental-only trigger while loose
+            // wraps are being taken up. Require sustained load and a quiet belt.
+            const bool loaded = absolute && getMotorCurrent() > currentThreshold;
+            if (!loaded || tensionConfirmStartedMs == 0
+                || std::fabs(positionNow - tensionConfirmPosition) > stallMinMotionMm) {
+                tensionConfirmStartedMs = loaded ? now : 0;
+                tensionConfirmPosition = positionNow;
+            }
+            confirmed = loaded && now - tensionConfirmStartedMs >= 100;
+        }
+        if (confirmed || (!confirmTension && increment)) {
             // Capture the values used by the original decision before stop/reset.
             // Report only after stopping; do not add ADC reads or change the condition.
             const double diagnosticPWM = _commandPWM;
@@ -784,6 +796,8 @@ void MotorUnit::reset() {
     // a clean latch; the fault only suppresses output until the caller resets.
     tightOutcome_  = TIGHT_PULLING;
     tightHoldPwm   = 0;
+    tensionConfirmStartedMs = 0;
+    tensionConfirmPosition = lastPosition;
     stallCheckMs   = 0;
     stallCheckPos  = lastPosition;
     stallMs        = 0;

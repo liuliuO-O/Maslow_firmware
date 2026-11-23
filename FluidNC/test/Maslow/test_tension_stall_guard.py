@@ -67,6 +67,8 @@ struct MotorUnit {
     int      incrementalThresholdHits = 0;
     float    alpha = 0.2f;
     unsigned long takeUpStartedMs = 0;
+    unsigned long tensionConfirmStartedMs = 0;
+    double tensionConfirmPosition = 0;
     unsigned long lastCallToRetract = 0;
     TightOutcome  tightOutcome_ = TIGHT_PULLING;
     uint16_t      tightHoldPwm  = 0;
@@ -82,7 +84,7 @@ struct MotorUnit {
     double getPosition() { return pos; }
     double getMotorCurrent() { return motor.current; }
     void   stop() { motor.stop(); _commandPWM = 0; }
-    bool   pull_tight(int currentThreshold, bool holdAfterTight = true, uint16_t takeUpRampMs = 0);
+    bool   pull_tight(int currentThreshold, bool holdAfterTight = true, uint16_t takeUpRampMs = 0, bool confirmTension = false);
 };
 
 BLOCK
@@ -204,6 +206,37 @@ int main() {
         assert(taut.pull_tight(1300, false, 20000) && taut.motor.pwm == 0);
         clockMs += 4;
         assert(!taut.pull_tight(1300, false, 20000) && taut.retract_speed == 1);
+    }
+
+    // Strict preload rejects incremental-only load and brief current spikes.
+    {
+        MotorUnit unit;
+        unit.retract_speed=500;
+        unit.alpha=0;
+        unit.motor.current=900;
+        for(int i=0;i<40;++i) {
+            clockMs+=4;
+            assert(!unit.pull_tight(1300,true,0,true));
+        }
+        unit.motor.current=1400;
+        clockMs+=4;
+        assert(!unit.pull_tight(1300,true,0,true));
+        unit.motor.current=900;
+        clockMs+=4;
+        assert(!unit.pull_tight(1300,true,0,true));
+        // Even loaded, a moving belt must settle before it can be accepted.
+        unit.motor.current=1400;
+        for(int i=0;i<40;++i) {
+            clockMs+=4;
+            unit.pos-=0.1;
+            assert(!unit.pull_tight(1300,true,0,true));
+        }
+        bool confirmed=false;
+        for(int i=0;i<40 && !confirmed;++i) {
+            clockMs+=4;
+            confirmed=unit.pull_tight(1300,true,0,true);
+        }
+        assert(confirmed && unit.tightOutcome_==MotorUnit::TIGHT_OK);
     }
 
     // 5) Reset clears the latch so a later phase can tension again.

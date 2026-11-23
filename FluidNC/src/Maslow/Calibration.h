@@ -248,6 +248,15 @@ private:
             unsigned long lastReversal = 0;
             unsigned long reversalLogMs = 0;  // 上次换边诊断日志时间，仅用于节流，不参与急停判据
         } excursion[ARM_COUNT] = {};
+        struct MoveTensionState {
+            int point = -1;
+            unsigned long startedMs = 0;
+            bool complete = false;
+            bool tight[ARM_COUNT] = {};
+            double startPosition[ARM_COUNT] = {};
+            uint32_t largeSteps[ARM_COUNT] = {};
+        } moveTension;
+        bool movePayout[ARM_COUNT] = {};
         double moveBeltOffset[ARM_COUNT] = {};
         uint32_t moveDiagnosticLastSample = 0;
         uint32_t moveReadFailures[ARM_COUNT] = {};
@@ -262,6 +271,7 @@ private:
         bool settlingCompleted = false;
         unsigned long settlingStart = 0;
     } measurementState;
+    bool prepareCalibrationMove();
     void diagnosticMoveTracking(bool withSlack);
     bool moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack);
     void finishCalibrationMove(int direction);

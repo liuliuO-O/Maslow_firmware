@@ -3058,6 +3058,70 @@ void Calibration::diagnosticMoveTracking(bool withSlack) {
 }
 
 // Use slack before the first fit, then follow the selected calibrated move policy.
+// Confirm preload before a horizontal bootstrap transfer. This runs without
+// advancing XY targets and stays latched until the next waypoint or run reset.
+bool Calibration::prepareCalibrationMove() {
+    constexpr unsigned long timeoutMs = 30000;
+    constexpr double maxTensionTravelMm = 10.0;
+    const unsigned long now = millis();
+    auto& tension = measurementState.moveTension;
+    if (tension.point == waypoint && tension.complete) return true;
+    const char* labels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
+    auto fail = [&](int arm, const char* reason) {
+        auto& belt = Maslow.axis[arm];
+        const double position = belt.getPosition();
+        const double pwm = belt.getMotorPower();
+        const double current = belt.getMotorCurrent();
+        Maslow.stopMotors();
+        log_error("转点前张力确认失败 | 第 " << waypoint + 1 << " 点 | " << labels[arm]
+                  << " | " << reason << " | 带长 " << position << " mm，PWM " << pwm
+                  << "，电流 " << current << " ADC，阈值 " << retractCurrentThreshold);
+        Maslow.eStop("Calibration move tension check failed");
+        return false;
+    };
+    if (tension.point != waypoint) {
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            if (Maslow.axis[arm].tightFault()) return fail(arm, "已有拉紧故障，请检查传动和带路");
+        }
+        tension = MeasurementState::MoveTensionState{};
+        tension.point = waypoint;
+        tension.startedMs = now;
+        Maslow.stopMotors();
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            auto& belt = Maslow.axis[arm];
+            tension.startPosition[arm] = belt.getPosition();
+            tension.largeSteps[arm] = belt.getEncoderLargeSteps();
+            belt.reset();
+            belt.resetPID();
+        }
+        log_info("转点前张力确认 pretension-v1 | 第 " << waypoint + 1
+                 << " 点 | 四带达到拉紧电流并持续 100 ms，带长变化不超过 0.4 mm 后放行"
+                 << " | 阈值 " << retractCurrentThreshold << " ADC | 限时 30 秒，单带位移上限 10 mm");
+    }
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& belt = Maslow.axis[arm];
+        if (belt.getEncoderLargeSteps() != tension.largeSteps[arm])
+            return fail(arm, "拉紧期间编码器带长跳变");
+        if (std::fabs(belt.getPosition() - tension.startPosition[arm]) > maxTensionTravelMm)
+            return fail(arm, "拉紧位移超过 10 mm，滑车可能被拖动");
+        if (belt.tightFault()) return fail(arm, "拉紧驱动异常或带长不动，已停止加力");
+        if (!tension.tight[arm] && now - tension.startedMs >= timeoutMs)
+            return fail(arm, "30 秒内未建立拉紧电流，请检查内部松带和传动");
+        // Completed axes keep their captured holding duty while others finish.
+        const bool tight = belt.pull_tight(retractCurrentThreshold, true, takeUpRampMs, true);
+        if (belt.tightFault()) return fail(arm, "拉紧驱动异常或带长不动，已停止加力");
+        if (tight && !tension.tight[arm]) {
+            tension.tight[arm] = true;
+            log_info("转点前张力已确认 | 第 " << waypoint + 1 << " 点 | " << labels[arm]
+                     << " | 电流 " << belt.getMotorCurrent() << " / 阈值 " << retractCurrentThreshold << " ADC");
+        }
+    }
+    if (!std::all_of(tension.tight, tension.tight + ARM_COUNT, [](bool tight) { return tight; })) return false;
+    tension.complete = true;
+    log_info("转点前四带张力确认完成 | 第 " << waypoint + 1 << " 点 | 开始移动");
+    return true;
+}
+
 bool Calibration::move_with_slack(double fromX, double fromY, double toX, double toY) {
     diagnosticStage("move");
     serviceCalibrationWatchdogs(false);
@@ -3101,6 +3165,8 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         measurementState.stabilizeTimer = 0;
         return true;
     }
+
+    if (bootstrapTravel && !prepareCalibrationMove()) return false;
 
     const bool withSlack = waypoint <= recomputePoints[0];
     diagnosticMoveTracking(withSlack);
@@ -3312,6 +3378,22 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     // to a near stop but still advances, so the belt can close the gap. 10 mm
     // is still far above the 4..5 mm swing that caused the original false trip.
     constexpr double pauseToleranceMm = 12.0;
+    // An exact zero here froze the planner target while the hold loop kept
+    // pushing at the 800 PWM cap.  The 2026-11-20 wp=9 run then ran a +/-800
+    // PWM, ~1 s limit cycle with 20..30 mm belt excursions and no recovery.
+    // Keep a small creep (6% of the nominal 30 mm/s profile) so a lagging belt
+    // always has a moving reference to converge onto; the absolute timeout
+    // below still bounds a genuinely diverging move.
+    constexpr double minPace = 0.06;
+    // The pre-fit slack phase deliberately starts with 100 mm+ errors on the
+    // payout belts and must hold its reference while they are released.  Only
+    // the post-fit four-belt move gets the anti-freeze floor.
+    const double paceFloor = withSlack ? 0.0 : minPace;
+    // A paying-out belt can stay lightly loaded until the pulling pair moves
+    // the sled. Give only its payout deficit 8 mm of extra travel headroom.
+    // The shared pause/no-progress gate then applies at 20 mm, while pulling
+    // and excess-length errors still use 12 mm. Arrival checks raw errors.
+    constexpr double payoutTrackingAllowanceMm = 8.0;
     constexpr double payoutLimitPwm = 400.0;
     constexpr double payoutPwmPerMm = 80.0;
     constexpr double payoutDeadbandMm = 0.5;
@@ -3345,11 +3427,19 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         Maslow.stopMotors();
         move.moveElapsedMs = 0;
         move.stabilizeTimer = 0;
+        // Post-fit travel bypasses the pre-fit direction initialization.
+        // Determine payout from this segment's geometric endpoint lengths.
+        Maslow.setTargets(toX, toY, 0);
+        double endpointLengths[ARM_COUNT];
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            endpointLengths[arm] = Maslow.axis[arm].getTarget();
+        }
         Maslow.setTargets(fromX, fromY, 0);
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
             auto& axis = Maslow.axis[arm];
             // Apply geometric belt-length changes to the measured starting lengths.
             // Carry the offset through this segment so starting tension does not jump.
+            move.movePayout[arm] = endpointLengths[arm] > axis.getTarget();
             move.moveBeltOffset[arm] = axis.getPosition() - axis.getTarget();
             axis.setTarget(axis.getPosition());
             axis.resetPID();
@@ -3405,12 +3495,16 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             Maslow.eStop("Calibration move started from a point that does not match the geometry");
             return false;
         }
+        log_info("校准转点控制 payout-headroom-v1 | 第 " << waypoint + 1
+                 << " 点 | 放带跟踪额外余量 " << (withSlack ? 0.0 : payoutTrackingAllowanceMm)
+                 << " mm | 到点带长误差上限 " << endpointToleranceMm << " mm");
         log_debug("CALDIAG move_profile wp=" << waypoint << " duration_ms=" << durationMs
                  << " peak_speed_mm_s=" << peakSpeedMmPerSecond);
     }
 
     int worstArm = -1;
     double maxError = 0.0;
+    double maxEndpointError = 0.0;
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         if (Maslow.axis[arm].getEncoderLargeSteps() != move.moveSafetyLargeSteps[arm]) {
             Maslow.eStop("Calibration move rejected an encoder position jump");
@@ -3424,9 +3518,12 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         }
         // Surplus payout is slack. A payout deficit still loads the pulling side.
         if (slack[arm] && signedError >= 0.0) continue;
-        if (worstArm < 0 || error > maxError) {
+        maxEndpointError = std::max(maxEndpointError, error);
+        const bool payoutDeficit = !withSlack && move.movePayout[arm] && signedError < 0.0;
+        const double trackingError = payoutDeficit ? std::max(0.0, error - payoutTrackingAllowanceMm) : error;
+        if (worstArm < 0 || trackingError > maxError) {
             worstArm = arm;
-            maxError = error;
+            maxError = trackingError;
         }
     }
 
@@ -3463,9 +3560,10 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         return false;
     }
 
-    // Slow the common trajectory as any belt falls behind. Bound the advance after loop delays.
-    const double pace = std::max(0.0, std::min(1.0, (pauseToleranceMm - maxError)
-                                                      / (pauseToleranceMm - decelerationStartMm)));
+    // Slow the common trajectory as any belt falls behind, but never freeze it.
+    // Bound the advance after loop delays.
+    const double pace = std::max(paceFloor, std::min(1.0, (pauseToleranceMm - maxError)
+                                                               / (pauseToleranceMm - decelerationStartMm)));
     const unsigned long deltaMs = std::min(now - move.moveLastUpdate, maxUpdateMs);
     move.moveLastUpdate = now;
     move.moveElapsedMs = std::min(durationMs, move.moveElapsedMs + deltaMs * pace);
@@ -3496,7 +3594,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     if (!calibrationInProgress) return false;
 
     // Excess length on an extending belt is allowed during bootstrap slack travel.
-    if (t < 1.0 || maxError > endpointToleranceMm) {
+    if (t < 1.0 || maxEndpointError > endpointToleranceMm) {
         move.stabilizeTimer = 0;
         return false;
     }
@@ -3504,7 +3602,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     if (now - move.stabilizeTimer < settledMs) return false;
 
     move.stabilizeTimer = 0;
-    log_debug("CALDIAG move_settled wp=" << waypoint << " max_error_mm=" << maxError
+    log_debug("CALDIAG move_settled wp=" << waypoint << " max_error_mm=" << maxEndpointError
              << " elapsed_ms=" << static_cast<unsigned int>(now - move.moveBegin));
     // The acquisition starts after a pause. Do not leave the travel drive or
     // its filtered velocity active across that transition to a fixed reference.

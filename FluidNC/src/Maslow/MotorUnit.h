@@ -197,7 +197,7 @@ public:
     bool     comply();
     bool     retract();
     bool     extend(double targetLength);
-    bool     pull_tight(int currentThreshold, bool holdAfterTight = true, uint16_t takeUpRampMs = 0);
+    bool     pull_tight(int currentThreshold, bool holdAfterTight = true, uint16_t takeUpRampMs = 0, bool confirmTension = false);
     // Latching diagnostics for the tensioning path.  A latched fault suppresses
     // all further pull_tight output until reset()/stop(), so a jam cannot turn
     // into a sustained full-duty command that trips the driver protection.
@@ -299,6 +299,8 @@ private:
     unsigned long stallCheckMs  = 0;
     double        stallCheckPos = 0;
     uint32_t      stallMs       = 0;
+    unsigned long tensionConfirmStartedMs = 0;
+    double        tensionConfirmPosition = 0;
     static constexpr uint16_t stallMinPwm      = 1000;  // only judge a jam near full duty
     static constexpr double   stallMinMotionMm = 0.4;  // movement that proves the belt is still travelling
     static constexpr uint32_t stallWindowMs    = 600;  // frozen at full duty this long => jam, not tension

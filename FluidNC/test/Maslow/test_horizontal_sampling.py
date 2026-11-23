@@ -114,6 +114,7 @@ struct Machine {
 Calibration::Calibration() {}
 void Calibration::diagnosticStage(const char*) {}
 void Calibration::diagnosticMoveTracking(bool) {}
+bool Calibration::prepareCalibrationMove() { return true; }
 float grid[17][2] = {};
 void Calibration::allocateCalibrationMemory() { calibrationGrid=grid; }
 PRODUCTION

@@ -82,6 +82,12 @@ struct Profile {
     // settle only needs the assist long enough to break static friction.
     bool     releaseOnMotion   = false;
     bool     movingReference   = false;  // Keep filter and slew history across trajectory samples.
+    // Loop gains are per-profile: the fixed-reference 300 PWM/mm setting
+    // saturates the 800 PWM cap at only 2.67 mm of error, which on the moving
+    // bootstrap trajectory produced a +/-800 PWM bang-bang limit cycle.  Other
+    // profiles keep the historical gains through these defaults.
+    double   kp                = proportionalGain;
+    double   kd                = velocityDamping;
 };
 
 // Fixed-reference sampling used by the November 10 horizontal bootstrap build.
@@ -90,6 +96,14 @@ constexpr Profile bootstrapTravelProfile = [] {
     Profile p = bootstrapSampleProfile;
     p.driveLimitPwm = 800.0;
     p.movingReference = true;
+    // 2026-11-20 wp=9 field log: with kp=300 an error of only 2.67 mm saturates
+    // the 800 PWM cap, and the measured belt oscillated +/-20..30 mm with a
+    // period near one second while the planner target was frozen by the pace
+    // gate.  Halve-and-then-some the stiffness and double the measured-speed
+    // damping for moving-reference travel only.  Fixed-reference hold, settle
+    // and Ready motion keep kp=300/kd=8 through Profile defaults.
+    p.kp = 80.0;
+    p.kd = 16.0;
     return p;
 }();
 constexpr Profile holdProfile{};
@@ -172,7 +186,7 @@ public:
         const bool saturated = profile.assistLimitPwm > 0.0 ? assist >= profile.assistLimitPwm - 1.0 : atLimit();
         stuckMs_ = (jammed && saturated) ? stuckMs_ + elapsed : 0;
         const double direction = error < 0.0 ? -1.0 : 1.0;
-        const double effort = proportionalGain * error - velocityDamping * speed + direction * assist;
+        const double effort = profile.kp * error - profile.kd * speed + direction * assist;
         const double desired = driveForEffort(effort, profile.driveLimitPwm);
         const double change = maxSlewPWMPerSecond * seconds;
         drive = clamp(desired, drive - change, drive + change);

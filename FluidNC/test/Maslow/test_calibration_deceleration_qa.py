@@ -80,7 +80,12 @@ struct Axis {
 
 struct FakeMachine {
     Axis axis[ARM_COUNT];
-    void setTargets(double, double, double) {}
+    bool geometricTargets = false;
+    void setTargets(double x, double, double) {
+        if (!geometricTargets) return;
+        axis[_TL].target = axis[_BL].target = 1000.0 + x;
+        axis[_TR].target = axis[_BR].target = 1000.0 - x;
+    }
     double getTargetX() const { return 0; }
     double getTargetY() const { return 0; }
     void stopMotors() {}
@@ -114,6 +119,7 @@ void resetCase() {
     testClock = 100;
     logs.clear(); estops.clear(); finishCalls = 0;
     cal = Calibration{};
+    Maslow.geometricTargets = false;
     for (auto& a : Maslow.axis) { a.position = 1000.0; a.target = 1000.0; a.stopCount = 0; a.holdOk = true; }
 }
 
@@ -143,6 +149,55 @@ int main(int argc, char** argv) {
     if (argc != 2) { std::cerr << "need scenario\n"; return 9; }
     const std::string s = argv[1];
 
+    if (s.rfind("payout_", 0) == 0) {
+        resetCase();
+        cal.waypoint = 8;
+        Maslow.geometricTargets = true;
+        tick(0, 0, -150, 0, false);
+        const double before = cal.measurementState.moveElapsedMs;
+        // Logged point 9: left pair retracts with ~4.5 mm lag, TR pays out
+        // with ~12.5 mm deficit. Keep all four positional controllers active.
+        setErrors(4.5, -12.5, 4.5, 0.0);
+        tick(0, 0, -150, 0, false);
+        const double pace = (cal.measurementState.moveElapsedMs - before) / 20.0;
+        if (s == "payout_logged") {
+            std::cout << "PAYOUT pace=" << pace << " estop=" << estops.size()
+                      << " right=" << cal.measurementState.movePayout[_TR]
+                      << " left=" << cal.measurementState.movePayout[_TL] << "\n";
+            return 0;
+        }
+        if (s == "payout_endpoint") {
+            cal.measurementState.moveElapsedMs = 9375.0;
+            for (int i=0; i<20; ++i) {
+                setErrors(0.0, -12.5, 0.0, 0.0);
+                tick(0, 0, -150, 0, false);
+            }
+            const int premature = finishCalls;
+            for (int i=0; i<20 && !finishCalls; ++i) {
+                setErrors(0.0, -9.0, 0.0, 0.0);
+                tick(0, 0, -150, 0, false);
+            }
+            std::cout << "ENDPOINT premature=" << premature << " finish=" << finishCalls
+                      << " estop=" << estops.size() << "\n";
+            return 0;
+        }
+        const bool surplus = s == "payout_surplus";
+        if (surplus) {
+            const double elapsed = cal.measurementState.moveElapsedMs;
+            setErrors(0.0, 12.5, 0.0, 0.0);
+            tick(0, 0, -150, 0, false);
+            std::cout << "SURPLUS pace=" << (cal.measurementState.moveElapsedMs-elapsed)/20.0 << "\n";
+            return 0;
+        }
+        for (int i=0; i<130 && estops.empty(); ++i) {
+            setErrors(0.0, -21.0, 0.0, 0.0);
+            tick(0, 0, -150, 0, false);
+        }
+        std::cout << "PAYOUT_BLOCKED estop=" << estops.size() << " finish=" << finishCalls
+                  << " right=" << logHas("右上(TR)") << "\n";
+        return 0;
+    }
+
     // ---------- 1. pace 减速曲线 ----------
     if (s.rfind("pace_", 0) == 0) {
         const bool slack = s.find("coarse") != std::string::npos;
@@ -158,7 +213,9 @@ int main(int argc, char** argv) {
         const double pace = (after - before) / 20.0;
         const double pause = 12.0;
         const double decel = 3.0;
-        const double expected = std::max(0.0, std::min(1.0, (pause - err) / (pause - decel)));
+        const double minPace = 0.06;
+        const double floor = slack ? 0.0 : minPace;
+        const double expected = std::max(floor, std::min(1.0, (pause - err) / (pause - decel)));
         std::cout << std::fixed << std::setprecision(6)
                   << "PACE err=" << err << " actual=" << pace << " expected=" << expected
                   << " finite=" << std::isfinite(pace) << " estop=" << estops.size() << "\n";
@@ -322,13 +379,30 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertIsNotNone(m, out)
         return float(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4))
 
+    def test_point9_payout_deficit_does_not_freeze_pulling_pair(self):
+        out = self.run_scenario("payout_logged")
+        pace = float(re.search(r"pace=([0-9.]+)", out).group(1))
+        self.assertGreater(pace, 0.8, out)
+        self.assertIn("estop=0 right=1 left=0", out)
+
+    def test_payout_headroom_does_not_relax_arrival_or_surplus_gates(self):
+        self.assertIn("premature=0 finish=1 estop=0", self.run_scenario("payout_endpoint"))
+        self.assertIn("pace=0.06", self.run_scenario("payout_surplus"))
+
+    def test_payout_beyond_headroom_stops_and_cannot_sample(self):
+        self.assertIn("estop=1 finish=0 right=1", self.run_scenario("payout_blocked"))
+
     def test_bootstrap_pacing_before_and_after_first_fit(self):
         for phase in ("coarse", "fitted"):
             for err in (0, 3, 4, 8, 12, 15, 20, 21):
                 with self.subTest(phase=phase, err=err):
                     actual, _, finite, stops = self.parse_pace(f"pace_{phase}_{err}")
                     self.assertEqual((finite, stops), (1, 0))
-                    self.assertAlmostEqual(actual, max(0, min(1, (12-err)/9)), places=5)
+                    floor = 0.0 if phase == "coarse" else 0.06
+                    self.assertAlmostEqual(actual, max(floor, min(1, (12 - err) / 9)), places=5)
+        self.assertIn("constexpr double minPace = 0.06;", self.function_text)
+        self.assertIn("const double paceFloor = withSlack ? 0.0 : minPace;", self.function_text)
+        self.assertIn("std::max(paceFloor, std::min(1.0,", self.function_text)
 
     def test_bootstrap_endpoint_before_and_after_first_fit(self):
         # err=9 < 10：pace=(12-9)/9=0.333，120 帧内走到终点；err=10 达到
