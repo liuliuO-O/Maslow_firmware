@@ -3063,6 +3063,11 @@ void Calibration::diagnosticMoveTracking(bool withSlack) {
 bool Calibration::prepareCalibrationMove() {
     constexpr unsigned long timeoutMs = 30000;
     constexpr double maxTensionTravelMm = 10.0;
+    // The point-6 BR log reached 1023 PWM but settled at 873..942 ADC.
+    // Transfer preload needs less force than sampling. Preserve lower user
+    // thresholds and cap this gate at 850 ADC to avoid waiting at full duty.
+    constexpr int maxTransferTensionCurrentAdc = 850;
+    const int tensionThreshold = std::min(retractCurrentThreshold, maxTransferTensionCurrentAdc);
     const unsigned long now = millis();
     auto& tension = measurementState.moveTension;
     if (tension.point == waypoint && tension.complete) return true;
@@ -3075,7 +3080,7 @@ bool Calibration::prepareCalibrationMove() {
         Maslow.stopMotors();
         log_error("转点前张力确认失败 | 第 " << waypoint + 1 << " 点 | " << labels[arm]
                   << " | " << reason << " | 带长 " << position << " mm，PWM " << pwm
-                  << "，电流 " << current << " ADC，阈值 " << retractCurrentThreshold);
+                  << "，电流 " << current << " ADC，阈值 " << tensionThreshold);
         Maslow.eStop("Calibration move tension check failed");
         return false;
     };
@@ -3094,9 +3099,9 @@ bool Calibration::prepareCalibrationMove() {
             belt.reset();
             belt.resetPID();
         }
-        log_info("转点前张力确认 pretension-v1 | 第 " << waypoint + 1
+        log_info("转点前张力确认 pretension-v2-850 | 第 " << waypoint + 1
                  << " 点 | 四带达到拉紧电流并持续 100 ms，带长变化不超过 0.4 mm 后放行"
-                 << " | 阈值 " << retractCurrentThreshold << " ADC | 限时 30 秒，单带位移上限 10 mm");
+                 << " | 阈值 " << tensionThreshold << " ADC（配置 " << retractCurrentThreshold << " ADC）| 限时 30 秒，单带位移上限 10 mm");
     }
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         auto& belt = Maslow.axis[arm];
@@ -3108,12 +3113,12 @@ bool Calibration::prepareCalibrationMove() {
         if (!tension.tight[arm] && now - tension.startedMs >= timeoutMs)
             return fail(arm, "30 秒内未建立拉紧电流，请检查内部松带和传动");
         // Completed axes keep their captured holding duty while others finish.
-        const bool tight = belt.pull_tight(retractCurrentThreshold, true, takeUpRampMs, true);
+        const bool tight = belt.pull_tight(tensionThreshold, true, takeUpRampMs, true);
         if (belt.tightFault()) return fail(arm, "拉紧驱动异常或带长不动，已停止加力");
         if (tight && !tension.tight[arm]) {
             tension.tight[arm] = true;
             log_info("转点前张力已确认 | 第 " << waypoint + 1 << " 点 | " << labels[arm]
-                     << " | 电流 " << belt.getMotorCurrent() << " / 阈值 " << retractCurrentThreshold << " ADC");
+                     << " | 电流 " << belt.getMotorCurrent() << " / 阈值 " << tensionThreshold << " ADC");
         }
     }
     if (!std::all_of(tension.tight, tension.tight + ARM_COUNT, [](bool tight) { return tight; })) return false;

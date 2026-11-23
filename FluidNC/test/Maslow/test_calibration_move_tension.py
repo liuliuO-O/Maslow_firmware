@@ -42,19 +42,22 @@ struct Axis {
     double position=1000, target=1000, pwm=0;
     bool loaded=true, fault=false, fresh=true, confirmed=false;
     unsigned polls=0, held=0, steps=0;
+    double currentAdc=960;
+    int appliedThreshold=0;
     bool hasFreshEncoderFeedback(unsigned long) { return fresh; }
     double getPosition() { return position; }
     double getTarget() { return target; }
     double getMotorPower() { return pwm; }
-    double getMotorCurrent() { return loaded ? 960 : 10; }
+    double getMotorCurrent() { return loaded ? currentAdc : 10; }
     unsigned getEncoderLargeSteps() { return steps; }
     bool tightFault() { return fault; }
-    bool pull_tight(int, bool hold=true, uint16_t ramp=0, bool strict=false) {
+    bool pull_tight(int threshold, bool hold=true, uint16_t ramp=0, bool strict=false) {
+        appliedThreshold=threshold;
         assert(hold && ramp==20000 && strict);
         ++polls;
         pwm=-700;
         if(confirmed) { ++held; return false; }
-        if(polls>=3 && loaded) { confirmed=true; return true; }
+        if(polls>=3 && loaded && currentAdc>threshold) { confirmed=true; return true; }
         return false;
     }
     void stop() { pwm=0; }
@@ -112,6 +115,28 @@ int main() {
     assert(tick(c) && Maslow.axis[0].polls==polls);
     ++c.waypoint;
     assert(!tick(c) && Maslow.transfers==2);
+    // Replay point 6: BR cannot reach the configured 950 ADC, but its
+    // measured 873 ADC load clears the separate 850 ADC transfer threshold.
+    setup(c);
+    c.waypoint=5;
+    c.retractCurrentThreshold=950;
+    Maslow.axis[_BR].currentAdc=873.4;
+    assert(!tick(c) && !tick(c));
+    assert(tick(c) && Maslow.transfers==1 && !Maslow.stopped);
+    for(auto& a:Maslow.axis) assert(a.appliedThreshold==850);
+    assert(messages.find("阈值 850 ADC（配置 950 ADC）")!=std::string::npos);
+    // A lower user setting remains effective.
+    setup(c);
+    c.retractCurrentThreshold=700;
+    for(auto& a:Maslow.axis) a.currentAdc=750;
+    assert(!tick(c) && !tick(c) && tick(c));
+    for(auto& a:Maslow.axis) assert(a.appliedThreshold==700);
+    // Sub-threshold load cannot start a transfer.
+    setup(c);
+    c.retractCurrentThreshold=950;
+    Maslow.axis[_BR].currentAdc=800;
+    for(int i=0;i<20;++i) assert(!tick(c,100));
+    assert(!tick(c,30000) && Maslow.stopped && Maslow.transfers==0);
     // One unconfirmed TR prevents travel even when the other three are tight.
     setup(c);
     Maslow.axis[_TR].loaded=false;

@@ -239,6 +239,35 @@ int main() {
         assert(confirmed && unit.tightOutcome_==MotorUnit::TIGHT_OK);
     }
 
+    // Point-6 BR: stationary, full drive, current stalls below 950 ADC.
+    // Run the production strict gate at both the old and new thresholds.
+    {
+        MotorUnit oldGate;
+        oldGate.retract_speed=1023;
+        oldGate.motor.current=873;
+        for(int i=0;i<40;++i) {
+            clockMs+=4;
+            assert(!oldGate.pull_tight(950,true,0,true));
+        }
+        MotorUnit relaxedGate;
+        relaxedGate.retract_speed=1023;
+        relaxedGate.motor.current=873;
+        const auto started=clockMs;
+        bool tight=false;
+        for(int i=0;i<40 && !tight;++i) {
+            clockMs+=4;
+            tight=relaxedGate.pull_tight(850,true,0,true);
+        }
+        assert(tight && clockMs-started>=100);
+        MotorUnit insufficient;
+        insufficient.retract_speed=1023;
+        insufficient.motor.current=800;
+        for(int i=0;i<40;++i) {
+            clockMs+=4;
+            assert(!insufficient.pull_tight(850,true,0,true));
+        }
+    }
+
     // 5) Reset clears the latch so a later phase can tension again.
     {
         MotorUnit unit;
