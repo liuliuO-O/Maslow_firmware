@@ -187,7 +187,7 @@ int main() {
         if(elapsed>0) assert(Maslow.axis[_TL].releases>0 && Maslow.axis[_BL].releases>0);
         assert(Maslow.axis[_TR].releases==0 && Maslow.axis[_BR].releases==0);
         assert(release.measurementState.travelStarted);
-        assert(!release.measurementState.movePayoutPrimeComplete);
+        assert(release.measurementState.movePayoutPrimeComplete==(elapsed==300));
         assert(Maslow.x==0 && Maslow.y==0);
     }
     // Replay the steady 4 mm tracking lag from point 2 against the coarse gates.
@@ -234,7 +234,7 @@ int main() {
         assert(Maslow.axis[_BR].drive==0);
     }
     assert(Maslow.stopped && Maslow.axis[_TR].releases>0);
-    assert(lastError.find("右上(TR)")!=std::string::npos && lastError.find("预放带持续无进展")!=std::string::npos);
+    assert(lastError.find("右上(TR)")!=std::string::npos && lastError.find("轨迹放带持续无进展")!=std::string::npos);
     // A frozen retracting side in the coarse phase must not reach sampling.
     Calibration frozen;
     setup(frozen,5);

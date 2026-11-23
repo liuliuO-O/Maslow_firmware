@@ -138,7 +138,7 @@ void setErrors(double e0, double e1 = 0.0, double e2 = 0.0, double e3 = 0.0) {
 void tick(double fx, double fy, double tx, double ty, bool slack, unsigned long dt = 20) {
     testClock += dt;
     cal.moveCalibratedHorizontal(fx, fy, tx, ty, slack);
-    // Production now verifies 4 mm of real payout before advancing XY.  The
+    // Production now relieves preload for at most 300 ms / 4 mm. The
     // default fake motor advances 1 mm per call; finish that bounded phase so
     // legacy pacing scenarios still start from the actual trajectory boundary.
     for (int i=0; i<20 && cal.measurementState.travelStarted &&
@@ -251,6 +251,38 @@ int main(int argc, char** argv) {
         }
         std::cout << "PAYOUT_BLOCKED estop=" << estops.size() << " finish=" << finishCalls
                   << " right=" << logHas("右上(TR)") << "\n";
+        return 0;
+    }
+
+    if (s.rfind("relief_", 0) == 0) {
+        resetCase();
+        cal.waypoint = 1;
+        Maslow.geometricTargets = true;
+        cal.measurementState.tlExtending = true;
+        cal.measurementState.blExtending = true;
+        for(auto& axis:Maslow.axis) axis.driveOutStep = 0.0;
+        cal.moveCalibratedHorizontal(0,0,150,0,true);
+        // Replay the field plateau after 1.267 mm, with no later outward
+        // motion. Also exercise completely stationary / high-current relief.
+        if(s=="relief_field") {
+            Maslow.axis[_TL].position += 1.267;
+            Maslow.axis[_BL].position += 1.267;
+            Maslow.axis[_TL].motorCurrent = 35.8;
+            Maslow.axis[_BL].motorCurrent = 73.1;
+        }
+        bool premature=false;
+        for(int i=1;i<=15;++i) {
+            testClock+=20;
+            cal.moveCalibratedHorizontal(0,0,150,0,true);
+            if(i<15 && cal.measurementState.movePayoutPrimeComplete) premature=true;
+        }
+        const bool complete=cal.measurementState.movePayoutPrimeComplete;
+        const double before=cal.measurementState.moveElapsedMs;
+        testClock+=20;
+        cal.moveCalibratedHorizontal(0,0,150,0,true);
+        std::cout << "RELIEF complete=" << complete << " premature=" << premature
+                  << " advance=" << (cal.measurementState.moveElapsedMs>before)
+                  << " estop=" << estops.size() << " finish=" << finishCalls << "\n";
         return 0;
     }
 
@@ -493,13 +525,21 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertGreater(pace, 0.8, out)
         self.assertIn("estop=0 right=1 left=0", out)
 
-    def test_encoder_confirmed_payout_precedes_xy_motion(self):
+    def test_relief_ends_early_at_maximum_outward_travel(self):
         out = self.run_scenario("prime_confirm")
         self.assertIn("complete=1", out)
         self.assertIn("tr_required=4", out)
         self.assertIn("tr_out=4", out)
         self.assertIn("elapsed=0", out)
         self.assertIn("estop=0", out)
+
+    def test_point2_field_plateau_continues_after_bounded_relief(self):
+        self.assertIn("complete=1 premature=0 advance=1 estop=0 finish=0",
+                      self.run_scenario("relief_field"))
+
+    def test_stationary_relief_does_not_require_independent_payout(self):
+        self.assertIn("complete=1 premature=0 advance=1 estop=0 finish=0",
+                      self.run_scenario("relief_stationary"))
 
     def test_reverse_payout_is_attributed_to_releasing_axis(self):
         out = self.run_scenario("prime_reverse")
