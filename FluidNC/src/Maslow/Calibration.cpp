@@ -3500,9 +3500,10 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             Maslow.eStop("Calibration move started from a point that does not match the geometry");
             return false;
         }
-        log_info("校准转点控制 payout-headroom-v1 | 第 " << waypoint + 1
-                 << " 点 | 放带跟踪额外余量 " << (withSlack ? 0.0 : payoutTrackingAllowanceMm)
-                 << " mm | 到点带长误差上限 " << endpointToleranceMm << " mm");
+        log_info("校准转点控制 payout-headroom-v2-all17 | 第 " << waypoint + 1
+                 << " 点 | 放带跟踪额外余量 " << payoutTrackingAllowanceMm
+                 << " mm | 收带到点误差上限 " << endpointToleranceMm
+                 << " mm | 放带到点误差上限 " << endpointToleranceMm + (withSlack ? payoutTrackingAllowanceMm : 0.0) << " mm");
         log_debug("CALDIAG move_profile wp=" << waypoint << " duration_ms=" << durationMs
                  << " peak_speed_mm_s=" << peakSpeedMmPerSecond);
     }
@@ -3524,7 +3525,9 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         // Surplus payout is slack. A payout deficit still loads the pulling side.
         if (slack[arm] && signedError >= 0.0) continue;
         maxEndpointError = std::max(maxEndpointError, error);
-        const bool payoutDeficit = !withSlack && move.movePayout[arm] && signedError < 0.0;
+        // A payout deficit can also hold the first six points at the pause
+        // boundary. Apply the same bounded allowance before and after fitting.
+        const bool payoutDeficit = move.movePayout[arm] && signedError < 0.0;
         const double trackingError = payoutDeficit ? std::max(0.0, error - payoutTrackingAllowanceMm) : error;
         if (worstArm < 0 || trackingError > maxError) {
             worstArm = arm;
@@ -3599,7 +3602,11 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     if (!calibrationInProgress) return false;
 
     // Excess length on an extending belt is allowed during bootstrap slack travel.
-    if (t < 1.0 || maxEndpointError > endpointToleranceMm) {
+    // Before fitting, payout geometry is provisional. Apply its bounded
+    // allowance at arrival too, while pulling errors still use the raw 10 mm
+    // gate. Post-fit arrival continues to check all raw belt-length errors.
+    const double arrivalError = withSlack ? maxError : maxEndpointError;
+    if (t < 1.0 || arrivalError > endpointToleranceMm) {
         move.stabilizeTimer = 0;
         return false;
     }

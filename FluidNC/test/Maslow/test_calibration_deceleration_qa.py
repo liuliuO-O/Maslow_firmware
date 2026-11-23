@@ -149,6 +149,48 @@ int main(int argc, char** argv) {
     if (argc != 2) { std::cerr << "need scenario\n"; return 9; }
     const std::string s = argv[1];
 
+    if (s.rfind("coarse_payout_", 0) == 0) {
+        resetCase();
+        cal.waypoint=1;
+        Maslow.geometricTargets=true;
+        cal.measurementState.tlExtending=true;
+        cal.measurementState.blExtending=true;
+        tick(0,0,150,0,true);
+        const double before=cal.measurementState.moveElapsedMs;
+        // Field point 2: TL deficit ~12 mm, pulling TR +7.965/BR +7.059.
+        setErrors(-11.992,7.965,0.0,7.059);
+        tick(0,0,150,0,true);
+        const double pace=(cal.measurementState.moveElapsedMs-before)/20.0;
+        if (s=="coarse_payout_logged") {
+            std::cout << "COARSE pace=" << pace << " estop=" << estops.size()
+                      << " payout=" << cal.measurementState.movePayout[_TL] << "\n";
+            return 0;
+        }
+        if (s=="coarse_payout_endpoint" || s=="coarse_payout_arrival_logged") {
+            cal.measurementState.moveElapsedMs=9375.0;
+            for(int i=0;i<20;++i) {
+                setErrors(s=="coarse_payout_arrival_logged" ? -11.992 : -18.5,0.0,0.0,0.0);
+                tick(0,0,150,0,true);
+            }
+            const int premature=finishCalls;
+            for(int i=0;i<20 && !finishCalls;++i) {
+                setErrors(-17.0,0.0,0.0,0.0);
+                tick(0,0,150,0,true);
+            }
+            std::cout << "COARSE_ENDPOINT premature=" << premature << " finish=" << finishCalls
+                      << " estop=" << estops.size() << "\n";
+            return 0;
+        }
+        const bool pulling=s=="coarse_payout_pulling_blocked";
+        for(int i=0;i<130 && estops.empty();++i) {
+            setErrors(pulling ? -11.992 : -21.0,pulling ? 13.0 : 0.0,0.0,0.0);
+            tick(0,0,150,0,true);
+        }
+        std::cout << "COARSE_BLOCKED estop=" << estops.size() << " finish=" << finishCalls
+                  << " correct_arm=" << logHas(pulling ? "右上(TR)" : "左上(TL)") << "\n";
+        return 0;
+    }
+
     if (s.rfind("payout_", 0) == 0) {
         resetCase();
         cal.waypoint = 8;
@@ -378,6 +420,24 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         m = re.search(r"actual=([0-9.]+).*expected=([0-9.]+).*finite=([01]).*estop=(\d+)", out)
         self.assertIsNotNone(m, out)
         return float(m.group(1)), float(m.group(2)), int(m.group(3)), int(m.group(4))
+
+    def test_point2_logged_payout_deficit_allows_pulling_progress(self):
+        out=self.run_scenario("coarse_payout_logged")
+        pace=float(re.search(r"pace=([0-9.]+)",out).group(1))
+        self.assertAlmostEqual(pace,(12.0-7.965)/9.0,places=5)
+        self.assertIn("estop=0 payout=1",out)
+
+    def test_point2_payout_arrival_remains_bounded(self):
+        self.assertIn("premature=0 finish=1 estop=0",self.run_scenario("coarse_payout_endpoint"))
+
+    def test_point2_logged_payout_error_can_settle_after_travel(self):
+        self.assertIn("premature=1 finish=1 estop=0",self.run_scenario("coarse_payout_arrival_logged"))
+
+    def test_point2_payout_deficit_beyond_allowance_stops(self):
+        self.assertIn("estop=1 finish=0 correct_arm=1",self.run_scenario("coarse_payout_blocked"))
+
+    def test_point2_pulling_error_does_not_receive_payout_allowance(self):
+        self.assertIn("estop=1 finish=0 correct_arm=1",self.run_scenario("coarse_payout_pulling_blocked"))
 
     def test_point9_payout_deficit_does_not_freeze_pulling_pair(self):
         out = self.run_scenario("payout_logged")
