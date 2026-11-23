@@ -258,6 +258,18 @@ private:
         } moveTension;
         bool movePayout[ARM_COUNT] = {};
         double moveBeltOffset[ARM_COUNT] = {};
+        // Before advancing XY, physically pay out a small encoder-confirmed
+        // reserve on every belt which gets longer in this segment.  The travel
+        // watchdog then keeps separate outward-progress references so a payout
+        // failure is attributed to the releasing belt, not the pulling belt.
+        bool movePayoutPrimeComplete = false;
+        bool movePayoutPrimed[ARM_COUNT] = {};
+        double movePayoutPrimeStart[ARM_COUNT] = {};
+        double movePayoutPrimeBestTravel[ARM_COUNT] = {};
+        double movePayoutPrimeRequired[ARM_COUNT] = {};
+        unsigned long movePayoutPrimeProgressAt[ARM_COUNT] = {};
+        double movePayoutWatchPosition[ARM_COUNT] = {};
+        unsigned long movePayoutWatchStartedAt[ARM_COUNT] = {};
         uint32_t moveDiagnosticLastSample = 0;
         uint32_t moveReadFailures[ARM_COUNT] = {};
         uint32_t moveLargeSteps[ARM_COUNT] = {};

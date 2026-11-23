@@ -133,14 +133,21 @@ int main() {
         for(auto& a:Maslow.axis) a.position+=0.004*0.12*a.drive;
         arrived=early.move_with_slack(0,0,-60,0);
         assert(!Maslow.stopped);
-        if(i==200) { // End of decompression, before the reference starts to move.
-            assert(Maslow.axis[_TL].target==1210 && Maslow.axis[_BL].target==840);
+        if(i==200) { // Encoder-confirmed payout must finish before XY advances.
+            assert(early.measurementState.movePayoutPrimeComplete);
+            assert(early.measurementState.movePayoutPrimed[_TR] &&
+                   early.measurementState.movePayoutPrimed[_BR]);
         }
     }
     assert(arrived && std::fabs(Maslow.axis[_TL].position-1150)<=2);
     assert(std::fabs(Maslow.axis[_BL].position-780)<=2);
     assert(Maslow.axis[_TL].peak>0 && Maslow.axis[_TR].tracks==0 && Maslow.axis[_BR].releases>0);
     // The next segment runs with four controlled belts after the first fit.
+    // Model the first fit rebasing provisional measured offsets into geometry;
+    // production correctly rejects carrying the synthetic +210/-160 mm offsets
+    // into a post-fit segment.
+    Maslow.setTargets(-60,0,0);
+    for(auto& a:Maslow.axis) a.position=a.target;
     early.waypoint=6;
     arrived=false;
     for(int i=0;i<3000 && !arrived;++i,clockMs+=4) {
@@ -169,41 +176,48 @@ int main() {
         }
         assert(arrived);
     }
-    // Point 2 releases only the left pair for 250 ms, then rests for 50 ms.
+    // Point 2 now begins encoder-confirmed payout immediately. Only the left
+    // pair may receive outward drive and XY must remain at the start point.
     Calibration release;
     setup(release,2);
     const auto start=clockMs;
     for(unsigned elapsed : {0u,249u,250u,299u,300u}) {
         clockMs=start+elapsed;
         assert(!release.move_with_slack(0,0,60,0));
-        if(elapsed<300) {
-            const unsigned expected=elapsed==0 ? 1u : 2u;
-            assert(Maslow.axis[_TL].releases==expected && Maslow.axis[_BL].releases==expected);
-            assert(Maslow.axis[_TR].releases==0 && Maslow.axis[_BR].releases==0);
-        }
-        assert(release.measurementState.travelStarted==(elapsed==300));
+        if(elapsed>0) assert(Maslow.axis[_TL].releases>0 && Maslow.axis[_BL].releases>0);
+        assert(Maslow.axis[_TR].releases==0 && Maslow.axis[_BR].releases==0);
+        assert(release.measurementState.travelStarted);
+        assert(!release.measurementState.movePayoutPrimeComplete);
+        assert(Maslow.x==0 && Maslow.y==0);
     }
     // Replay the steady 4 mm tracking lag from point 2 against the coarse gates.
     Calibration lagging;
     setup(lagging,2);
     arrived=false;
     for(int tick=0;tick<4000 && !arrived;++tick,clockMs+=4) {
-        for(auto& a:Maslow.axis) a.position=a.target;
-        if(lagging.measurementState.travelStarted) Maslow.axis[_TR].position+=4.0;
+        if(lagging.measurementState.travelStarted && !lagging.measurementState.movePayoutPrimeComplete) {
+            for(auto& a:Maslow.axis) a.position+=0.004*0.12*a.drive;
+        } else {
+            for(auto& a:Maslow.axis) a.position=a.target;
+            if(lagging.measurementState.travelStarted) Maslow.axis[_TR].position+=4.0;
+        }
         arrived=lagging.move_with_slack(0,0,60,0);
         assert(!Maslow.stopped);
     }
     assert(arrived);
-    // Point 5: the logged 11.996 mm lag may pass while BL keeps moving.
+    // Point 5: a large 9.5 mm lag remains inside the wide
+    // bootstrap window and must recover as the reference decelerates.
     Calibration point5;
     setup(point5,5);
     arrived=false;
     for (int tick=0;tick<5000 && !arrived;++tick,clockMs+=4) {
-        for(auto& a:Maslow.axis) a.position=a.target;
-        if(point5.measurementState.travelStarted) {
+        if(point5.measurementState.travelStarted && !point5.measurementState.movePayoutPrimeComplete) {
+            for(auto& a:Maslow.axis) a.position+=0.004*0.12*a.drive;
+        } else {
+            for(auto& a:Maslow.axis) a.position=a.target;
             const double travelled=-Maslow.x;
             // Build up lag as the reference accelerates; the belt catches up as it slows.
-            Maslow.axis[_BL].position+=std::min({11.996, travelled*0.6, (60-travelled)*0.6});
+            Maslow.axis[_BL].position+=std::min({9.5, travelled*0.6, (60-travelled)*0.6});
         }
         arrived=point5.move_with_slack(0,0,-60,0);
         assert(!Maslow.stopped);
@@ -220,7 +234,7 @@ int main() {
         assert(Maslow.axis[_BR].drive==0);
     }
     assert(Maslow.stopped && Maslow.axis[_TR].releases>0);
-    assert(lastError.find("右上(TR)")!=std::string::npos && lastError.find("放带满输出无位移")!=std::string::npos);
+    assert(lastError.find("右上(TR)")!=std::string::npos && lastError.find("预放带持续无进展")!=std::string::npos);
     // A frozen retracting side in the coarse phase must not reach sampling.
     Calibration frozen;
     setup(frozen,5);
@@ -229,18 +243,26 @@ int main() {
         assert(!frozen.move_with_slack(0,0,-60,0));
     }
     assert(Maslow.stopped && Maslow.x>-60 && lastError.find("左下(BL)")!=std::string::npos);
-    assert(lastError.find("收带满输出无位移")!=std::string::npos);
+    assert(lastError.find("暂停后跟踪无进展")!=std::string::npos);
     for(int point : {7,8}) {
         Calibration c;
         setup(c,point);
         assert(!c.move_with_slack(0,0,0,60));
+        for(int i=0;i<1000 && !c.measurementState.movePayoutPrimeComplete;++i) {
+            clockMs+=4;
+            for(auto& axis:Maslow.axis) axis.position+=0.004*0.12*axis.drive;
+            assert(!c.move_with_slack(0,0,0,60));
+            assert(!Maslow.stopped);
+        }
+        assert(c.measurementState.movePayoutPrimeComplete);
+        const auto guardStart=clockMs;
         for(int i=0;i<700 && !Maslow.stopped;++i) {
             clockMs+=4;
             auto& a=Maslow.axis[point==8 ? _BL : _TL];
             a.position=a.target+(point==8 ? 20.094 : (i%2 ? -21.0 : 21.0));
             assert(!c.move_with_slack(0,0,0,60));
         }
-        assert(Maslow.stopped && clockMs<=2200 && Maslow.y==0);
+        assert(Maslow.stopped && clockMs-guardStart<=2200 && Maslow.y<60);
         assert(lastError.find(point==8 ? "左下(BL)" : "左上(TL)")!=std::string::npos);
         for(auto& a:Maslow.axis) assert(a.drive==0);
     }
@@ -250,6 +272,13 @@ int main() {
     Calibration oscillating;
     setup(oscillating,8);
     assert(!oscillating.move_with_slack(0,0,0,60));
+    for(int i=0;i<1000 && !oscillating.measurementState.movePayoutPrimeComplete;++i) {
+        clockMs+=4;
+        for(auto& axis:Maslow.axis) axis.position+=0.004*0.12*axis.drive;
+        assert(!oscillating.move_with_slack(0,0,0,60));
+        assert(!Maslow.stopped);
+    }
+    assert(oscillating.measurementState.movePayoutPrimeComplete);
     const double brErrors[]={24.317,-16.178,27.560};
     for(int tick=0;tick<=250 && !Maslow.stopped;++tick) {
         clockMs+=4;

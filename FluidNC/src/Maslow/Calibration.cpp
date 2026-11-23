@@ -3372,7 +3372,7 @@ void Calibration::finishCalibrationMove(int direction) {
 
 // Before the first fit only the retracting sides track position. After it, all four do.
 bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY, bool withSlack) {
-    constexpr double peakSpeedMmPerSecond = 30.0;
+    constexpr double peakSpeedMmPerSecond = 24.0;
     // All 17 bootstrap points use the provisional travel tolerances, including
     // four-belt moves after the first fit. Actual drive stalls have a separate timer.
     constexpr double endpointToleranceMm = 10.0;
@@ -3402,6 +3402,20 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
     constexpr double payoutLimitPwm = 400.0;
     constexpr double payoutPwmPerMm = 80.0;
     constexpr double payoutDeadbandMm = 0.5;
+    // Tension confirmation ends near 850 ADC.  Do not ask the pulling pair to
+    // overcome that preload while the opposite pair is only beginning to pay
+    // out.  Establish a small, measured reserve first, then rebase all four
+    // targets so the release cannot create an initial position step.
+    constexpr double payoutPrimeMm = 4.0;
+    constexpr double payoutPrimeProgressMm = 0.25;
+    constexpr double payoutReverseMm = 0.75;
+    constexpr unsigned long payoutNoProgressMs = 1200;
+    // Keep the normal 8 mm bootstrap headroom plus a 4 mm observation band.
+    // Direction/no-progress diagnosis starts at 12 mm, before the releasing
+    // side can load the pullers, without turning ordinary coarse lag into a stop.
+    constexpr double payoutWatchDeficitMm = payoutTrackingAllowanceMm + 4.0;
+    constexpr double payoutWatchMinPwm = 350.0;
+    constexpr double payoutLowCurrentAdc = 50.0;
     constexpr unsigned long settledMs = 150;
     constexpr unsigned long maxUpdateMs = 20;
 
@@ -3427,6 +3441,7 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         move.moveNeedsInit = false;
         move.travelStarted = true;
         move.progressArm = -1;
+        move.movePayoutPrimeComplete = true;
         for (auto& excursion : move.excursion) excursion = {};
         move.moveBegin = move.moveLastUpdate = now;
         Maslow.stopMotors();
@@ -3442,10 +3457,21 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         Maslow.setTargets(fromX, fromY, 0);
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
             auto& axis = Maslow.axis[arm];
+            const double geometricStart = axis.getTarget();
             // Apply geometric belt-length changes to the measured starting lengths.
             // Carry the offset through this segment so starting tension does not jump.
-            move.movePayout[arm] = endpointLengths[arm] > axis.getTarget();
-            move.moveBeltOffset[arm] = axis.getPosition() - axis.getTarget();
+            move.movePayout[arm] = endpointLengths[arm] > geometricStart;
+            move.moveBeltOffset[arm] = axis.getPosition() - geometricStart;
+            move.movePayoutPrimeStart[arm] = axis.getPosition();
+            move.movePayoutPrimeBestTravel[arm] = 0.0;
+            move.movePayoutPrimeRequired[arm] = move.movePayout[arm]
+                                                      ? std::min(payoutPrimeMm, endpointLengths[arm] - geometricStart)
+                                                      : 0.0;
+            move.movePayoutPrimed[arm] = move.movePayoutPrimeRequired[arm] < payoutPrimeProgressMm;
+            move.movePayoutPrimeProgressAt[arm] = now;
+            move.movePayoutWatchPosition[arm] = axis.getPosition();
+            move.movePayoutWatchStartedAt[arm] = 0;
+            if (!move.movePayoutPrimed[arm]) move.movePayoutPrimeComplete = false;
             axis.setTarget(axis.getPosition());
             axis.resetPID();
             move.moveSafetyLargeSteps[arm] = axis.getEncoderLargeSteps();
@@ -3500,12 +3526,88 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
             Maslow.eStop("Calibration move started from a point that does not match the geometry");
             return false;
         }
-        log_info("校准转点控制 payout-headroom-v2-all17 | 第 " << waypoint + 1
-                 << " 点 | 放带跟踪额外余量 " << payoutTrackingAllowanceMm
+        log_info("校准转点控制 payout-prime-v3-all17 | 第 " << waypoint + 1
+                 << " 点 | 先放后收编码器确认 " << payoutPrimeMm
+                 << " mm | 峰值速度 " << peakSpeedMmPerSecond << " mm/s"
+                 << " | 放带跟踪额外余量 " << payoutTrackingAllowanceMm
                  << " mm | 收带到点误差上限 " << endpointToleranceMm
                  << " mm | 放带到点误差上限 " << endpointToleranceMm + (withSlack ? payoutTrackingAllowanceMm : 0.0) << " mm");
         log_debug("CALDIAG move_profile wp=" << waypoint << " duration_ms=" << durationMs
                  << " peak_speed_mm_s=" << peakSpeedMmPerSecond);
+    }
+
+    const char* axisLabels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
+    auto failPayout = [&](int arm, const char* reason, double outwardTravel, double required) {
+        auto& axis = Maslow.axis[arm];
+        const double position = axis.getPosition();
+        const double target = axis.getTarget();
+        const double pwm = axis.getMotorPower();
+        const double current = axis.getMotorCurrent();
+        Maslow.eStop("Calibration payout failed to move outward");
+        log_error("校准停止 | 第 " << waypoint + 1 << " 点 | 放带轴 " << axisLabels[arm]
+                  << " " << reason << " | 向外位移 " << outwardTravel << " / 要求 " << required
+                  << " mm，实测 " << position << " / 目标 " << target << " mm，PWM " << pwm
+                  << "，电流 " << current << " ADC"
+                  << (current < payoutLowCurrentAdc ? " | 疑似驱动无输出、供电或接线异常"
+                                                    : " | 疑似带路受阻、卷带卡滞或被对侧反拉"));
+        return false;
+    };
+
+    // Every horizontal bootstrap segment first proves that each payout motor
+    // can actually move in the outward direction.  This both removes the high
+    // preload left by prepareCalibrationMove() and prevents a failed payout
+    // side from being masked until a pulling belt saturates.
+    if (!move.movePayoutPrimeComplete) {
+        const unsigned long deltaMs = std::min(now - move.moveLastUpdate, maxUpdateMs);
+        move.moveLastUpdate = now;
+        bool allPrimed = true;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            auto& axis = Maslow.axis[arm];
+            if (move.movePayoutPrimed[arm]) {
+                axis.stop();
+                continue;
+            }
+            allPrimed = false;
+            const double outwardTravel = axis.getPosition() - move.movePayoutPrimeStart[arm];
+            if (outwardTravel >= move.movePayoutPrimeRequired[arm]) {
+                move.movePayoutPrimed[arm] = true;
+                axis.stop();
+                continue;
+            }
+            if (outwardTravel > move.movePayoutPrimeBestTravel[arm] + payoutPrimeProgressMm) {
+                move.movePayoutPrimeBestTravel[arm] = outwardTravel;
+                move.movePayoutPrimeProgressAt[arm] = now;
+            }
+            if (outwardTravel <= -payoutReverseMm)
+                return failPayout(arm, "预放带时反向回缩", outwardTravel, move.movePayoutPrimeRequired[arm]);
+            if (now - move.movePayoutPrimeProgressAt[arm] >= payoutNoProgressMs)
+                return failPayout(arm, "预放带持续无进展", outwardTravel, move.movePayoutPrimeRequired[arm]);
+            const double slewLimit = std::max(0.0, axis.getMotorPower()) +
+                                     MaslowCalibrationHold::maxSlewPWMPerSecond * deltaMs / 1000.0;
+            axis.driveOut(static_cast<int>(std::ceil(std::min(payoutLimitPwm, slewLimit))));
+        }
+        if (!allPrimed && !std::all_of(move.movePayoutPrimed, move.movePayoutPrimed + ARM_COUNT,
+                                       [](bool primed) { return primed; }))
+            return false;
+
+        Maslow.stopMotors();
+        Maslow.setTargets(fromX, fromY, 0);
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            auto& axis = Maslow.axis[arm];
+            move.moveBeltOffset[arm] = axis.getPosition() - axis.getTarget();
+            axis.setTarget(axis.getPosition());
+            axis.resetPID();
+            move.movePayoutWatchPosition[arm] = axis.getPosition();
+            move.movePayoutWatchStartedAt[arm] = 0;
+        }
+        move.movePayoutPrimeComplete = true;
+        move.moveBegin = move.moveLastUpdate = now;
+        move.moveElapsedMs = 0;
+        move.progressArm = -1;
+        move.stabilizeTimer = 0;
+        log_info("校准先放后收完成 | 第 " << waypoint + 1
+                 << " 点 | 所有放带轴均已通过编码器方向与位移确认，开始 XY 轨迹");
+        return false;
     }
 
     int worstArm = -1;
@@ -3556,13 +3658,12 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         const double actual = belt.getPosition(), target = belt.getTarget();
         const double pwm = belt.getMotorPower(), current = belt.getMotorCurrent();
         const auto readFailures = static_cast<unsigned>(belt.getEncoderReadFailures() - diagnosticEncoderBaseline[faultArm]);
-        const char* labels[ARM_COUNT] = { "左上(TL)", "右上(TR)", "左下(BL)", "右下(BR)" };
         const double remainingXY = std::hypot(toX - Maslow.getTargetX(), toY - Maslow.getTargetY());
         Maslow.eStop("Calibration move failed to track or settle");
         const char* reason = stillMoving ? "移动跟踪超时" : "到点后稳定超时";
         if (stalled) reason = "暂停后跟踪无进展";
         log_error("校准停止 | 第 " << point << " 点 | " << reason
-                  << " | 触发带 " << labels[faultArm] << "，实测 " << actual << " / 目标 " << target
+                  << " | 触发带 " << axisLabels[faultArm] << "，实测 " << actual << " / 目标 " << target
                   << " mm，偏差 " << actual - target << " mm，PWM " << pwm << "，电流 " << current
                   << " ADC，规划剩余行程 " << remainingXY << " mm，读取失败 " << readFailures);
         return false;
@@ -3597,6 +3698,32 @@ bool Calibration::moveCalibratedHorizontal(double fromX, double fromY, double to
         } else if (!axis.recomputeCalibrationHold(MaslowCalibrationHold::bootstrapTravelProfile)) {
             Maslow.eStop("Calibration move lost tracking feedback");
             return false;
+        }
+
+        // A payout deficit is safe only while the encoder confirms outward
+        // progress.  Detect the point-5 signature directly: positive payout
+        // command followed by an inward encoder move or no useful motion.
+        const double payoutDeficit = axis.getTarget() - axis.getPosition();
+        const double payoutPwm = axis.getMotorPower();
+        if (move.movePayout[arm] && payoutDeficit >= payoutWatchDeficitMm &&
+            payoutPwm >= payoutWatchMinPwm) {
+            if (move.movePayoutWatchStartedAt[arm] == 0) {
+                move.movePayoutWatchStartedAt[arm] = now;
+                move.movePayoutWatchPosition[arm] = axis.getPosition();
+            } else {
+                const double outwardTravel = axis.getPosition() - move.movePayoutWatchPosition[arm];
+                if (outwardTravel >= payoutPrimeProgressMm) {
+                    move.movePayoutWatchStartedAt[arm] = now;
+                    move.movePayoutWatchPosition[arm] = axis.getPosition();
+                } else if (outwardTravel <= -payoutReverseMm) {
+                    return failPayout(arm, "轨迹放带时反向回缩", outwardTravel, payoutDeficit);
+                } else if (now - move.movePayoutWatchStartedAt[arm] >= payoutNoProgressMs) {
+                    return failPayout(arm, "轨迹放带持续无进展", outwardTravel, payoutDeficit);
+                }
+            }
+        } else {
+            move.movePayoutWatchStartedAt[arm] = 0;
+            move.movePayoutWatchPosition[arm] = axis.getPosition();
         }
     }
     if (!calibrationInProgress) return false;

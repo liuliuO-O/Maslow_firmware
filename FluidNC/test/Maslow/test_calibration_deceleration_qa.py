@@ -61,20 +61,23 @@ constexpr double calibrationMovePauseTrackingErrorMm = 4.0;
 struct Axis {
     double position = 1000.0;
     double target = 1000.0;
+    double motorPower = 0.0;
+    double motorCurrent = 1200.0;
+    double driveOutStep = 1.0;
     int stopCount = 0;
     bool holdOk = true;
     double getPosition() const { return position; }
     double getTarget() const { return target; }
     void setTarget(double v) { target = v; }
     double getPositionError() const { return position - target; }
-    double getMotorPower() const { return 250.0; }
-    double getMotorCurrent() const { return 1200.0; }
+    double getMotorPower() const { return motorPower; }
+    double getMotorCurrent() const { return motorCurrent; }
     uint32_t getEncoderReadFailures() const { return 0; }
     uint32_t getEncoderLargeSteps() const { return 0; }   // 跳变检查桩：恒为 0，不干扰本测试场景
-    void stop() { ++stopCount; }
+    void stop() { ++stopCount; motorPower = 0.0; }
     void reset() {}
     void resetPID() {}
-    void driveOut(int) {}
+    void driveOut(int pwm) { motorPower = pwm; if (pwm > 0) position += driveOutStep; }
     bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile&) { return holdOk; }
 };
 
@@ -120,7 +123,10 @@ void resetCase() {
     logs.clear(); estops.clear(); finishCalls = 0;
     cal = Calibration{};
     Maslow.geometricTargets = false;
-    for (auto& a : Maslow.axis) { a.position = 1000.0; a.target = 1000.0; a.stopCount = 0; a.holdOk = true; }
+    for (auto& a : Maslow.axis) {
+        a.position = 1000.0; a.target = 1000.0; a.motorPower = 0.0; a.motorCurrent = 1200.0;
+        a.driveOutStep = 1.0; a.stopCount = 0; a.holdOk = true;
+    }
 }
 
 // 通过 position = target + err 注入各带 signedError
@@ -132,6 +138,14 @@ void setErrors(double e0, double e1 = 0.0, double e2 = 0.0, double e3 = 0.0) {
 void tick(double fx, double fy, double tx, double ty, bool slack, unsigned long dt = 20) {
     testClock += dt;
     cal.moveCalibratedHorizontal(fx, fy, tx, ty, slack);
+    // Production now verifies 4 mm of real payout before advancing XY.  The
+    // default fake motor advances 1 mm per call; finish that bounded phase so
+    // legacy pacing scenarios still start from the actual trajectory boundary.
+    for (int i=0; i<20 && cal.measurementState.travelStarted &&
+         !cal.measurementState.movePayoutPrimeComplete && estops.empty(); ++i) {
+        testClock += 20;
+        cal.moveCalibratedHorizontal(fx, fy, tx, ty, slack);
+    }
 }
 
 int caltrackCount() {
@@ -167,7 +181,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (s=="coarse_payout_endpoint" || s=="coarse_payout_arrival_logged") {
-            cal.measurementState.moveElapsedMs=9375.0;
+            cal.measurementState.moveElapsedMs=20000.0;
             for(int i=0;i<20;++i) {
                 setErrors(s=="coarse_payout_arrival_logged" ? -11.992 : -18.5,0.0,0.0,0.0);
                 tick(0,0,150,0,true);
@@ -209,7 +223,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (s == "payout_endpoint") {
-            cal.measurementState.moveElapsedMs = 9375.0;
+            cal.measurementState.moveElapsedMs = 20000.0;
             for (int i=0; i<20; ++i) {
                 setErrors(0.0, -12.5, 0.0, 0.0);
                 tick(0, 0, -150, 0, false);
@@ -237,6 +251,40 @@ int main(int argc, char** argv) {
         }
         std::cout << "PAYOUT_BLOCKED estop=" << estops.size() << " finish=" << finishCalls
                   << " right=" << logHas("右上(TR)") << "\n";
+        return 0;
+    }
+
+    if (s.rfind("prime_", 0) == 0) {
+        resetCase();
+        cal.waypoint = 4;
+        Maslow.geometricTargets = true;
+        cal.measurementState.trExtending = true;
+        cal.measurementState.brExtending = true;
+        tick(0, 0, -150, 0, true);
+        if (s == "prime_confirm") {
+            std::cout << "PRIME complete=" << cal.measurementState.movePayoutPrimeComplete
+                      << " tr_required=" << cal.measurementState.movePayoutPrimeRequired[_TR]
+                      << " tr_out=" << Maslow.axis[_TR].position-
+                                            cal.measurementState.movePayoutPrimeStart[_TR]
+                      << " elapsed=" << cal.measurementState.moveElapsedMs
+                      << " estop=" << estops.size() << "\n";
+            return 0;
+        }
+
+        // Recreate point 5 after priming: TR is commanded outward with a raw
+        // deficit beyond 12 mm, then its encoder moves inward against +PWM.
+        Maslow.axis[_TR].driveOutStep = 0.0;
+        for (int i=0; i<10 && estops.empty(); ++i) {
+            setErrors(0.0, -14.0, 0.0, 0.0);
+            tick(0, 0, -150, 0, true);
+        }
+        cal.measurementState.movePayoutWatchStartedAt[_TR] = testClock - 100;
+        cal.measurementState.movePayoutWatchPosition[_TR] = Maslow.axis[_TR].position + 1.0;
+        tick(0, 0, -150, 0, true);
+        std::cout << "PRIME_GUARD estop=" << estops.size()
+                  << " right=" << logHas("放带轴 右上(TR)")
+                  << " reverse=" << logHas("轨迹放带时反向回缩")
+                  << " msg=" << (estops.empty() ? "" : estops[0]) << "\n";
         return 0;
     }
 
@@ -444,6 +492,19 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         pace = float(re.search(r"pace=([0-9.]+)", out).group(1))
         self.assertGreater(pace, 0.8, out)
         self.assertIn("estop=0 right=1 left=0", out)
+
+    def test_encoder_confirmed_payout_precedes_xy_motion(self):
+        out = self.run_scenario("prime_confirm")
+        self.assertIn("complete=1", out)
+        self.assertIn("tr_required=4", out)
+        self.assertIn("tr_out=4", out)
+        self.assertIn("elapsed=0", out)
+        self.assertIn("estop=0", out)
+
+    def test_reverse_payout_is_attributed_to_releasing_axis(self):
+        out = self.run_scenario("prime_reverse")
+        self.assertIn("estop=1 right=1 reverse=1", out)
+        self.assertIn("Calibration payout failed to move outward", out)
 
     def test_payout_headroom_does_not_relax_arrival_or_surplus_gates(self):
         self.assertIn("premature=0 finish=1 estop=0", self.run_scenario("payout_endpoint"))
