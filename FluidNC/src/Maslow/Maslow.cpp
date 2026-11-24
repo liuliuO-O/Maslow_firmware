@@ -6,7 +6,6 @@
 #include "../Report.h"
 #include "../WebUI/WifiConfig.h"
 #include "../Protocol.h"
-#include "../MotionControl.h"
 #include "../System.h"
 #include "../Stepper.h"
 #include "../FileStream.h"
@@ -24,12 +23,13 @@ extern const char* VERSION_NUMBER;
 #define BLEncoderLine 3
 #define BREncoderLine 0
 
-// Motor and encoder plugs use their matching mainboard ports. Each flag below
-// reverses that encoder reading independently, without changing motor direction.
-static constexpr bool tlEncoderReversed = true;
-static constexpr bool trEncoderReversed = true;
-static constexpr bool blEncoderReversed = true;
-static constexpr bool brEncoderReversed = true;
+// Normal physical mapping: TL/TR motor and encoder plugs are connected to their
+// matching mainboard ports. Toggle an encoder flag below to reverse its readings
+// without changing motor direction. Manual outward-belt checks require TR/BR reversal on this machine.
+static constexpr bool tlEncoderReversed = false;
+static constexpr bool trEncoderReversed = false;
+static constexpr bool blEncoderReversed = false;
+static constexpr bool brEncoderReversed = false;
 
 #define motorPWMFreq 2000
 #define motorPWMRes 10
@@ -79,16 +79,6 @@ static constexpr uint32_t ENCODER_READ_FREQUENCY_HZ = 250;
 
 // Initialization function
 void Maslow_::begin(void (*sys_rt)()) {
-    // protocol_main_loop() calls begin again after a protocol abort. Hardware
-    // initialization zeros encoders and pulses each motor, so it is power-on
-    // work only, including when the first initialization reports a fault.
-    static bool initialized = false;
-    if (initialized) {
-        resetUpdateWatchdog();
-        return;
-    }
-    initialized = true;
-
     Wire.begin(5, 4, 200000);
     I2CMux.begin(TCAADDR, Wire);
 
@@ -134,13 +124,6 @@ void Maslow_::begin(void (*sys_rt)()) {
         log_error(M + " failed to initialize - fix errors and restart");
     } else {
         log_info("Starting " + M + " Version " << VERSION_NUMBER);
-        log_info("Maslow motion profile=jog-fit-r1 XY_jog_max_mm_min=" << jogMaxFeed
-                 << " diagnostics=motion-trace protection=preload-guard-r1");
-        // 2026-11-17: the old banner promised "motion-trace" that did not exist.
-        // The trace is implemented now, so say how to turn it on and what the
-        // current runtime tuning is, instead of advertising a non-existent build.
-        log_info("现场诊断 | $MTRACE=1 抖动波形(默认关,10Hz,200帧) | $MTRACE=<5~250> 或 max 提采样率(400帧)"
-                 " | $MTUNE 查看/调 kp,kd,deadband,slew[,kff] | $MJOG=<mm_min> 点动上限 | 三条命令均不持久化");
         log_info("Maslow_Retract_Current_Threshold: " << calibration.retractCurrentThreshold);
     }
 }
@@ -160,12 +143,6 @@ void Maslow_::update() {
         wdt_registered = true;
     }
     esp_task_wdt_reset();
-
-    // D0: measure what the loop actually achieves.  Counted on every call,
-    // including the early-return paths, so the number is the real call rate of
-    // update() and not a filtered subset.
-    ++loopCount;
-    updateLoopRates(static_cast<uint32_t>(millis()));
 
     static State prevState = sys.state();
 
@@ -218,19 +195,23 @@ void Maslow_::update() {
         digitalWrite(ETHERNETLEDPIN, HIGH);
     }
 
+    //Save the z-axis position if the prevous state was jog or cycle and the current state is idle
+    if ((prevState == State::Jog || prevState == State::Cycle) && sys.state() == State::Idle) {
+        saveZPos();
+        // Only save belt positions when in READY_TO_CUT, RETRACTED, or EXTENDEDOUT state (belts are tight and valid)
+        int currentMaslowState = calibration.getCurrentState();
+        if (currentMaslowState == READY_TO_CUT || currentMaslowState == RETRACTED || currentMaslowState == EXTENDEDOUT) {
+            saveBeltPositions();
+        }
+    }
+
     // Track state changes and mark belt positions as stale when leaving valid states
     static int prevMaslowState    = calibration.getCurrentState();
     int        currentMaslowState = calibration.getCurrentState();
     if (prevMaslowState != currentMaslowState) {
-        // TAKING_SLACK is a normal step of Apply Tension: the belts stay on the
-        // anchors and the reference stays valid, so it must NOT invalidate NVS.
-        // Previously entering Apply Tension alone wiped beltValid, so any failed
-        // tension forced a full retract/extend cycle after the next reboot.
-        const bool wasValid = prevMaslowState == READY_TO_CUT || prevMaslowState == RETRACTED ||
-                              prevMaslowState == EXTENDEDOUT;
-        const bool stillValid = currentMaslowState == READY_TO_CUT || currentMaslowState == RETRACTED ||
-                                currentMaslowState == EXTENDEDOUT || currentMaslowState == TAKING_SLACK;
-        if (wasValid && !stillValid) {
+        // If we're leaving READY_TO_CUT, RETRACTED, or EXTENDEDOUT, mark positions as stale
+        if ((prevMaslowState == READY_TO_CUT || prevMaslowState == RETRACTED || prevMaslowState == EXTENDEDOUT) &&
+            (currentMaslowState != READY_TO_CUT && currentMaslowState != RETRACTED && currentMaslowState != EXTENDEDOUT)) {
             markBeltPositionsStale();
         }
         prevMaslowState = currentMaslowState;
@@ -275,40 +256,9 @@ void Maslow_::update() {
         }
 
         //------------------------ Maslow State Machine
-        const State motionState = sys.state();
-        // Complete the final belt targets before handing off to the idle hold.
-        if ((prevState == State::Jog || prevState == State::Cycle) && motionState == State::Idle) {
-            if (calibration.beginSavedAnchorMotionSettling()) {
-                // The final step may have landed after the last motion update.
-                for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                    axis[arm].setTarget(steps_to_mpos(get_axis_motor_steps(arm), arm));
-                }
-            } else {
-                saveZPos();
-                saveBeltPositions();
-            }
-        }
-        prevState = motionState;
-
-        // D0: time each Jog/Cycle segment (state entry -> back to Idle).  This is
-        // the "one 100 mm jog took N ms" number, printed once when it ends so the
-        // operator does not have to time anything by hand.
-        if ((motionState == State::Jog || motionState == State::Cycle) && !motionRunning) {
-            motionRunning = true;
-            motionStartMs = static_cast<uint32_t>(millis());
-            motionTraceStart  = motionStartMs;
-            motionTraceNext   = motionStartMs;
-            motionTraceFrames = 0;
-            motionTraceLastMs = 0;
-            resetMotionTraceWindow();
-        } else if (motionRunning && motionState != State::Jog && motionState != State::Cycle) {
-            motionRunning    = false;
-            motionDurationMs = static_cast<uint32_t>(millis()) - motionStartMs;
-            logMotionStats("jog_end");
-        }
 
         //-------Jog or G-code execution.
-        if (motionState == State::Jog || motionState == State::Cycle || motionState == State::Hold) {
+        if (sys.state() == State::Jog || sys.state() == State::Cycle || sys.state() == State::Hold) {
             // With MaslowKinematics, read belt motor positions directly from the axis system
             // Axis mapping: A=TL, B=TR, C=BL, D=BR, Z=Router
             float beltLength[ARM_COUNT];
@@ -341,33 +291,9 @@ void Maslow_::update() {
             //We used to call Maslow.setTargets() here, but now we use the axis system directly
 
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
-            static int      jogDriveWarned = -1;
-            static uint32_t jogDriveWarnMs = 0;
             if (calibration.currentState == READY_TO_CUT) {
                 Maslow.recomputePID();
-                jogDriveWarned = -1;
-                jogDriveWarnMs = 0;
-            } else {
-                // 2026-11-17 11:16 field session B: after ALARM:3 the operator
-                // pressed $X and jogged again.  $X only clears the latched error
-                // (clearError) and never touches the calibration state, so the
-                // planner happily ran a move that this branch then refused to
-                // drive: the sled stood still with no alarm and no message.  Say
-                // it out loud instead of silently not driving the belts.
-                const uint32_t nowMs = static_cast<uint32_t>(millis());
-                if (jogDriveWarned != calibration.currentState || nowMs - jogDriveWarnMs > 5000) {
-                    jogDriveWarned = calibration.currentState;
-                    jogDriveWarnMs = nowMs;
-                    log_warn("点动未驱动 | 皮带驱动只在 Ready To Cut 状态启用，当前状态 " << calibration.currentState
-                             << "（" << calibration.stateName() << "）| 请先点『张紧』");
-                }
             }
-            // $MTRACE waveform: only while a jog/cut is actually running.
-            // The window is accumulated on every loop pass and printed once per
-            // frame; rev/errmin/errmax/pwmmax therefore describe the interval
-            // since the previous frame instead of one aliased instant.
-            if (motionTraceOn) accumulateMotionTraceWindow();
-            serviceMotionTrace(static_cast<uint32_t>(millis()));
         }
         //--------Homing routines
         else if (sys.state() == State::Homing) {
@@ -375,9 +301,7 @@ void Maslow_::update() {
         } else {  //This is confusing to understand. This is an else if so this is only run if we are not in jog, cycle, or homing
             // Clear any motor override flags to ensure motors stop
             calibration.clearMotorOverrides();
-            if (sys.state() != State::Idle || !calibration.maintainSavedAnchorHold()) {
-                Maslow.stopMotors();
-            }
+            Maslow.stopMotors();
         }
 
         //If we are in any state other than idle or alarm turn the cooling fan on
@@ -397,6 +321,7 @@ void Maslow_::update() {
         print_motor_currents();
     }
 
+    prevState = sys.state();  //Store for next time
 }
 
 //------------------------------------------------------
@@ -416,7 +341,6 @@ bool Maslow_::updateEncoderPositions() {
     const uint32_t     nowUs = micros();
     if (!readingFromSD && static_cast<uint32_t>(nowUs - lastEncoderReadUs) >= encoderReadPeriodUs) {
         lastEncoderReadUs = nowUs;
-        ++encoderSampleCount;  // D0: encoder read passes, i.e. the control loop rate ceiling
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
             if (!axis[arm].updateEncoderPosition()) {
                 encoderFailCounter[encoderLines[arm]]++;
@@ -497,204 +421,17 @@ double Maslow_::getTargetZ() {
 
 //updates motor powers for all axis, based on targets set by setTargets()
 void Maslow_::recomputePID() {
-    const auto now = static_cast<uint32_t>(millis());
-    constexpr int encoderLines[ARM_COUNT] = { TLEncoderLine, TREncoderLine, BLEncoderLine, BREncoderLine };
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        if (!axis[arm].hasFreshEncoderFeedback(now)) {
-            eStop(String("运动跟踪 | 编码器数据过期 | ") + axis_id_to_label(encoderLines[arm]));
-            return;
-        }
-    }
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        if (!axis[arm].recomputeMotionPID()) {
-            eStop(String("运动跟踪 | 编码器读数或目标带长无效 | ") + axis_id_to_label(encoderLines[arm]));
-            return;
-        }
-    }
+    axis[_BL].recomputePID();
+    axis[_BR].recomputePID();
+    axis[_TR].recomputePID();
+    axis[_TL].recomputePID();
 
-    serviceMotionDrive();
-}
-
-void Maslow_::serviceMotionDrive() {
-    digitalWrite(coolingFanPin, HIGH);
-    static bool driveFaultActive = false;
-    const bool driveFault = digitalRead(SERVOFAULT) == 1;
-    if (driveFault && !driveFaultActive) {
-        log_warn("运动 | 驱动器故障信号触发（公共信号）");
-    }
-    driveFaultActive = driveFault;
-}
-
-// Drives the four belts to the final planned lengths with the breakaway-assist
-// settle profile.  2026-11-17 11:15: the settle phase called recomputePID(),
-// i.e. the pure-P motion loop, which on a jammed-then-friction-loaded belt only
-// parks at full duty and waits (BL 3.398 mm, longest_in_tolerance_ms=0).  Motion
-// tracking during a real jog still uses recomputePID(); only the handoff to the
-// Idle hold uses this, so the assist cannot affect cutting moves.
-bool Maslow_::recomputeSavedAnchorSettle() {
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        if (!axis[arm].recomputeSettlePID()) return false;
-    }
     digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
-    return true;
-}
 
-//------------------------------------------------------
-//------------------------------------------------------ Motion diagnostics
-//------------------------------------------------------
-
-// Rolling 1 s window for the two rates D0 asks for.  See MOTION_STATS.
-void Maslow_::updateLoopRates(uint32_t now) {
-    if (now - loopWindowStart >= 1000) {
-        loopHz          = loopCount;
-        loopCount       = 0;
-        loopWindowStart = now;
+    if (digitalRead(SERVOFAULT) ==
+        1) {  //The servo drives have a fault pin that goes high when there is a fault (ie one over heats). We should probably call panic here. Also this should probably be read in the main loop
+        log_info("Servo fault!");
     }
-    if (now - encoderWindowStart >= 1000) {
-        encoderHz         = encoderSampleCount;
-        encoderSampleCount = 0;
-        encoderWindowStart = now;
-    }
-}
-
-void Maslow_::setMotionTrace(bool enabled, uint16_t rateHz, uint16_t frameCap) {
-    motionTraceOn     = enabled;
-    motionTraceFrames = 0;
-    if (!enabled) {
-        log_info("MOTION_TRACE off (rate=" << traceRateHz << "Hz frames=" << traceFrameCap << ", not persisted)");
-        return;
-    }
-    // Clamp rather than reject here: the command handler already validated the
-    // value, this only guards an internal caller against a nonsensical rate.
-    traceRateHz = rateHz < TRACE_MIN_RATE_HZ ? TRACE_MIN_RATE_HZ
-                  : rateHz > TRACE_MAX_RATE_HZ ? TRACE_MAX_RATE_HZ
-                                               : rateHz;
-    traceFrameCap = frameCap < 1 ? 1 : (frameCap > 2000 ? 2000 : frameCap);
-    // 250 Hz -> 4 ms, 50 Hz -> 20 ms, 10 Hz -> 100 ms.
-    tracePeriodMs = static_cast<uint16_t>((1000 + traceRateHz / 2) / traceRateHz);
-    if (tracePeriodMs < 1) tracePeriodMs = 1;
-    resetMotionTraceWindow();
-    // The echo has to show the current rate and frame cap, otherwise the operator
-    // cannot tell a 10 Hz capture from a 250 Hz one in a pasted log.
-    log_info("MOTION_TRACE on rate=" << traceRateHz << "Hz frames=" << traceFrameCap
-                                     << " (not persisted, $MTRACE=0 stops)");
-}
-
-// Reset the per-frame window accumulators.  Called when a trace starts, and by
-// serviceMotionTrace() right after a frame has been printed.
-void Maslow_::resetMotionTraceWindow() {
-    traceWindowFresh = true;
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        const double pwm = axis[arm].getMotorPower();
-        // Seed the sign with the current output so the very first pass does not
-        // invent a flip that never happened.
-        tracePwmSign[arm]  = pwm > 0.0 ? 1 : (pwm < 0.0 ? -1 : 0);
-        traceRev[arm]      = 0;
-        traceErrMin[arm]   = 0.0;
-        traceErrMax[arm]   = 0.0;
-        tracePwmPeak[arm]  = 0.0;
-    }
-}
-
-// One pass of the loop.  Cheap on purpose (4 axes, a few compares) so it can run
-// at the full loop rate: that is the only way to count dither cycles that the
-// frame rate would otherwise alias away.
-void Maslow_::accumulateMotionTraceWindow() {
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        const double err = axis[arm].getPositionError();
-        const double pwm = axis[arm].getMotorPower();
-
-        if (traceWindowFresh) {
-            traceErrMin[arm] = err;
-            traceErrMax[arm] = err;
-        } else {
-            if (err < traceErrMin[arm]) traceErrMin[arm] = err;
-            if (err > traceErrMax[arm]) traceErrMax[arm] = err;
-        }
-
-        const double magnitude = std::fabs(pwm);
-        if (magnitude > tracePwmPeak[arm]) tracePwmPeak[arm] = magnitude;
-
-        // Count zero crossings of the commanded PWM.  Zeros are ignored so a
-        // single 0 PWM sample between +1023 and -1023 is still one flip, and a
-        // long 0 stretch (motor released) does not inflate the count.
-        const int8_t sign = pwm > 0.0 ? 1 : (pwm < 0.0 ? -1 : 0);
-        if (sign != 0) {
-            if (tracePwmSign[arm] != 0 && sign != tracePwmSign[arm] && traceRev[arm] < 0xFFFF) ++traceRev[arm];
-            tracePwmSign[arm] = sign;
-        }
-    }
-    traceWindowFresh = false;
-}
-
-void Maslow_::logMotionStats(const char* tag) const {
-    log_info("MOTION_STATS tag=" << tag << " hz_update=" << loopHz << " hz_enc=" << encoderHz
-                                 << " jog_ms=" << motionDurationMs);
-}
-
-// Per-axis waveform during motion.  The point is to tell a limit cycle from
-// stick-slip drift by eye: a limit cycle repeats the same err/pwm numbers with a
-// fixed period, stick-slip ramps and releases, and a pure following lag shows a
-// steady err while v follows the command.  xy comes from the two top belts, so a
-// Y-only jog that drifts in X is visible directly on the trace.
-//
-// The instantaneous columns alias a 250 Hz dither at any sane frame rate, so each
-// frame also carries the statistics accumulated over the frame interval:
-//   rev=    PWM sign changes across 0 per axis (rev / win_s = dither Hz, a lower
-//           bound: a single sample at 250 Hz can only see one flip per 4 ms)
-//   errmin=/errmax=  the error extremes actually reached inside the interval, so
-//           a swing that happens between two frames is still visible
-//   pwmmax= the peak output inside the interval
-void Maslow_::serviceMotionTrace(uint32_t now) {
-    if (!motionTraceOn) return;
-    if (now < motionTraceNext) return;
-    if (motionTraceFrames >= traceFrameCap) {
-        // Bounded so a long job cannot flood the console.
-        if (motionTraceFrames == traceFrameCap) {
-            ++motionTraceFrames;
-            log_info("MOTION_TRACE stopped at " << traceFrameCap << " frames (rate=" << traceRateHz
-                                                << "Hz), send $MTRACE=" << traceRateHz << " (or 1 for the legacy 10Hz)"
-                                                << " again to resume");
-        }
-        return;
-    }
-    motionTraceNext = now + tracePeriodMs;
-
-    const uint32_t windowMs = motionTraceLastMs ? now - motionTraceLastMs : 0;
-    const double   dt       = windowMs ? static_cast<double>(windowMs) / 1000.0 : 0.0;
-    double         vTL = 0, vTR = 0, vBL = 0, vBR = 0;
-    if (dt > 0.001) {
-        vTL = (axis[_TL].getPosition() - motionTraceLastLength[_TL]) / dt;
-        vTR = (axis[_TR].getPosition() - motionTraceLastLength[_TR]) / dt;
-        vBL = (axis[_BL].getPosition() - motionTraceLastLength[_BL]) / dt;
-        vBR = (axis[_BR].getPosition() - motionTraceLastLength[_BR]) / dt;
-    }
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) motionTraceLastLength[arm] = axis[arm].getPosition();
-    motionTraceLastMs = now;
-    ++motionTraceFrames;
-
-    float x = 0, y = 0;
-    const bool xyOk = calibration.computeXYfromLengths(axis[_TL].getPosition(), axis[_TR].getPosition(), x, y);
-
-    // Snapshot the window before resetting it, so the printed numbers belong to
-    // the interval that just ended.
-    const double winErrMin[ARM_COUNT]  = { traceErrMin[_TL], traceErrMin[_TR], traceErrMin[_BL], traceErrMin[_BR] };
-    const double winErrMax[ARM_COUNT]  = { traceErrMax[_TL], traceErrMax[_TR], traceErrMax[_BL], traceErrMax[_BR] };
-    const double winPwmPeak[ARM_COUNT] = { tracePwmPeak[_TL], tracePwmPeak[_TR], tracePwmPeak[_BL], tracePwmPeak[_BR] };
-    const uint16_t winRev[ARM_COUNT]   = { traceRev[_TL], traceRev[_TR], traceRev[_BL], traceRev[_BR] };
-    resetMotionTraceWindow();
-
-    log_info("MOTION_TRACE ms=" << static_cast<unsigned>(now - motionTraceStart) << " n=" << motionTraceFrames << " err="
-             << axis[_TL].getPositionError() << '/' << axis[_TR].getPositionError() << '/' << axis[_BL].getPositionError()
-             << '/' << axis[_BR].getPositionError() << " pwm=" << axis[_TL].getMotorPower() << '/' << axis[_TR].getMotorPower()
-             << '/' << axis[_BL].getMotorPower() << '/' << axis[_BR].getMotorPower() << " adc=" << axis[_TL].getMotorCurrent()
-             << '/' << axis[_TR].getMotorCurrent() << '/' << axis[_BL].getMotorCurrent() << '/' << axis[_BR].getMotorCurrent()
-             << " v=" << vTL << '/' << vTR << '/' << vBL << '/' << vBR << " xy=" << (xyOk ? x : 0.0) << '/'
-             << (xyOk ? y : 0.0) << " rev=" << winRev[_TL] << '/' << winRev[_TR] << '/' << winRev[_BL] << '/'
-             << winRev[_BR] << " errmin=" << winErrMin[_TL] << '/' << winErrMin[_TR] << '/' << winErrMin[_BL] << '/'
-             << winErrMin[_BR] << " errmax=" << winErrMax[_TL] << '/' << winErrMax[_TR] << '/' << winErrMax[_BL] << '/'
-             << winErrMax[_BR] << " pwmmax=" << winPwmPeak[_TL] << '/' << winPwmPeak[_TR] << '/' << winPwmPeak[_BL] << '/'
-             << winPwmPeak[_BR] << " win_ms=" << windowMs);
 }
 
 //------------
@@ -1326,33 +1063,13 @@ void Maslow_::blinkIPAddress() {
 
 //Print the motor currents. Used for monitioring the power consumption of each motor.
 void Maslow_::print_motor_currents() {
-    if (!debugEnabled) return;
-    const bool jogging = sys.state() == State::Jog && calibration.currentState == READY_TO_CUT;
-    const bool settling = calibration.savedAnchorMotionSettling();
-
-    static unsigned long lastExecutionTime = 0;
-    const unsigned long currentTime = millis();
-
-    // Keep the original current report for diagnostics outside Ready/recovery.
-    if (calibration.currentState == READY_TO_CUT || calibration.currentState == TAKING_SLACK) {
-        if (currentTime - lastExecutionTime >= 100 && atMsgLevel(MsgLevelInfo)) {
-            lastExecutionTime = currentTime;
-            LogStream line("[MSG:INFO: BELT_TRACK ");
-            const char* phase = jogging ? "jog" : settling ? "settling"
-                                       : calibration.currentState == TAKING_SLACK ? "tension" : "ready";
-            line << "ms=" << static_cast<unsigned int>(currentTime) << " state=" << static_cast<int>(sys.state())
-                 << " phase=" << phase << " columns=target_mm,actual_mm,actual_mm_s,pwm,adc,read_fail,large_steps";
-            const char* labels[ARM_COUNT] = { " TL=", " TR=", " BL=", " BR=" };
-            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                auto& belt = axis[arm];
-                line << labels[arm] << belt.getTarget() << ',' << belt.getPosition()
-                     << ',' << belt.getBeltSpeed() << ',' << belt.getMotorPower() << ',' << belt.getMotorCurrent()
-                     << ',' << static_cast<unsigned>(belt.getEncoderReadFailures())
-                     << ',' << static_cast<unsigned>(belt.getEncoderLargeSteps());
-            }
-        }
+    if (!debugEnabled) {
         return;
     }
+
+    static unsigned long lastExecutionTime = 0;
+    unsigned long        currentTime       = millis();
+
     if (currentTime - lastExecutionTime >= 1000) {
         log_info("TLC: " << axis[_TL].getMotorCurrent() << " TRC: " << axis[_TR].getMotorCurrent()
                          << " BLC: " << axis[_BL].getMotorCurrent() << " BRC: " << axis[_BR].getMotorCurrent());
@@ -1388,7 +1105,6 @@ void Maslow_::stop() {
 
 // Stop all the motors
 void Maslow_::stopMotors() {
-    calibration.cancelSavedAnchorHold();
     axis[_BL].stop();
     axis[_BR].stop();
     axis[_TR].stop();
@@ -1457,22 +1173,15 @@ void Maslow_::raiseZ() {
 }
 
 static void stopEverything() {
-    // Stop physical outputs and request the protocol abort before logging or
-    // file cleanup can block. mc_reset() must still see the original motion
-    // state so it stops the step generator as well as cancelling the planner.
-    Maslow.stopMotors();
-    mc_reset();
     sys.set_state(State::Alarm);
-    // stop_stepping() clears the current pulse; go_idle() also prevents the
-    // interrupt from consuming another queued segment while cleanup runs.
-    Stepper::go_idle();
+    protocol_disable_steppers();
 }
 
 // Panic function, stops all motors and sets state to alarm
 void Maslow_::panic() {
     panicCount++;
-    stopEverything();
     stop();
+    stopEverything();
 }
 
 // Reset the update watchdog timer to prevent false emergency stops during
@@ -1519,49 +1228,13 @@ bool Maslow_::clearError() {
 
 //Emergency Stop
 void Maslow_::eStop(String message) {
-    stopEverything();
+    log_error("Emergency stop! Stopping all motors");
+    log_warn("The machine will not respond until turned off and back on again");
+    stop();
     error        = true;
     errorMessage = message;
-    stop();
-    log_error("急停 | " << message.c_str() << " | 已停止电机（Emergency stop）");
-    // 2026-11-17 11:16: $X clears the latch (clearError) but leaves the belt
-    // state alone, which is what keeps a valid reference usable.  Print the state
-    // the machine will come back in so the next action is obvious instead of
-    // being discovered by a jog that does not move.
-    const int state = calibration.getCurrentState();
-    log_error("急停后状态 " << state << "（" << calibration.stateName() << "）| $X 解锁后：Ready To Cut 可直接点动；"
-             << "其余状态请先点『张紧』，否则点动不会驱动电机");
+    stopEverything();
 }
-
-// 2026-11-17 field session: a circle stopped at 1/4 turn with ALARM:3 while TL
-// sat at -1023 PWM / 1110.9 ADC and moved 0.011 mm in 600 ms.  The operator
-// cleared $X, jogged again, and it ran: $X only clears the error latch, so the
-// thing that actually freed the belt was the duty restarting from zero.  The
-// recovery below reproduces that "ease off -> re-power -> re-measure" sequence.
-// It never calls stop()/plan_reset()/stopJob(), so the planner keeps running the
-// current line/arc.  A belt that is physically jammed still gets the original
-// eStop after a bounded number of attempts.
-namespace {
-constexpr uint32_t kStallWindowMs     = 600;   // unchanged from the original guard
-constexpr double   kStallMinMotionMm  = 0.4;
-constexpr uint8_t  kStallMaxRetries   = 2;
-constexpr uint32_t kStallUnloadMs     = 60;    // real de-energised rest, not low duty
-constexpr uint32_t kStallRampMs       = MotorUnit::defaultStallRampMs;
-// Worst case: 600 + (60+140+600) + (60+140+600) = 2200 ms.  The cap is the
-// hard stop: even with a slow loop or a state change, a decision is forced by
-// 2800 ms from the first detection.
-constexpr uint32_t kStallTotalLimitMs = 2800;
-
-enum class StallPhase : uint8_t { Idle, Unloading, Retrying };
-struct StallRecovery {
-    uint32_t   firstMs          = 0;  // first full-output no-motion sample of this episode
-    uint32_t   sinceMs          = 0;  // start of the current measurement window
-    uint32_t   skipTrackGuardMs = 0;  // bounded 15 mm-guard hold-off while catching up
-    double     anchorPos        = 0.0;
-    uint8_t    retries          = 0;
-    StallPhase phase            = StallPhase::Idle;
-};
-}  // namespace
 
 //This is the function that should prevent machine from damaging itself
 void Maslow_::safety_control() {
@@ -1572,8 +1245,7 @@ void Maslow_::safety_control() {
     static int           panicCounter[4]         = { 0 };
 
     static int   positionErrorCounter[4]  = { 0 };
-    constexpr int encoderLines[ARM_COUNT] = { TLEncoderLine, TREncoderLine, BLEncoderLine, BREncoderLine };
-    const bool moving = sys.state() == State::Jog || sys.state() == State::Cycle;
+    static float previousPositionError[4] = { 0, 0, 0, 0 };
 
     for (int i = 0; i < 4; i++) {
         //If the current exceeds some absolute value, we need to call panic() and stop the machine
@@ -1581,7 +1253,7 @@ void Maslow_::safety_control() {
             panicCounter[i]++;
             if (panicCounter[i] > tresholdHitsBeforePanic) {
                 if (sys.state() == State::Jog || sys.state() == State::Cycle) {
-                    log_warn("Motor current on " << axis_id_to_label(encoderLines[i]).c_str() << " axis exceeded threshold of " << 4000);
+                    log_warn("Motor current on " << axis_id_to_label(i).c_str() << " axis exceeded threshold of " << 4000);
                     //Maslow.panic();
                 }
                 tick[i] = true;
@@ -1619,130 +1291,16 @@ void Maslow_::safety_control() {
             tick[i] = true;
         }
 
-        // A belt pinned at full output without moving is jammed, not accelerating:
-        // at 800 mm/min a healthy axis covers 8 mm in 600 ms.  The original guard
-        // eStopped on the first such window; on 2026-11-17 that aborted a circle
-        // at 1/4 turn even though the mechanical stick-slip was recoverable.
-        // Try a bounded unload/re-power first, then keep the original protective
-        // stop for a belt that still will not move.  The window restarts whenever
-        // the belt actually moves, so acceleration and slow travel do not trip it.
-        static StallRecovery stall[4];
-        auto&        rec    = stall[i];
-        const uint32_t nowMs  = static_cast<uint32_t>(millis());
-        const double   pwmNow = axis[i].getMotorPower();
-        const double   posNow = axis[i].getPosition();
-        const String   label  = axis_id_to_label(encoderLines[i]);
-
-        if (!moving) {
-            // Leaving Jog/Cycle (including a protective eStop) must never leave
-            // an axis suppressed for the next move after $X.
-            if (rec.phase != StallPhase::Idle || rec.sinceMs != 0) {
-                if (axis[i].stallUnloadActive(nowMs)) axis[i].finishStallUnload(nowMs, 0);
-                rec = StallRecovery{};
-            }
-        } else if (rec.phase == StallPhase::Unloading) {
-            if (!axis[i].stallUnloadActive(nowMs)) {
-                // Rest over: hand the unchanged planner target back through a
-                // short duty ramp and start a fresh full-output window.
-                axis[i].finishStallUnload(nowMs, kStallRampMs);
-                rec.phase   = StallPhase::Retrying;
-                rec.sinceMs = 0;
-                rec.anchorPos = posNow;
-            }
-        } else if (std::fabs(pwmNow) < 1000.0) {
-            // During the re-power ramp the duty is intentionally below the
-            // guard threshold; do not spend the retry budget on it.
-            if (rec.phase == StallPhase::Idle) {
-                rec.sinceMs = 0;
-                rec.firstMs = 0;
-            } else {
-                rec.sinceMs   = 0;
-                rec.anchorPos = posNow;
-            }
-        } else if (rec.sinceMs == 0) {
-            rec.sinceMs   = nowMs;
-            rec.anchorPos = posNow;
-            if (rec.firstMs == 0) rec.firstMs = nowMs;
-        } else {
-            const double travelled = std::fabs(posNow - rec.anchorPos);
-            if (nowMs - rec.sinceMs >= kStallWindowMs && travelled < kStallMinMotionMm) {
-                const bool canRetry = rec.retries < kStallMaxRetries
-                                   && nowMs - rec.firstMs <= kStallTotalLimitMs;
-                if (canRetry) {
-                    ++rec.retries;
-                    // The planner keeps advancing while the belt is pinned; at
-                    // 800 mm/min a 2.2 s recovery adds ~29 mm of target lead.
-                    // The 15 mm tracking guard below would abort mid-retry and
-                    // turn a recoverable stick-slip back into ALARM:3.  Hold it
-                    // off only for this bounded episode; the stall state machine
-                    // still forces a protective stop if the belt never moves.
-                    rec.skipTrackGuardMs = nowMs + kStallTotalLimitMs + 1000;
-                    log_warn("运动卡滞 | " << label.c_str() << " | 满输出 " << kStallWindowMs
-                             << " ms 仅位移 " << travelled << " mm，PWM " << pwmNow << "，电流 "
-                             << axis[i].getMotorCurrent() << " ADC | 卸力 " << kStallUnloadMs
-                             << "ms + 重新给电 " << kStallRampMs << "ms 重试 " << static_cast<unsigned>(rec.retries)
-                             << "/" << static_cast<unsigned>(kStallMaxRetries) << "，当前 G-code 指令继续");
-                    axis[i].beginStallUnload(nowMs, kStallUnloadMs);
-                    rec.phase   = StallPhase::Unloading;
-                    rec.sinceMs = 0;
-                } else {
-                    const double length = posNow, target = axis[i].getTarget();
-                    const double current = axis[i].getMotorCurrent();
-                    const unsigned attempts = rec.retries;
-                    // Capture before eStop(): stopEverything() switches the
-                    // system to Alarm, which would otherwise rename a jog as
-                    // "加工" in the failure report.
-                    const bool jogging = sys.state() == State::Jog;
-                    rec = StallRecovery{};
-                    eStop("运动堵转 | 满输出 600 ms 无位移");
-                    log_error((jogging ? "点动" : "加工") << "停止 | "
-                              << label.c_str() << " | 满输出 600 ms 仅位移 " << travelled
-                              << " mm，PWM " << pwmNow << "，电流 " << current << " ADC，实测 " << length << " / 目标 "
-                              << target << " mm，请先查该轴卷轴与带路径"
-                              << " | 卸力重试 " << attempts << " 次后仍卡滞，已保护性停止");
-                    return;
-                }
-            } else if (travelled >= kStallMinMotionMm) {
-                const bool wasRetrying = rec.phase == StallPhase::Retrying;
-                // 2026-11-17 QA round 1 / test_C: the belt starts moving again
-                // while the planner is still ~20 mm ahead.  Preserve the
-                // existing 15 mm-guard hold-off across this state reset;
-                // otherwise the NEXT moving frame sees travelled>=0.4 again,
-                // clears the window, and eStops a successfully freed belt.
-                const uint32_t guardHoldOff = rec.skipTrackGuardMs;
-                if (wasRetrying) {
-                    log_warn("卡滞已解除 | " << label.c_str() << " | 卸力重试后位移 " << travelled
-                             << " mm，继续执行当前 G-code 指令（目标 " << axis[i].getTarget() << " mm 不变）");
-                }
-                rec = StallRecovery{};
-                // The belt may still be several mm behind the planner after a
-                // long rest.  Give the normal position loop 1.5 s to close that
-                // lead before the 15 mm guard is armed again.  Keeping the old
-                // deadline (rather than only setting it on this one frame)
-                // makes the hold-off survive the whole catch-up; leaving motion
-                // still takes the !moving branch above, which clears it to 0 so
-                // $X + a fresh jog never inherits a disabled guard.
-                rec.skipTrackGuardMs = guardHoldOff;
-                if (wasRetrying) rec.skipTrackGuardMs = nowMs + 1500;
-            }
-        }
-
         //If the motor has a position error greater than 15mm and we are running a file or jogging
-        // During a stall recovery the planner keeps moving while the belt rests,
-        // so this guard is held off by the bounded window above.  The stall
-        // state machine still protects a belt that never starts moving again.
-        const double errorMm = axis[i].getPositionError();
-        if (moving && std::fabs(errorMm) > 15.0 && nowMs >= rec.skipTrackGuardMs) {
-            if (++positionErrorCounter[i] > 5) {
-                const bool jogging = sys.state() == State::Jog;
-                const double length = axis[i].getPosition(), target = axis[i].getTarget();
-                const double pwm = axis[i].getMotorPower(), current = axis[i].getMotorCurrent();
-                const auto readFailures = static_cast<unsigned>(axis[i].getEncoderReadFailures());
-                Maslow.eStop("运行中带长偏差超过 15 mm");
-                log_error((jogging ? "点动" : "加工") << "停止 | " << axis_id_to_label(encoderLines[i]).c_str()
-                          << " | 实测 " << length << " / 目标 " << target << " mm，偏差 " << errorMm
-                          << " mm，PWM " << pwm << "，电流 " << current << " ADC，编码器读取失败累计 " << readFailures);
-                return;
+        previousPositionError[i] = axis[i].getPositionError();
+        if ((abs(axis[i].getPositionError()) > 15) && (sys.state() == State::Cycle)) {
+            positionErrorCounter[i]++;
+            log_warn("Position error on " << axis_id_to_label(i).c_str() << " axis exceeded 15mm while running. Error is "
+                                          << axis[i].getPositionError() << "mm" << " Counter: " << positionErrorCounter[i]);
+            log_warn("Previous error was " << previousPositionError[i] << "mm");
+
+            if (positionErrorCounter[i] > 5) {
+                Maslow.eStop("Position error > 15mm while running. E-Stop triggered.");
             }
         } else {
             positionErrorCounter[i] = 0;

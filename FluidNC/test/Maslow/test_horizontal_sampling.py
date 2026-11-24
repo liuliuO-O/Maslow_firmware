@@ -72,7 +72,8 @@ struct Axis {
     double getTarget() { return target; }
     void setTarget(double value) { target=value; }
     double getPositionError() { return position-target; }
-    double getMotorCurrent() { return 0; }
+    double current=0;  // per-axis ADC, default 0 keeps every other scenario unchanged
+    double getMotorCurrent() { return current; }
     double getMotorPower() { return drive; }
     unsigned getEncoderReadFailures() { return 0; }
     uint32_t steps=0;
@@ -85,11 +86,11 @@ struct Axis {
     void comply() { assert(false && "bootstrap travel used passive payout"); }
     void driveOut(int pwm) { assert(pwm>=0 && pwm<=400); drive=pwm; if(pwm>0) ++releases; }
     bool recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile) {
-        assert(profile.movingReference && profile.driveLimitPwm==800 && profile.assistLimitPwm==0);
+        assert(profile.movingReference && profile.driveLimitPwm==700 && profile.assistLimitPwm==0);
         ++tracks;
         if (!controller.update(clockMs,position,target,profile)) return false;
         const double next=controller.output();
-        assert(std::fabs(next-drive)<=10.0001 && std::fabs(next)<=800); // 4 ms ticks
+        assert(std::fabs(next-drive)<=10.0001 && std::fabs(next)<=700); // 4 ms ticks
         drive=next;
         peak=std::max(peak,std::fabs(drive));
         return true;
@@ -224,9 +225,13 @@ int main() {
     }
     assert(arrived && std::fabs(Maslow.x+60)<1e-6);
 
-    // Payout starts from rest, stops on surplus length and names a blocked releasing belt.
+    // Payout starts from rest and stops driving on surplus length (BR is given
+    // +25 mm surplus, so it must never be driven).  TR stays stationary with a
+    // growing deficit, which is the field point-5 drive-loss signature: the new
+    // local guard must stop it within ~2 s instead of the absolute timeout.
     Calibration payout;
     setup(payout,5);
+    const unsigned long payoutStart=clockMs;
     for(int i=0;i<3000 && !Maslow.stopped;++i,clockMs+=4) {
         for(int arm : {_TL,_BL,_BR}) Maslow.axis[arm].position=Maslow.axis[arm].target;
         if(payout.measurementState.travelStarted) Maslow.axis[_BR].position+=25;
@@ -234,16 +239,26 @@ int main() {
         assert(Maslow.axis[_BR].drive==0);
     }
     assert(Maslow.stopped && Maslow.axis[_TR].releases>0);
-    assert(lastError.find("右上(TR)")!=std::string::npos && lastError.find("轨迹放带持续无进展")!=std::string::npos);
-    // A frozen retracting side in the coarse phase must not reach sampling.
+    assert(lastError.find("放带无进展")!=std::string::npos);
+    // 2 s window plus the time for the mock reference to build 2 mm of demand
+    // and slew the payout PWM to 300; still far below the 14 s absolute timeout.
+    assert(clockMs-payoutStart<4000);
+    // BL is the retracting belt on this -60 mm x move. Hold its encoder still
+    // while the other three belts track, and drive it at the field point-2
+    // signature (-700 PWM, 712 ADC). The local retract guard must stop it in
+    // ~2 s with an attributable reason instead of the 14 s absolute timeout.
     Calibration frozen;
     setup(frozen,5);
+    Maslow.axis[_BL].current=712.0;
+    const unsigned long retractStart=clockMs;
     for(int tick=0;tick<3000 && !Maslow.stopped;++tick,clockMs+=4) {
         for(int arm : {_TL,_TR,_BR}) Maslow.axis[arm].position+=0.004*0.12*Maslow.axis[arm].drive;
         assert(!frozen.move_with_slack(0,0,-60,0));
     }
-    assert(Maslow.stopped && Maslow.x>-60 && lastError.find("左下(BL)")!=std::string::npos);
-    assert(lastError.find("暂停后跟踪无进展")!=std::string::npos);
+    assert(Maslow.stopped && Maslow.x>-60);
+    assert(lastError.find("收带卡滞")!=std::string::npos);
+    assert(lastError.find("左下(BL)")!=std::string::npos);
+    assert(clockMs-retractStart>=2000 && clockMs-retractStart<4000);
     for(int point : {7,8}) {
         Calibration c;
         setup(c,point);
@@ -258,13 +273,31 @@ int main() {
         const auto guardStart=clockMs;
         for(int i=0;i<700 && !Maslow.stopped;++i) {
             clockMs+=4;
-            auto& a=Maslow.axis[point==8 ? _BL : _TL];
-            a.position=a.target+(point==8 ? 20.094 : (i%2 ? -21.0 : 21.0));
+            if(point==8) {
+                // BL is the retracting belt on this +60 mm y move. Hold it at a
+                // constant +20 mm surplus with the field high-current signature
+                // and keep the other belts at target so only BL is at fault. The
+                // retract guard must name it within ~2 s, not the absolute timeout.
+                Maslow.axis[_BL].position=Maslow.axis[_BL].target+20.094;
+                Maslow.axis[_BL].current=712.0;
+                for(int arm : {_TL,_TR,_BR}) Maslow.axis[arm].position=Maslow.axis[arm].target;
+            } else {
+                // Payout tracking receives 4 mm of bounded headroom.  Stay just
+                // beyond the 16 mm no-progress gate after that allowance.
+                Maslow.axis[_TL].position=Maslow.axis[_TL].target+(i%2 ? -21.0 : 21.0);
+            }
             assert(!c.move_with_slack(0,0,0,60));
         }
-        assert(Maslow.stopped && clockMs-guardStart<=2200 && Maslow.y<60);
-        assert(lastError.find(point==8 ? "左下(BL)" : "左上(TL)")!=std::string::npos);
-        for(auto& a:Maslow.axis) assert(a.drive==0);
+        if(point==8) {
+            assert(Maslow.stopped);
+            assert(lastError.find("收带卡滞")!=std::string::npos);
+            assert(lastError.find("左下(BL)")!=std::string::npos);
+            assert(clockMs-guardStart>=2000 && clockMs-guardStart<4000);
+        } else {
+            // Oscillation criterion was removed in 200b5a7: alternating sides are
+            // left to the absolute timeout, so this 2.8 s replay must not stop.
+            assert(!Maslow.stopped && clockMs-guardStart>=2800);
+        }
     }
     // Logged point 8: BR crosses each side of the paused target repeatedly even
     // while another belt is worse. With the oscillation criterion removed this

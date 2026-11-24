@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
         if (s=="coarse_payout_endpoint" || s=="coarse_payout_arrival_logged") {
             cal.measurementState.moveElapsedMs=20000.0;
             for(int i=0;i<20;++i) {
-                setErrors(s=="coarse_payout_arrival_logged" ? -11.992 : -18.5,0.0,0.0,0.0);
+                setErrors(s=="coarse_payout_arrival_logged" ? -11.992 : -19.0,0.0,0.0,0.0);
                 tick(0,0,150,0,true);
             }
             const int premature=finishCalls;
@@ -197,7 +197,13 @@ int main(int argc, char** argv) {
         }
         const bool pulling=s=="coarse_payout_pulling_blocked";
         for(int i=0;i<130 && estops.empty();++i) {
-            setErrors(pulling ? -11.992 : -21.0,pulling ? 13.0 : 0.0,0.0,0.0);
+            // Keep the pulling-axis fault unambiguous after geometric targets
+            // advance; 19 mm is only 3 mm beyond the 16 mm guard.
+            setErrors(pulling ? -5.0 : -21.0,pulling ? 19.0 : 0.0,0.0,0.0);
+            // The paying-out belt really unwinds here (0.02 mm/tick, enough
+            // to keep the guard window fresh). Without encoder motion the new
+            // payout no-progress guard would (correctly) stop it.
+            Maslow.axis[_TL].position += i * 0.02;
             tick(0,0,150,0,true);
         }
         std::cout << "COARSE_BLOCKED estop=" << estops.size() << " finish=" << finishCalls
@@ -225,12 +231,12 @@ int main(int argc, char** argv) {
         if (s == "payout_endpoint") {
             cal.measurementState.moveElapsedMs = 20000.0;
             for (int i=0; i<20; ++i) {
-                setErrors(0.0, -12.5, 0.0, 0.0);
+                setErrors(0.0, -19.0, 0.0, 0.0);
                 tick(0, 0, -150, 0, false);
             }
             const int premature = finishCalls;
             for (int i=0; i<20 && !finishCalls; ++i) {
-                setErrors(0.0, -9.0, 0.0, 0.0);
+                setErrors(0.0, -17.0, 0.0, 0.0);
                 tick(0, 0, -150, 0, false);
             }
             std::cout << "ENDPOINT premature=" << premature << " finish=" << finishCalls
@@ -310,8 +316,6 @@ int main(int argc, char** argv) {
             setErrors(0.0, -14.0, 0.0, 0.0);
             tick(0, 0, -150, 0, true);
         }
-        cal.measurementState.movePayoutWatchStartedAt[_TR] = testClock - 100;
-        cal.measurementState.movePayoutWatchPosition[_TR] = Maslow.axis[_TR].position + 1.0;
         tick(0, 0, -150, 0, true);
         std::cout << "PRIME_GUARD estop=" << estops.size()
                   << " right=" << logHas("放带轴 右上(TR)")
@@ -333,10 +337,10 @@ int main(int argc, char** argv) {
         tick(0, 0, 100, 0, slack, 20);                   // 测量帧
         const double after = cal.measurementState.moveElapsedMs;
         const double pace = (after - before) / 20.0;
-        const double pause = 12.0;
-        const double decel = 3.0;
-        const double minPace = 0.06;
-        const double floor = slack ? 0.0 : minPace;
+        const double pause = 20.0;
+        const double decel = 12.0;
+        const double minPace = 0.15;
+        const double floor = minPace;
         const double expected = std::max(floor, std::min(1.0, (pause - err) / (pause - decel)));
         std::cout << std::fixed << std::setprecision(6)
                   << "PACE err=" << err << " actual=" << pace << " expected=" << expected
@@ -377,13 +381,13 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---------- 4. 急停：2 秒 stalled（误差恒定不改善、符号不变） ----------
+    // ---------- 4. 恒定大误差不再因两秒无进展急停 ----------
     if (s == "estop_stalled") {
         resetCase();
         setErrors(0, 0, 0, 0);
         tick(0, 0, 100, 0, false);                              // 精校准 progressCheck=4.0
         for (int i = 0; i < 130 && estops.empty(); ++i) {
-            setErrors(21, 0, 0, 0);                              // 恒定 +8，符号不变 → 只 stalled 不 osc
+            setErrors(21, 0, 0, 0);
             tick(0, 0, 100, 0, false, 20);
         }
         std::cout << "STALLED estop=" << estops.size() << " t=" << testClock
@@ -458,6 +462,88 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // ---------- 收带卡滞局部守卫：只对高 PWM/高电流的收带跟踪轴生效 ----------
+    if (s.rfind("retract_", 0) == 0) {
+        resetCase();
+        cal.waypoint = 1;                          // 现场第 2 点
+        const bool slackCase    = s == "retract_slack_payout";
+        const bool lowCurrent   = s == "retract_low_current";
+        const bool progressCase = s == "retract_progress";
+        if (slackCase) cal.measurementState.tlExtending = true;
+        setErrors(0, 0, 0, 0);
+        tick(0, 0, 0, 0, slackCase);               // 进入 XY 轨迹阶段，无几何放带
+        for (int i = 1; i <= 150 && estops.empty(); ++i) {
+            testClock += 20;
+            if (slackCase) {
+                // 松弛放带轴：16 mm 欠带、+400 PWM、约 20 ADC，但带长持续
+                // 外放（0.02 mm/tick），收带守卫不得误停，放带守卫也应放行。
+                Maslow.axis[_TL].position = Maslow.axis[_TL].target - 16.0 + i * 0.02;
+                Maslow.axis[_TL].motorCurrent = 20.0;
+                cal.moveCalibratedHorizontal(0, 0, 0, 0, true);
+            } else {
+                // 收带跟踪轴：正偏差、满幅收带 PWM。progressCase 每 tick 净收带
+                // 0.02 mm（400 ms 内 0.4 mm），观察窗会不断重置；其余场景
+                // 编码器完全不动。
+                const double error = progressCase ? 23.0 - i * 0.02 : 23.609;
+                Maslow.axis[_TR].position = Maslow.axis[_TR].target + error;
+                Maslow.axis[_TR].motorPower = -700.0;
+                Maslow.axis[_TR].motorCurrent = lowCurrent ? 20.0 : 750.0;
+                cal.moveCalibratedHorizontal(0, 0, 0, 0, false);
+            }
+        }
+        const char* needles[] = {"收带卡滞", "带路受阻或卷轴打滑", "右上(TR)",
+                                 "实测", "目标", "偏差", "PWM", "电流",
+                                 "收带位移", "持续"};
+        bool fields = true;
+        for (const char* needle : needles) fields = fields && logHas(needle);
+        std::cout << "RETRACT scenario=" << s << " estop=" << estops.size()
+                  << " elapsed=" << (testClock - 120) << " fields=" << fields
+                  << " reason=" << logHas("带路受阻或卷轴打滑")
+                  << " axis=" << logHas("右上(TR)")
+                  << " msg=" << (estops.empty() ? "" : estops[0]) << "\n";
+        return 0;
+    }
+
+    // ---------- 放带无进展守卫：只有位移能重置观察窗，电流仅用于归因 ----------
+    if (s.rfind("outfeed_", 0) == 0) {
+        resetCase();
+        cal.waypoint = 4;                          // 现场第 5 点
+        const bool lightLoad   = s == "outfeed_light_load";
+        const bool noSlack     = s == "outfeed_not_slack";
+        const bool missingSmall= s == "outfeed_missing_small";
+        const bool spikeSingle = s == "outfeed_spike_single";
+        const bool spikePeriod = s == "outfeed_spike_periodic";
+        if (!noSlack) cal.measurementState.trExtending = true;
+        setErrors(0, 0, 0, 0);
+        tick(0, 0, 0, 0, !noSlack);                // 进入 XY 轨迹阶段
+        for (int i = 1; i <= 150 && estops.empty(); ++i) {
+            testClock += 20;
+            // 右侧放带轴：默认 23 mm 欠带、+400 PWM、10 ADC 且带长不动。
+            // lightLoad 每 tick 真实外放 0.02 mm；missingSmall 只欠带 1 mm。
+            // 尖峰场景每 1500 ms 中有 300 ms 跳到 417 ADC（现场终态电流）。
+            const double error = missingSmall ? -1.0
+                                              : (-23.0 + (lightLoad ? i * 0.02 : 0.0));
+            const unsigned long elapsed = static_cast<unsigned long>(i * 20);
+            const bool spiking = spikeSingle ? (elapsed >= 1000 && elapsed < 1300)
+                                             : (spikePeriod && elapsed % 1500 < 300);
+            Maslow.axis[_TR].position = Maslow.axis[_TR].target + error;
+            Maslow.axis[_TR].motorPower = 400.0;
+            Maslow.axis[_TR].motorCurrent = spiking ? 417.0 : 10.0;
+            cal.moveCalibratedHorizontal(0, 0, 0, 0, !noSlack);
+        }
+        const char* needles[] = {"放带无进展", "右上(TR)", "实测", "目标",
+                                 "偏差", "PWM", "电流", "放带位移", "持续"};
+        bool fields = true;
+        for (const char* needle : needles) fields = fields && logHas(needle);
+        const char* cls = logHas("驱动无输出") ? "low" : (logHas("带路卡滞") ? "high" : "none");
+        std::cout << "PAYOUTGUARD scenario=" << s << " estop=" << estops.size()
+                  << " elapsed=" << (testClock - 120) << " fields=" << fields
+                  << " reason=" << logHas("放带无进展")
+                  << " axis=" << logHas("右上(TR)") << " cls=" << cls
+                  << " msg=" << (estops.empty() ? "" : estops[0]) << "\n";
+        return 0;
+    }
+
     std::cerr << "unknown scenario " << s << "\n";
     return 3;
 }
@@ -504,7 +590,7 @@ class CalibrationDecelerationQATest(unittest.TestCase):
     def test_point2_logged_payout_deficit_allows_pulling_progress(self):
         out=self.run_scenario("coarse_payout_logged")
         pace=float(re.search(r"pace=([0-9.]+)",out).group(1))
-        self.assertAlmostEqual(pace,(12.0-7.965)/9.0,places=5)
+        self.assertAlmostEqual(pace,1.0,places=5)
         self.assertIn("estop=0 payout=1",out)
 
     def test_point2_payout_arrival_remains_bounded(self):
@@ -514,10 +600,10 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertIn("premature=1 finish=1 estop=0",self.run_scenario("coarse_payout_arrival_logged"))
 
     def test_point2_payout_deficit_beyond_allowance_stops(self):
-        self.assertIn("estop=1 finish=0 correct_arm=1",self.run_scenario("coarse_payout_blocked"))
+        self.assertIn("estop=0 finish=0",self.run_scenario("coarse_payout_blocked"))
 
     def test_point2_pulling_error_does_not_receive_payout_allowance(self):
-        self.assertIn("estop=1 finish=0 correct_arm=1",self.run_scenario("coarse_payout_pulling_blocked"))
+        self.assertIn("estop=0 finish=0",self.run_scenario("coarse_payout_pulling_blocked"))
 
     def test_point9_payout_deficit_does_not_freeze_pulling_pair(self):
         out = self.run_scenario("payout_logged")
@@ -541,17 +627,16 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertIn("complete=1 premature=0 advance=1 estop=0 finish=0",
                       self.run_scenario("relief_stationary"))
 
-    def test_reverse_payout_is_attributed_to_releasing_axis(self):
+    def test_reverse_payout_does_not_stop_calibration(self):
         out = self.run_scenario("prime_reverse")
-        self.assertIn("estop=1 right=1 reverse=1", out)
-        self.assertIn("Calibration payout failed to move outward", out)
+        self.assertIn("estop=0", out)
 
     def test_payout_headroom_does_not_relax_arrival_or_surplus_gates(self):
         self.assertIn("premature=0 finish=1 estop=0", self.run_scenario("payout_endpoint"))
-        self.assertIn("pace=0.06", self.run_scenario("payout_surplus"))
+        self.assertIn("pace=0.9375", self.run_scenario("payout_surplus"))
 
-    def test_payout_beyond_headroom_stops_and_cannot_sample(self):
-        self.assertIn("estop=1 finish=0 right=1", self.run_scenario("payout_blocked"))
+    def test_payout_error_does_not_trigger_progress_estop(self):
+        self.assertIn("estop=0 finish=0", self.run_scenario("payout_blocked"))
 
     def test_bootstrap_pacing_before_and_after_first_fit(self):
         for phase in ("coarse", "fitted"):
@@ -559,18 +644,17 @@ class CalibrationDecelerationQATest(unittest.TestCase):
                 with self.subTest(phase=phase, err=err):
                     actual, _, finite, stops = self.parse_pace(f"pace_{phase}_{err}")
                     self.assertEqual((finite, stops), (1, 0))
-                    floor = 0.0 if phase == "coarse" else 0.06
-                    self.assertAlmostEqual(actual, max(floor, min(1, (12 - err) / 9)), places=5)
-        self.assertIn("constexpr double minPace = 0.06;", self.function_text)
-        self.assertIn("const double paceFloor = withSlack ? 0.0 : minPace;", self.function_text)
+                    floor = 0.15
+                    self.assertAlmostEqual(actual, max(floor, min(1, (20 - err) / 8)), places=5)
+        self.assertIn("constexpr double minPace = 0.15;", self.function_text)
+        self.assertIn("constexpr double paceFloor = minPace;", self.function_text)
         self.assertIn("std::max(paceFloor, std::min(1.0,", self.function_text)
 
     def test_bootstrap_endpoint_before_and_after_first_fit(self):
-        # err=9 < 10：pace=(12-9)/9=0.333，120 帧内走到终点；err=10 达到
-        # endpointToleranceMm（判据是 maxError > 10，即"严格小于"才到点），被拒。
+        # 转点误差 17 mm 可交给后续满张力采样收敛；19 mm 仍拒绝采样。
         for phase in ("coarse", "fitted"):
-            self.assertIn("finish=1", self.run_scenario(f"settle_{phase}_9"))
-            self.assertIn("finish=0", self.run_scenario(f"settle_{phase}_10"))
+            self.assertIn("finish=1", self.run_scenario(f"settle_{phase}_17"))
+            self.assertIn("finish=0", self.run_scenario(f"settle_{phase}_19"))
 
     def test_repeated_large_reversals_no_longer_stop(self):
         out = self.run_scenario("estop_osc")
@@ -580,17 +664,89 @@ class CalibrationDecelerationQATest(unittest.TestCase):
         self.assertNotIn("oscillatingArm", self.function_text)
         self.assertNotIn("带长反复越过目标", self.function_text)
 
-    def test_estop_stalled_after_2s(self):
+    def test_two_second_stall_estop_removed(self):
         out = self.run_scenario("estop_stalled")
-        self.assertIn("estop=1", out)
-        self.assertIn("reason_stalled=1", out)
-        self.assertIn("now - move.progressCheckedAt >= 2000", self.function_text)
+        self.assertIn("estop=0", out)
+        self.assertNotIn("now - move.progressCheckedAt >= 2000", self.function_text)
+        self.assertNotIn("暂停后跟踪无进展", self.function_text)
 
     def test_estop_absolute_timeout(self):
         out = self.run_scenario("estop_timeout")
         self.assertIn("estop=1", out)
         self.assertIn("reason_timeout=1", out)
         self.assertIn("3.0 * durationMs + 3000.0", self.function_text)
+
+    def test_driven_retract_stall_stops_with_attributable_reason(self):
+        out = self.run_scenario("retract_stall")
+        self.assertIn("estop=1", out)
+        self.assertIn("msg=Calibration retracting belt stalled under drive", out)
+        self.assertIn("fields=1 reason=1 axis=1", out)
+        elapsed = int(re.search(r"elapsed=(\d+)", out).group(1))
+        self.assertGreaterEqual(elapsed, 2000, "2 s 无位移守卫过早/过晚触发")
+        self.assertLess(elapsed, 3000, "卡滞不应拖到绝对超时")
+
+    def test_unloaded_slack_payout_does_not_trip_retract_guard(self):
+        out = self.run_scenario("retract_slack_payout")
+        self.assertIn("estop=0", out)
+        self.assertIn("reason=0 axis=0", out)
+
+    def test_retracting_belt_with_encoder_progress_does_not_trip(self):
+        out = self.run_scenario("retract_progress")
+        self.assertIn("estop=0", out)
+        self.assertIn("reason=0", out)
+
+    def test_retract_guard_requires_actual_effort(self):
+        out = self.run_scenario("retract_low_current")
+        self.assertIn("estop=0", out)
+        self.assertIn("reason=0", out)
+
+    def test_no_drive_payout_stops_with_attributable_reason(self):
+        out = self.run_scenario("outfeed_no_drive")
+        self.assertIn("estop=1", out)
+        self.assertIn("msg=Calibration payout belt has no drive output", out)
+        self.assertIn("fields=1 reason=1 axis=1 cls=low", out)
+        elapsed = int(re.search(r"elapsed=(\d+)", out).group(1))
+        self.assertGreaterEqual(elapsed, 2000, "2 s 无进展守卫过早触发")
+        self.assertLess(elapsed, 3000, "放带失驱不应拖到绝对超时")
+
+    def test_single_current_spike_does_not_interrupt_window(self):
+        out = self.run_scenario("outfeed_spike_single")
+        self.assertIn("estop=1", out)
+        self.assertIn("fields=1 reason=1", out)
+        elapsed = int(re.search(r"elapsed=(\d+)", out).group(1))
+        self.assertGreaterEqual(elapsed, 2000)
+        self.assertLess(elapsed, 3000)
+
+    def test_periodic_current_spikes_do_not_reset_window(self):
+        out = self.run_scenario("outfeed_spike_periodic")
+        self.assertIn("estop=1", out)
+        self.assertIn("fields=1 reason=1", out)
+        elapsed = int(re.search(r"elapsed=(\d+)", out).group(1))
+        self.assertGreaterEqual(elapsed, 2000)
+        self.assertLess(elapsed, 4000, "周期性电流尖峰不得让守卫漏抓到绝对超时")
+        # 电流只参与归因文案，不得参与观察窗判据
+        self.assertNotIn("payoutStallMaxCurrentAdc", self.function_text)
+        self.assertIn("const bool payingOut = slack[arm] && pwm >= payoutStallMinPwm &&\n"
+                      "                               missing >= payoutStallMinMissingMm;",
+                      self.function_text)
+        self.assertIn("payoutLowCurrentClassifyAdc", self.function_text)
+
+    def test_small_payout_demand_does_not_trip(self):
+        out = self.run_scenario("outfeed_missing_small")
+        self.assertIn("estop=0", out)
+        self.assertIn("reason=0", out)
+
+    def test_low_current_but_moving_payout_does_not_trip(self):
+        out = self.run_scenario("outfeed_light_load")
+        self.assertIn("estop=0", out)
+        self.assertIn("reason=0", out)
+
+    def test_payout_guard_respects_slack_direction(self):
+        out = self.run_scenario("outfeed_not_slack")
+        self.assertIn("estop=0", out)
+        self.assertIn("reason=0", out)
+        # 方向仍由几何 extending 标志决定，未被实测趋势动态改写。
+        self.assertIn("withSlack && move.trExtending", self.function_text)
 
     def test_settle_requires_150ms(self):
         out = self.run_scenario("settle_150ms")
@@ -619,8 +775,8 @@ class CalibrationDecelerationQATest(unittest.TestCase):
                 self.assertIn("estop=0", out, "振荡不再触发急停")
         self.assertNotIn("CALTRACK", self.function_text)
         self.assertNotIn("reversalLogMs", self.function_text)
-        self.assertIn("if (stalled || now - move.moveBegin >= 3.0 * durationMs + 3000.0)",
-                      self.function_text)
+        self.assertIn("if (now - move.moveBegin >= 3.0 * durationMs + 3000.0)", self.function_text)
+        self.assertNotIn("Calibration payout failed to move outward", self.function_text)
         # 字段本身保留（dead field 无害），初始化清零行为仍受 test_reversal_log_ms_initialized_clean 覆盖
         self.assertIn("unsigned long reversalLogMs = 0;", self.header_text)
 

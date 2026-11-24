@@ -115,16 +115,16 @@ int main() {
     assert(tick(c) && Maslow.axis[0].polls==polls);
     ++c.waypoint;
     assert(!tick(c) && Maslow.transfers==2);
-    // Replay point 6: BR cannot reach the configured 950 ADC, but its
-    // measured 873 ADC load clears the separate 850 ADC transfer threshold.
+    // Replay point 6: transfer preload is capped below the configured 950 ADC
+    // sampling threshold so it does not spend the thermal budget before travel.
     setup(c);
     c.waypoint=5;
     c.retractCurrentThreshold=950;
     Maslow.axis[_BR].currentAdc=873.4;
     assert(!tick(c) && !tick(c));
     assert(tick(c) && Maslow.transfers==1 && !Maslow.stopped);
-    for(auto& a:Maslow.axis) assert(a.appliedThreshold==850);
-    assert(messages.find("阈值 850 ADC（配置 950 ADC）")!=std::string::npos);
+    for(auto& a:Maslow.axis) assert(a.appliedThreshold==750);
+    assert(messages.find("阈值 750 ADC（配置 950 ADC）")!=std::string::npos);
     // A lower user setting remains effective.
     setup(c);
     c.retractCurrentThreshold=700;
@@ -134,7 +134,7 @@ int main() {
     // Sub-threshold load cannot start a transfer.
     setup(c);
     c.retractCurrentThreshold=950;
-    Maslow.axis[_BR].currentAdc=800;
+    Maslow.axis[_BR].currentAdc=700;
     for(int i=0;i<20;++i) assert(!tick(c,100));
     assert(!tick(c,30000) && Maslow.stopped && Maslow.transfers==0);
     // One unconfirmed TR prevents travel even when the other three are tight.

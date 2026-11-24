@@ -50,16 +50,16 @@ kinematics:
   MaslowKinematics:
     tlX: 139.199997
     tlY: 3230.600098
-    tlZ: 35.000000
+    tlZ: 100.000000
     trX: 4308.899902
     trY: 3230.699951
-    trZ: 35.000000
+    trZ: 56.000000
     blX: 0.000000
     blY: 0.000000
-    blZ: 35.000000
+    blZ: 34.000000
     brX: 4340.399902
     brY: 0.000000
-    brZ: 35.000000
+    brZ: 78.000000
     beltEndExtension: 30.000000
     armLength: 123.400002
     beltToothSpacing: 1.998800

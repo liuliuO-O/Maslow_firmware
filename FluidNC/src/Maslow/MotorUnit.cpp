@@ -5,16 +5,12 @@
 #include "MotorUnit.h"
 #include "../Report.h"
 #include "Maslow.h"
-#include <algorithm>
 #include <cmath>
 
 // PID controller tuning
 #define P 300
 #define I 0
 #define D 0
-
-// Runtime $MTUNE state.  Defaults are the historical loop (see MotionTune).
-MotionTune motionTune;
 
 //------------------------------------------------------
 //------------------------------------------------------ Core utility functions
@@ -41,8 +37,7 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
     }
     zero();
 
-    //motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
-    motor.begin(backwardPin, forwardPin, readbackPin, channel1, channel2);
+    motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
 
     positionPID.setPID(P, I, D);
     positionPID.setOutputLimits(-1023, 1023);
@@ -123,68 +118,6 @@ void MotorUnit::update() {
         }
         motorCurrentBuffer[9] = motor.readCurrent();
     }
-
-    // Drive-loss capture, checked every 100 ms.  Signature: |pwm|>=100 while
-    // averaged current <=5 ADC and belt moves <0.5 mm per check.  Sustained for
-    // 500 ms it latches and logs one snapshot; recovery logs once.  Thresholds
-    // intentionally strict so free-spinning slack belts (moving, or low pwm)
-    // do not trigger it.  Diagnostic only, motor outputs are untouched.
-    const unsigned long nowMs = millis();
-    if (nowMs - driveLossCheckMs >= 100) {
-        const unsigned long dtMs = driveLossCheckMs ? (nowMs - driveLossCheckMs) : 100;
-        const double        pos  = getPosition();
-        if (!driveLossPosInit) {
-            driveLossLastPos = pos;
-            driveLossPosInit = true;
-        }
-        const double pwm = _commandPWM;
-        const double cur = getMotorCurrent();
-        // Rolling 1.2 s history so a latched event can show whether the current
-        // collapsed abruptly (protection trip / supply open) or decayed
-        // (connector heating, thermal fold-back).
-        driveHist[driveHistPos] = { static_cast<int16_t>(constrain(pwm, -32768.0, 32767.0)),
-                                    static_cast<uint16_t>(constrain(cur, 0.0, 65535.0)) };
-        driveHistPos            = (driveHistPos + 1) % driveHistLen;
-        if (driveHistFill < driveHistLen) ++driveHistFill;
-        if (fabs(pwm) < 50.0) driveLossIdleCurrent = cur;
-        const bool   suspect =
-            fabs(pwm) >= 100.0 && cur <= 5.0 && fabs(pos - driveLossLastPos) < 0.5;
-        if (suspect) {
-            if (!driveLossActive) {
-                driveLossRunMs += dtMs;
-                if (driveLossRunMs >= 500) {
-                    driveLossActive = true;
-                    ++driveLossEvents;
-                    log_warn("CALDIAG drive_loss axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
-                             << " event=" << driveLossEvents << " pwm=" << pwm << " current_avg=" << cur
-                             << " current_raw=" << motor.readCurrent() << " pos=" << pos << " target=" << setpoint
-                             << " belt_speed=" << beltSpeed << " enc_fail_total=" << encoderReadFailures
-                             << " idle_cur=" << driveLossIdleCurrent);
-                    String hist;
-                    for (int i = 0; i < driveHistFill; ++i) {
-                        const int idx = (driveHistPos + driveHistLen - driveHistFill + i) % driveHistLen;
-                        hist += String(driveHist[idx].pwm);
-                        hist += '/';
-                        hist += String(driveHist[idx].cur);
-                        if (i + 1 < driveHistFill) hist += ' ';
-                    }
-                    log_warn("CALDIAG drive_loss hist_100ms pwm/cur oldest_to_newest: " << hist.c_str());
-                    log_warn("CALDIAG drive_loss hint: keep power connected; measure driver VM and motor "
-                             "terminal voltage before any cable swap, swap clears the fault state");
-                }
-            }
-        } else {
-            if (driveLossActive) {
-                log_warn("CALDIAG drive_loss_recovered axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
-                         << " event=" << driveLossEvents << " pwm=" << pwm << " current_avg=" << cur
-                         << " pos=" << pos);
-            }
-            driveLossActive = false;
-            driveLossRunMs  = 0;
-        }
-        driveLossLastPos = pos;
-        driveLossCheckMs = nowMs;
-    }
 }
 
 // Reads the encoder value and updates it's position
@@ -212,12 +145,9 @@ bool MotorUnit::updateEncoderPosition() {
 
     mostRecentCumulativeEncoderReading = cumulativeCounts;
     const unsigned long now = millis();
-    encoderSampleMillis = static_cast<uint32_t>(now);
-    ++encoderSampleSequence;
     if (encoderDiagnosticInitialized) {
         const int32_t countDelta = cumulativeCounts - encoderDiagnosticLastCounts;
         if (abs(countDelta) > 1536) {
-            ++encoderLargeSteps;
             ++encoderDiagnosticSuppressed;
             if (now - encoderDiagnosticLastPrintTime >= 250) {
                 // These extra I2C reads are diagnostic only.  Keep them out of
@@ -270,50 +200,8 @@ double MotorUnit::getPositionError() {
     return getPosition() - setpoint;
 }
 
-// 2026-11-17 stall recovery: fully remove drive for a bounded window so the
-// 1110+ ADC stall current actually decays.  Equal-low bridge outputs are the
-// existing "stop/highZ" state in DCMotor; no reverse pulse is used because a
-// reverse pulse would move the encoder and desynchronise `setpoint` from the
-// planner's step target.  Only the duty is touched - the belt reference, the
-// cumulative encoder position and the planner target all stay put.
-void MotorUnit::beginStallUnload(uint32_t now, uint32_t durationMs) {
-    if (durationMs == 0) durationMs = 60;
-    unloadUntilMs      = now + durationMs;
-    rampStartMs        = 0;
-    rampUntilMs        = 0;
-    // A fresh sample must be evaluated after the rest; do not let a stale
-    // sequence number or an integral built up while pinned re-assert full duty.
-    calibrationHoldSequence = 0;
-    motionPIDSequence       = 0;
-    settleHoldSequence      = 0;
-    motionSampleValid       = false;
-    motionVelocity          = 0.0;
-    motionSetpointVelocity  = 0.0;
-    positionPID.reset();
-    motor.highZ();
-    _commandPWM = 0.0;
-}
-
-void MotorUnit::finishStallUnload(uint32_t now, uint32_t rampMs) {
-    unloadUntilMs = 0;
-    if (rampMs == 0) rampMs = defaultStallRampMs;
-    rampStartMs       = now;
-    rampUntilMs       = now + rampMs;
-    motionPIDSequence = 0;
-    // The settle/hold controllers were reset by beginStallUnload() and will
-    // likewise re-ramp through their own slew limit when next called.
-}
-
 // Recomputes the PID and drives the output
 double MotorUnit::recomputePID() {
-    const uint32_t nowMs = static_cast<uint32_t>(millis());
-    if (stallUnloadActive(nowMs)) {
-        _commandPWM = 0.0;
-        return _commandPWM;
-    }
-    calibrationHold.reset();
-    settleHold.reset();
-    settleHoldSequence = 0;
     _commandPWM = positionPID.getOutput(getPosition(), setpoint);
 
     motor.runAtPWM(_commandPWM);
@@ -321,146 +209,9 @@ double MotorUnit::recomputePID() {
     return _commandPWM;
 }
 
-// Use encoder-paced position feedback with the existing continuous friction compensation.
-//
-// 2026-11-17 13:35 (real machine, build 114fc7a): jogging vibrated enough to make
-// the machine unpleasant to handle, diagonal moves worse, and a 100 mm Y move
-// drifted in X.  This loop is the prime suspect: the duty is recomputed once per
-// encoder sample and then held, the historical controller is pure P (300 PWM/mm,
-// no damping), and driveForEffort() adds a +75 PWM term near zero effort that
-// raises the small-signal gain by ~1.5x.  Rather than guess a new gain, the loop
-// is now parameterised at runtime ($MTUNE) and instrumented ($MTRACE) so the
-// field can identify the mechanism on the machine itself.
-//
-// IMPORTANT: while motionTune is at its defaults this function computes exactly
-// what it computed before (MiniPID output -> driveForEffort, bit for bit).
-bool MotorUnit::recomputeMotionPID() {
-    const uint32_t nowMs = static_cast<uint32_t>(millis());
-    if (stallUnloadActive(nowMs)) {
-        // The safety_control() recovery owns the output for these few tens of
-        // milliseconds.  Position feedback keeps arriving, so when the window
-        // closes the same planner target is tracked from the same belt length.
-        _commandPWM = 0.0;
-        return true;
-    }
-    const double position = getPosition();
-    if (!hasFreshEncoderFeedback(nowMs) || !std::isfinite(position) || !std::isfinite(setpoint)) {
-        stop();
-        return false;
-    }
-    if (motionPIDSequence == encoderSampleSequence) return true;
-
-    motionPIDSequence = encoderSampleSequence;
-    calibrationHold.reset();
-    settleHold.reset();
-    settleHoldSequence = 0;
-
-    // One-sample difference of the measurement, recorded on every sample whether
-    // or not damping is enabled, so the trace shows the same numbers the loop uses.
-    const uint32_t sampleNow = encoderSampleMillis;
-    const double   dt        = motionSampleValid ? static_cast<double>(sampleNow - motionSampleMillis) / 1000.0 : 0.0;
-    if (dt > 0.0 && dt <= 0.1) {
-        motionVelocity = (position - motionSamplePosition) / dt;
-        motionSetpointVelocity = (setpoint - motionSampleSetpoint) / dt;
-    } else if (!motionSampleValid || dt < 0.0) {
-        motionVelocity         = 0.0;
-        motionSetpointVelocity = 0.0;
-    }
-    motionSampleValid    = true;
-    motionSampleMillis   = sampleNow;
-    motionSamplePosition = position;
-    motionSampleSetpoint = setpoint;
-    const double sampleSeconds = (dt > 0.0 && dt <= 0.1) ? dt : 0.004;  // nominal 250 Hz sample period
-
-    if (motionTune.isDefault()) {
-        const double effort = positionPID.getOutput(position, setpoint);
-        _commandPWM = std::lround(MaslowCalibrationHold::Controller::driveForEffort(effort, 1023.0));
-    } else {
-        const double error = setpoint - position;
-        if (motionTune.deadbandMm > 0.0 && std::fabs(error) <= motionTune.deadbandMm) {
-            // Inside the deadband the duty is held, not recomputed: chasing
-            // encoder quantisation (0.0107 mm per count here, ~3 PWM at kp=300)
-            // inside the band is exactly the buzz this is meant to remove.
-            return true;
-        }
-        const double effort = motionTune.kp * error - motionTune.kd * motionVelocity
-                            + motionTune.kff * motionSetpointVelocity;
-        double desired = MaslowCalibrationHold::Controller::driveForEffort(effort, 1023.0, motionTune.boost);
-        if (motionTune.slewPwmPerSecond > 0.0) {
-            const double maxChange = motionTune.slewPwmPerSecond * sampleSeconds;
-            desired = std::clamp(desired, _commandPWM - maxChange, _commandPWM + maxChange);
-        }
-        _commandPWM = std::lround(desired);
-    }
-    // 2026-11-17: after the unload, let the current climb again instead of
-    // slamming 1023 straight back onto a belt that was just stuck.  This is the
-    // "re-power" half of the $X + jog recovery the operator used on site.  It
-    // is capped in time by finishStallUnload(), so a real jam only sees the
-    // normal 600 ms full-output window before the next decision.
-    if (static_cast<int32_t>(rampUntilMs - nowMs) > 0) {
-        const uint32_t span = rampUntilMs - rampStartMs;
-        const double fraction = span == 0 ? 1.0
-                                          : std::min(1.0, static_cast<double>(nowMs - rampStartMs) / span);
-        const double cap = 1023.0 * std::max(0.12, fraction);
-        _commandPWM = std::clamp(static_cast<double>(_commandPWM), -cap, cap);
-    }
-    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
-    return true;
-}
-
 //------------------------------------------------------
 //------------------------------------------------------ Homing/calibration functions
 //------------------------------------------------------
-
-bool MotorUnit::recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile) {
-    if (!hasFreshEncoderFeedback(static_cast<uint32_t>(millis()))) {
-        stop();
-        return false;
-    }
-    if (calibrationHold.active() && calibrationHoldSequence == encoderSampleSequence) return true;
-
-    if (!calibrationHold.update(encoderSampleMillis, getPosition(), setpoint, profile)) {
-        stop();
-        return false;
-    }
-    calibrationHoldSequence = encoderSampleSequence;
-    _commandPWM = std::lround(calibrationHold.output());
-    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
-    return true;
-}
-
-// Fresh controller state for one settle attempt.  A repeated jog can land on the
-// same belt targets as the previous attempt, in which case Controller::update()
-// would not reset itself and would compute a velocity against a timestamp from
-// minutes ago.
-void MotorUnit::resetSettleHold() {
-    settleHoldSequence = 0;
-    settleHold.reset();
-}
-
-// Settle the belts to the final planned lengths with the breakaway assist.
-// 2026-11-17 11:15 field session A: this phase used recomputeMotionPID() (pure
-// P, no assist, 1023 cap).  BL stopped 3.398 mm short, stayed there for the
-// whole 4 s window (longest_in_tolerance_ms=0) and the operator could not tell
-// "no authority left" from "no force applied".  Same loop as the Ready hold,
-// different profile: assist up to maxDrivePWM, output up to the full 1023.
-bool MotorUnit::recomputeSettlePID() {
-    const double position = getPosition();
-    if (!hasFreshEncoderFeedback(static_cast<uint32_t>(millis())) || !std::isfinite(position) || !std::isfinite(setpoint)) {
-        stop();
-        return false;
-    }
-    if (settleHold.active() && settleHoldSequence == encoderSampleSequence) return true;
-
-    if (!settleHold.update(encoderSampleMillis, position, setpoint, MaslowCalibrationHold::settleProfile)) {
-        stop();
-        return false;
-    }
-    settleHoldSequence = encoderSampleSequence;
-    _commandPWM = std::lround(settleHold.output());
-    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
-    return true;
-}
 
 // Sets the motor to comply with how it is being pulled, non-blocking.
 bool MotorUnit::comply() {
@@ -504,49 +255,22 @@ bool MotorUnit::retract() {
         return false;
 
     String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
-    log_info("收带 | " << encAddrLabel.c_str() << " 已拉紧并归零");
+    log_info(encAddrLabel.c_str() << " pulled tight with offset " << getPosition());
     zero();
 
     return true;
 }
 
 // Pulls the belt until we hit a current treshold; returns true when done
-bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight, uint16_t takeUpRampMs, bool confirmTension) {
-    const unsigned long now = millis();
+bool MotorUnit::pull_tight(int currentThreshold) {
     //call at most every 5ms
-    if (now - lastCallToRetract < 4) {
+    if (millis() - lastCallToRetract < 4) {
         return false;
     }
-    lastCallToRetract = now;
+    lastCallToRetract = millis();
 
-    // A latched fault means this belt cannot be tensioned any further.  Holding
-    // the bridge at zero is what keeps a jam from becoming a sustained 100% duty
-    // command, which is what trips the DRV8873 over-current / thermal limit and
-    // then looks like "no current, no motion, full pwm" in the logs.
-    if (tightFault()) {
-        motor.stop();
-        _commandPWM = 0;
-        return false;
-    }
-
-    // Once tight, hold the duty that produced that decision instead of ramping up
-    // from zero again.  Every re-ramp used to add another inward nudge every
-    // ~130 ms for as long as a neighbouring belt was still tightening.
-    if (holdAfterTight && tightOutcome_ == TIGHT_OK) {
-        motor.backward(tightHoldPwm);
-        _commandPWM = -tightHoldPwm;
-        return false;
-    }
-
-    // Bootstrap acquisition starts a fresh ramp on the next call after success.
-    tightOutcome_ = TIGHT_PULLING;
-
-    if (takeUpRampMs) {
-        // Let the spool take up loose wraps before applying full torque.
-        if (retract_speed == 0) takeUpStartedMs = now;
-        const unsigned long elapsed = now - takeUpStartedMs;
-        retract_speed = elapsed >= takeUpRampMs ? 1023 : 1 + elapsed * 1022 / takeUpRampMs;
-    } else if (random(0, 2) == 1) {
+    //Gradually increase the pulling speed
+    if (random(0, 2) == 1) {
         retract_speed = min(retract_speed + 1, 1023);
     }
 
@@ -564,97 +288,26 @@ bool MotorUnit::pull_tight(int currentThreshold, bool holdAfterTight, uint16_t t
         incrementalThresholdHits = 0;
     }
 
-    // Stall guard.  A belt that is genuinely tight still drives the current up to
-    // the configured threshold; a jam sits well below it and a driver that has
-    // already shut down shows no current at all.  Sampled every 100 ms and judged
-    // only after the window closes, so the ADC averaging buffer is settled.
-    const double positionNow = getPosition();
-    if (stallCheckMs == 0 || now - stallCheckMs >= 100) {
-        const uint32_t windowMs = stallCheckMs ? static_cast<uint32_t>(now - stallCheckMs) : 0;
-        const double   movedMm  = stallCheckMs ? std::fabs(positionNow - stallCheckPos) : 0.0;
-        if (retract_speed >= stallMinPwm && windowMs > 0 && movedMm < stallMinMotionMm) {
-            stallMs += windowMs;
-        } else {
-            stallMs = 0;
-        }
-        stallCheckPos = positionNow;
-        stallCheckMs  = now;
-        if (stallMs >= stallWindowMs) {
-            // Near full duty with no travel.  The tension tests above have not
-            // fired, so more duty cannot produce tension: only heat.  A current
-            // already close to the threshold is left alone (it is about to pass),
-            // which also keeps machines whose belts tension below the configured
-            // threshold working exactly as before.
-            const double meanCurrent = getMotorCurrent();
-            if (meanCurrent < 0.8 * currentThreshold) {
-                const bool noDrive = meanCurrent <= 5.0;
-                const int  pwmAtFault = -_commandPWM;
-                tightOutcome_        = noDrive ? TIGHT_NO_DRIVE : TIGHT_STALLED;
-                motor.stop();
-                _commandPWM      = 0;
-                retract_speed    = 0;
-                retract_baseline = 700;
-                log_warn("CALDIAG tight_fault axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
-                         << " reason=" << (noDrive ? "no_drive" : "stall")
-                         << " pwm=" << pwmAtFault << " current_avg=" << meanCurrent
-                         << " current_raw=" << currentMeasurement << " threshold=" << currentThreshold
-                         << " baseline=" << retract_baseline << " frozen_ms=" << static_cast<unsigned>(stallMs)
-                         << " motion_mm=" << movedMm << " pos=" << positionNow
-                         << " note=output_suppressed_until_reset");
-                return false;
-            }
-        }
-    }
-
     if (retract_speed > 15) {  //20 is not the actual speed, it is the amount of time so we don't trigger immediately
-        // Decision unchanged: the incremental test still reports a taut belt on
-        // this machine (observed ~0.7 x threshold), so raising a current floor
-        // here would stop normal retraction from ever completing.
-        const bool absolute = currentMeasurement > currentThreshold;
-        const bool increment = incrementalThresholdHits > 2;
-        bool confirmed = absolute;
-        if (confirmTension) {
-            // Reject a current spike or incremental-only trigger while loose
-            // wraps are being taken up. Require sustained load and a quiet belt.
-            const bool loaded = absolute && getMotorCurrent() > currentThreshold;
-            if (!loaded || tensionConfirmStartedMs == 0
-                || std::fabs(positionNow - tensionConfirmPosition) > stallMinMotionMm) {
-                tensionConfirmStartedMs = loaded ? now : 0;
-                tensionConfirmPosition = positionNow;
-            }
-            confirmed = loaded && now - tensionConfirmStartedMs >= 100;
-        }
-        if (confirmed || (!confirmTension && increment)) {
+        if (currentMeasurement > currentThreshold || incrementalThresholdHits > 2) {
             // Capture the values used by the original decision before stop/reset.
             // Report only after stopping; do not add ADC reads or change the condition.
             const double diagnosticPWM = _commandPWM;
             const float diagnosticBaseline = retract_baseline;
             const int diagnosticHits = incrementalThresholdHits;
-            const bool diagnosticAbsolute = absolute;
-            const bool diagnosticIncrement = increment;
-            const uint16_t holdPwm = retract_speed < tightHoldPwmCap ? retract_speed : tightHoldPwmCap;
+            const bool diagnosticAbsolute = currentMeasurement > currentThreshold;
+            const bool diagnosticIncrement = incrementalThresholdHits > 2;
             //stop motor, reset variables
             stop();
             retract_speed    = 0;
             retract_baseline = 700;
-            tightOutcome_    = TIGHT_OK;
-            tightHoldPwm     = holdAfterTight ? holdPwm : 0;
-            // One INFO line per belt per tensioning attempt: the operator needs the
-            // decision and the held duty without turning on Debug (Debug also emits
-            // CALDIAG trace every 500 ms during calibration).
-            log_info("拉紧成功 | " << Maslow.axis_id_to_label(_encoderAddress).c_str()
-                     << " | 电流 " << currentMeasurement << " / 阈值 " << currentThreshold
-                     << " | 判据 "
-                     << (diagnosticAbsolute ? (diagnosticIncrement ? "绝对+增量" : "绝对电流")
-                                            : "电流增量")
-                     << " | 保持占空比 " << tightHoldPwm << " (上限 " << tightHoldPwmCap << ")");
-            log_debug("CALDIAG tight_success axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
+            log_info("CALDIAG tight_success axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
                      << " reason=" << (diagnosticAbsolute ? (diagnosticIncrement ? "both" : "absolute") : "increment")
                      << " adc=" << currentMeasurement << " threshold=" << currentThreshold
                      << " baseline=" << diagnosticBaseline
                      << " delta=" << (currentMeasurement - diagnosticBaseline)
                      << " delta_threshold=" << incrementalThreshold << " hits=" << diagnosticHits
-                     << " pwm_before_stop=" << diagnosticPWM << " hold_pwm=" << tightHoldPwm << " pos=" << getPosition());
+                     << " pwm_before_stop=" << diagnosticPWM << " pos=" << getPosition());
             return true;
         } else {
             return false;
@@ -707,29 +360,8 @@ double MotorUnit::getCurrent() {
 
 // Stops the motor
 void MotorUnit::stop() {
-    // Anything that stops the machine must also cancel a pending recovery
-    // unload, otherwise a later $X + jog would be silently undriven.
-    unloadUntilMs = 0;
-    rampStartMs   = 0;
-    rampUntilMs   = 0;
-    calibrationHoldSequence = 0;
-    motionPIDSequence = 0;
-    settleHoldSequence = 0;
-    calibrationHold.reset();
-    settleHold.reset();
-    // A new motion must not differentiate against a sample from the last one:
-    // the first sample of a jog would otherwise report a huge velocity and kick
-    // the $MTUNE damping term.
-    motionSampleValid      = false;
-    motionVelocity         = 0.0;
-    motionSetpointVelocity = 0.0;
     motor.stop();
     _commandPWM = 0;
-}
-
-void MotorUnit::driveIn(int pwm) {
-    _commandPWM = -pwm;
-    motor.runAtPWMDirect(-pwm);
 }
 
 // Returns the PWM values set to the motor
@@ -781,7 +413,7 @@ void MotorUnit::fullOut() {
 //Runs the motor at full speed in
 void MotorUnit::fullIn() {
     motor.fullIn();
-    _commandPWM = -1023;  // inward: keep the reported duty consistent with driveIn()
+    _commandPWM = 1023;
 }
 
 // Reset all the axis variables
@@ -792,31 +424,11 @@ void MotorUnit::reset() {
     amtToMove                = 0;
     lastPosition             = getPosition();
     beltSpeedTimer           = millis();
-    // A new tensioning phase (retract, calibration waypoint, release) starts with
-    // a clean latch; the fault only suppresses output until the caller resets.
-    tightOutcome_  = TIGHT_PULLING;
-    tightHoldPwm   = 0;
-    tensionConfirmStartedMs = 0;
-    tensionConfirmPosition = lastPosition;
-    stallCheckMs   = 0;
-    stallCheckPos  = lastPosition;
-    stallMs        = 0;
 }
 
 // Resets PID state to clear any accumulated integral term.
 // Call this after a hard stop to prevent residual I-term motion.
 void MotorUnit::resetPID() {
-    unloadUntilMs = 0;
-    rampStartMs   = 0;
-    rampUntilMs   = 0;
-    calibrationHoldSequence = 0;
-    motionPIDSequence = 0;
-    settleHoldSequence = 0;
-    calibrationHold.reset();
-    settleHold.reset();
-    motionSampleValid      = false;
-    motionVelocity         = 0.0;
-    motionSetpointVelocity = 0.0;
     positionPID.reset();
 }
 

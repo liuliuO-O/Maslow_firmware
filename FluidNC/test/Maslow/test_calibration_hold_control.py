@@ -13,7 +13,7 @@ class CalibrationHoldControlTest(unittest.TestCase):
     def test_bootstrap_travel_profile_damps_moving_reference(self):
         """2026-11-20 wp=9: kp=300/kd=8 saturated at 2.67 mm and limit-cycled."""
         header = (ROOT / 'FluidNC/src/Maslow/CalibrationHoldController.h').read_text(encoding='utf-8-sig')
-        for token in ('p.kp = 80.0;', 'p.kd = 16.0;', 'p.driveLimitPwm = 800.0;'):
+        for token in ('p.kp = 80.0;', 'p.kd = 16.0;', 'p.driveLimitPwm = 700.0;'):
             self.assertIn(token, header)
         self.run_cpp(r"""
 #include "CalibrationHoldController.h"
@@ -36,13 +36,13 @@ double outputAtError(const Profile& profile) {
 int main() {
     assert(bootstrapTravelProfile.movingReference);
     assert(bootstrapTravelProfile.assistLimitPwm == 0.0);
-    assert(bootstrapTravelProfile.driveLimitPwm == 800.0);
+    assert(bootstrapTravelProfile.driveLimitPwm == 700.0);
     assert(bootstrapTravelProfile.kp == 80.0 && bootstrapTravelProfile.kd == 16.0);
     assert(holdProfile.kp == proportionalGain && holdProfile.kd == velocityDamping);
     assert(settleProfile.kp == proportionalGain && settleProfile.kd == velocityDamping);
     // Same 3.5 mm error: the fixed-reference gains pin the drive at the cap,
     // while the travel profile keeps enough headroom to brake instead of
-    // slamming from +800 to -800 on every crossing.
+    // slamming from one travel limit to the other on every crossing.
     const double oldDrive = outputAtError(holdProfile);
     const double travelDrive = outputAtError(bootstrapTravelProfile);
     assert(std::fabs(oldDrive) >= maxDrivePWM - 1.0);

@@ -29,8 +29,6 @@
 #include "FluidPath.h"
 
 #include <cstring>
-#include <cmath>
-#include <cstdlib>
 #include <map>
 #include <filesystem>
 
@@ -669,103 +667,26 @@ static Error xmodem_send(const char* value, WebUI::AuthenticationLevel auth_leve
 }
 
 static Error dump_config(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (!value) {
-        // 直接输出到通道时也要把序列化失败报告给调用方，不能静默返回 Ok
-        try {
-            Configuration::Generator generator(out);
-            config->group(generator);
-        } catch (std::exception& ex) {
-            log_error("Config dump error: " << ex.what());
-            return Error::InvalidStatement;
-        } catch (...) {
-            log_error("Config dump error: unknown exception");
-            return Error::InvalidStatement;
-        }
-        return Error::Ok;
-    }
-
-    // 先写同目录临时文件：序列化过程中出错或被中断时，正式配置保持原样，
-    // 不会留下"报告成功、文件却被截断"的配置。使用同一个默认文件系统解析
-    // 三个路径，保证 rename 发生在同一文件系统内（原子操作）。
-    const std::string tmpName = std::string(value) + ".tmp";
-    const std::string bakName = std::string(value) + ".bak";
-    FluidPath         targetPath(value, "");
-    FluidPath         tmpPath(tmpName.c_str(), "");
-    FluidPath         bakPath(bakName.c_str(), "");
-
-    FileStream* ss = nullptr;
-    try {
+    Channel* ss;
+    if (value) {
         // Use a file on the local file system unless there is an explicit prefix like /sd/
-        ss = new FileStream(tmpName.c_str(), "w", "");
-    } catch (Error err) {
-        log_error("Cannot create temporary config file " << tmpName << " err=" << static_cast<int>(err));
-        std::error_code cleanupEc;
-        stdfs::remove(tmpPath, cleanupEc);
-        return err;
-    }
+        std::error_code ec;
 
-    bool dumpFailed = false;
+        try {
+            //            ss = new FileStream(std::string(value), "", "w");
+            ss = new FileStream(value, "w", "");
+        } catch (Error err) { return err; }
+    } else {
+        ss = &out;
+    }
     try {
         Configuration::Generator generator(*ss);
         config->group(generator);
-    } catch (std::exception& ex) {
-        log_error("Config dump error: " << ex.what());
-        dumpFailed = true;
-    } catch (Error err) {
-        log_error("Config dump error: err=" << static_cast<int>(err));
-        dumpFailed = true;
-    } catch (...) {
-        log_error("Config dump error: unknown exception");
-        dumpFailed = true;
+    } catch (std::exception& ex) { log_info("Config dump error: " << ex.what()); }
+    if (value) {
+        drain_messages();
+        delete ss;
     }
-
-    // 先更新临时文件的文件系统哈希再关闭它，最后执行重命名，
-    // 保证新配置对 WebUI 立即可见；delete 只在这里发生一次。
-    ss->fpath().rehash_fs();
-    drain_messages();
-    delete ss;
-    ss = nullptr;
-
-    std::error_code ec;
-    if (dumpFailed) {
-        stdfs::remove(tmpPath, ec);
-        log_error("Config dump failed; removed " << tmpName << ", original config left untouched");
-        return Error::InvalidStatement;
-    }
-
-    // 保留上一份配置为 .bak（若存在先删除更早的一份），
-    // 使后续原子替换失败时仍能恢复旧配置。
-    stdfs::remove(bakPath, ec);
-    ec.clear();
-    const bool hadTarget = stdfs::exists(targetPath, ec);
-    ec.clear();
-    if (hadTarget) {
-        stdfs::rename(targetPath, bakPath, ec);
-        if (ec) {
-            log_error("Cannot back up " << value << " to " << bakName << ": " << ec.message());
-            std::error_code cleanupEc;
-            stdfs::remove(tmpPath, cleanupEc);
-            return Error::FsFailedCreateFile;
-        }
-    }
-
-    // 临时文件与目标在同一目录，rename 即原子替换。
-    stdfs::rename(tmpPath, targetPath, ec);
-    if (ec) {
-        log_error("Cannot replace " << value << " with " << tmpName << ": " << ec.message());
-        if (hadTarget) {
-            std::error_code restoreEc;
-            stdfs::rename(bakPath, targetPath, restoreEc);
-            if (restoreEc) {
-                log_error("Cannot restore " << value << " from " << bakName << ": " << restoreEc.message());
-            }
-        }
-        std::error_code cleanupEc;
-        stdfs::remove(tmpPath, cleanupEc);
-        return Error::FsFailedCreateFile;
-    }
-
-    targetPath.rehash_fs();
     return Error::Ok;
 }
 
@@ -1103,7 +1024,9 @@ static Error maslow_takeSlack(const char* value, WebUI::AuthenticationLevel auth
     if (Maslow.using_default_config) {
         return Error::ConfigurationInvalid;
     }
-    return Maslow.calibration.requestStateChange(TAKING_SLACK) ? Error::Ok : Error::IdleError;
+    sys.set_state(State::Homing);
+    Maslow.calibration.requestStateChange(TAKING_SLACK);
+    return Error::Ok;
 }
 
 static Error maslow_reset_calibration(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
@@ -1116,7 +1039,7 @@ static Error maslow_reset_calibration(const char* value, WebUI::AuthenticationLe
 }
 
 static Error maslow_estop(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    // eStop must see Cycle/Jog/Homing before it latches Alarm and aborts motion.
+    sys.set_state(State::Alarm);
     Maslow.eStop();
     return Error::Ok;
 }
@@ -1132,156 +1055,6 @@ static Error maslow_set_zStop(const char* value, WebUI::AuthenticationLevel auth
 static Error maslow_get_info(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     Maslow.getInfo();
     Maslow.logLoadZPosDebug();
-    return Error::Ok;
-}
-
-/*
-  2026-11-17 13:35 field report: whole-machine vibration, X drift during a
-  Y-only 100 mm jog, worse on diagonals.  These three commands exist so the
-  mechanism can be identified on the machine instead of guessed from source:
-  $MTRACE shows the waveform, $MTUNE changes one loop quantity at a time, and
-  $MJOG changes the jog feed.  None of them is persisted - a reboot returns to
-  the compiled defaults, so an experiment cannot leak into a later job.
-*/
-
-// Both tuning commands change the loop while it is running, which would be a
-// step change in output.  Refuse unless the machine is idle.
-static bool motionCommandNeedsIdle(const char* name) {
-    if (sys.state() == State::Idle) {
-        return true;
-    }
-    log_error("$" << name << " 只能在 Idle 状态修改（运动中改变环参数会产生输出阶跃）| 当前状态 "
-                   << static_cast<int>(sys.state()));
-    return false;
-}
-
-static void reportMotionTune() {
-    log_info("MTUNE kp=" << motionTune.kp << " kd=" << motionTune.kd << " deadband=" << motionTune.deadbandMm
-                         << " slew=" << motionTune.slewPwmPerSecond << " kff=" << motionTune.kff
-                         << " boost=" << (motionTune.boost ? 1 : 0)
-                         << (motionTune.isDefault() ? " (defaults, behaviour identical to the previous build)"
-                                                    : " (tuned, not persisted)"));
-}
-
-static bool parseDouble(const char* text, double& out) {
-    if (!text || !*text) {
-        return false;
-    }
-    char*       endptr = nullptr;
-    const double parsed = strtod(text, &endptr);
-    if (endptr == text || !endptr || *endptr != '\0' || !std::isfinite(parsed)) {
-        return false;
-    }
-    out = parsed;
-    return true;
-}
-
-static Error maslow_mtune(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (!value || !*value) {
-        reportMotionTune();
-        Maslow.logMotionStats("mtune");
-        return Error::Ok;
-    }
-    if (!motionCommandNeedsIdle("MTUNE")) {
-        return Error::IdleError;
-    }
-
-    // Parsing lives in MotorUnit.h so it can be tested on the host; nothing is
-    // applied unless every field parsed and passed its range check.
-    MotionTune candidate = motionTune;
-    switch (parseMotionTune(value, candidate)) {
-        case MotionTuneParse::Ok:
-            motionTune = candidate;
-            reportMotionTune();
-            log_info("提示：$MTRACE=1 后点动一次，对比改动前后的 err/pwm 波形");
-            return Error::Ok;
-        case MotionTuneParse::KpRange:
-            // kp=0 would keep the axis silent: error present, zero force, no
-            // message - exactly the failure mode the 2026-11-17 session wasted an
-            // hour on.  Refuse it and name the right command for "stop driving".
-            log_error("$MTUNE kp 范围 20~1000（默认 300）；kp<20 会完全不出力，如需停用请用 $ESTOP/$MDI");
-            break;
-        case MotionTuneParse::KdRange:
-            log_error("$MTUNE kd 范围 0~200 PWM/(mm/s)（默认 0）");
-            break;
-        case MotionTuneParse::DeadbandRange:
-            log_error("$MTUNE deadband 范围 0~2 mm（默认 0）");
-            break;
-        case MotionTuneParse::SlewRange:
-            log_error("$MTUNE slew 范围 0~20000 PWM/s，0=不限（默认 0）");
-            break;
-        case MotionTuneParse::KffRange:
-            log_error("$MTUNE kff 范围 0~2000 PWM/(mm/s)（默认 0=关闭）");
-            break;
-        default:
-            log_error("用法 $MTUNE=<kp>,<kd>,<deadband>,<slew>[,<kff>] | $MTUNE=boost,0|1 | $MTUNE=default | $MTUNE");
-            break;
-    }
-    return Error::BadNumberFormat;
-}
-
-static Error maslow_mjog(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (!value || !*value) {
-        log_info("MJOG mm_min=" << Maslow.jogMaxFeed);
-        return Error::Ok;
-    }
-    if (!motionCommandNeedsIdle("MJOG")) {
-        return Error::IdleError;
-    }
-    double requested = 0.0;
-    if (!parseDouble(value, requested)) {
-        log_error("用法 $MJOG=<mm_min>，无参数回显当前值");
-        return Error::BadNumberFormat;
-    }
-    // The config item allows 1..10000; the field sweep stays well inside it so a
-    // typo cannot command a 10 m/min jog into a frame that is not ready for it.
-    if (requested < 100.0 || requested > 4000.0) {
-        log_error("$MJOG 范围 100~4000 mm/min（当前 " << Maslow.jogMaxFeed << "，配置项上限 10000）");
-        return Error::BadNumberFormat;
-    }
-    Maslow.jogMaxFeed = static_cast<float>(requested);
-    log_info("MJOG mm_min=" << Maslow.jogMaxFeed << " (不持久化，重启回配置值 Maslow_Jog_Max_Feed)");
-    return Error::Ok;
-}
-
-/*
-  $MTRACE=<hz> exists because the 10 Hz frame rate aliases the 250 Hz control loop:
-  a 250 Hz dither sampled at 10 Hz looks like a slow 0.1-1 Hz wave, so the operator
-  cannot tell a real slow oscillation from a sampling artefact.  Raising the frame
-  rate (and reading the per-frame rev= counter at any rate) removes that ambiguity.
-  Limits: 5..250 Hz, because the encoder-paced loop itself runs at 250 Hz.
-*/
-static Error maslow_mtrace(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (!value || !*value) {
-        log_info("MTRACE=" << (Maslow.motionTraceEnabled() ? 1 : 0) << " rate=" << Maslow.motionTraceRateHz()
-                           << "Hz frames=" << Maslow.motionTraceFrameCap() << " | 用法 $MTRACE=1|0|<5~250>|max");
-        return Error::Ok;
-    }
-    // Logging only, so this is allowed in any state.
-    if (strcmp(value, "0") == 0) {
-        Maslow.setMotionTrace(false);
-        return Error::Ok;
-    }
-    if (strcmp(value, "1") == 0) {
-        // Historical behaviour, byte-identical to ce082d5: 10 Hz, 200 frames.
-        Maslow.setMotionTrace(true, Maslow_::TRACE_RATE_LEGACY_HZ, Maslow_::TRACE_FRAMES_LEGACY);
-        return Error::Ok;
-    }
-    double requested = 0.0;
-    if (strcmp(value, "max") == 0) {
-        requested = static_cast<double>(Maslow_::TRACE_MAX_RATE_HZ);
-    } else if (!parseDouble(value, requested)) {
-        log_error("用法 $MTRACE=1 开启(10Hz,200帧) / $MTRACE=<5~250> 指定采样率(400帧) / $MTRACE=max / $MTRACE=0 关闭");
-        return Error::BadNumberFormat;
-    }
-    if (requested < static_cast<double>(Maslow_::TRACE_MIN_RATE_HZ)
-        || requested > static_cast<double>(Maslow_::TRACE_MAX_RATE_HZ)) {
-        // Rejected without touching the current setting: a typo must not silently
-        // stop an experiment that is already running.
-        log_error("$MTRACE 采样率范围 5~250 Hz（当前 " << Maslow.motionTraceRateHz() << "Hz，环频上限 250Hz）");
-        return Error::BadNumberFormat;
-    }
-    Maslow.setMotionTrace(true, static_cast<uint16_t>(requested + 0.5), Maslow_::TRACE_FRAMES_DENSE);
     return Error::Ok;
 }
 
@@ -1378,11 +1151,6 @@ void make_user_commands() {
     new UserCommand("SETZSTOP", M + "/setZStop", maslow_set_zStop, anyState);
     new UserCommand("MINFO", M + "/getInfo", maslow_get_info, anyState);
     new UserCommand("GSTATE", M + "/gstate", maslow_get_state, anyState);
-    // Runtime motion diagnostics / tuning (not persisted, Idle-only for the two
-    // that change the loop; see the handlers).
-    new UserCommand("MTUNE", M + "/motionTune", maslow_mtune, anyState);
-    new UserCommand("MJOG", M + "/jogMaxFeed", maslow_mjog, anyState);
-    new UserCommand("MTRACE", M + "/motionTrace", maslow_mtrace, anyState);
 };
 
 // normalize_key puts a key string into canonical form -

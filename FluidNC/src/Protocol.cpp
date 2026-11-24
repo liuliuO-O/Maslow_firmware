@@ -10,8 +10,6 @@
 #include "Protocol.h"
 #include "Event.h"
 
-#include "esp_system.h"  // esp_reset_reason()
-
 #include <atomic>
 #include <freertos/semphr.h>
 
@@ -23,7 +21,6 @@
 #include "MotionControl.h"  // PARKING_MOTION_LINE_NUMBER
 #include "Settings.h"       // settings_execute_startup
 #include "Machine/LimitPin.h"
-#include "StartupLog.h"     // startupLog.isActive(): WebUI 日志通道接管标志
 #include "./Maslow/Maslow.h"
 
 volatile ExecAlarm rtAlarm;  // Global realtime executor bitflag variable for setting various alarms.
@@ -115,9 +112,6 @@ TaskHandle_t outputTask = nullptr;
 
 xQueueHandle message_queue;
 
-// 输出队列满、日志被丢弃的次数（诊断用；不在运行时打印，避免递归阻塞）
-static std::atomic<uint32_t> droppedLogLines { 0 };
-
 struct LogMessage {
     Print* channel;
     void*  line;
@@ -163,19 +157,7 @@ void send_line(Print& channel, const char* line) {
 void send_line(Print& channel, const std::string* line) {
     if (outputTask) {
         LogMessage msg { &channel, (void*)line, true };
-        // 有界重试：输出队列长期满时丢弃本条日志，绝不能无限阻塞调用方
-        // （调用方可能是 Core1 的 Maslow.update()，会导致 5s 硬件 WDT 复位）。
-        bool queued = false;
-        for (int attempt = 0; attempt < 100; ++attempt) {
-            if (xQueueSend(message_queue, &msg, 10)) {
-                queued = true;
-                break;
-            }
-        }
-        if (!queued) {
-            ++droppedLogLines;
-            delete line;  // LogStream 分配的字符串由本函数负责回收
-        }
+        while (!xQueueSend(message_queue, &msg, 10)) {}
     } else {
         channel.println(line->c_str());
         delete line;
@@ -198,13 +180,6 @@ void send_line(Print& channel, const std::string& line) {
         send_line(channel, new std::string(line));
     } else {
         channel.println(line.c_str());
-    }
-}
-
-void try_send_line(Print& channel, std::string* line) {
-    LogMessage msg { &channel, line, true };
-    if (!outputTask || !xQueueSend(message_queue, &msg, 0)) {
-        delete line;
     }
 }
 
@@ -345,50 +320,11 @@ static void check_startup_state() {
 
 const uint32_t heapWarnThreshold = 15000;
 
-// 上次复位原因：启动时读取一次，由一次性任务等 WebUI 日志通道建立后再上报，
-// 保证用户能在页面上看到（早期 ROM/串口日志不会被页面捕获）。
-static esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
-
-static const char* resetReasonName(esp_reset_reason_t reason) {
-    switch (reason) {
-        case ESP_RST_BROWNOUT: return "掉电 Brownout";
-        case ESP_RST_TASK_WDT:
-        case ESP_RST_INT_WDT: return "看门狗 WDT";
-        case ESP_RST_PANIC: return "异常 Panic";
-        case ESP_RST_POWERON: return "上电";
-        case ESP_RST_SW: return "软件复位";
-        case ESP_RST_DEEPSLEEP: return "ESP_RST_DEEPSLEEP";
-        case ESP_RST_EXT: return "ESP_RST_EXT";
-        case ESP_RST_WDT: return "ESP_RST_WDT";
-        case ESP_RST_SDIO: return "ESP_RST_SDIO";
-        default: return "ESP_RST_UNKNOWN";
-    }
-}
-
-static void reportResetReasonTask(void* unused) {
-    vTaskDelay(1800 / portTICK_PERIOD_MS);
-    // 首个 WebSocket 连接会停用并摘除 startupLog；用它确认 WebUI 已接管日志通道。
-    // 最多再等 8 秒，页面未打开时也会打印到 UART 并退出任务，不影响校准时序。
-    for (int i = 0; i < 80 && startupLog.isActive(); ++i) {
-        vTaskDelay(100 / portTICK_PERIOD_MS);
-    }
-    log_info("上次复位原因: " << resetReasonName(bootResetReason)
-             << " (code=" << static_cast<int>(bootResetReason) << ")");
-    vTaskDelete(nullptr);
-}
-
 uint32_t heapLowWater = UINT_MAX;
 void     protocol_main_loop() {
     check_startup_state();
     start_polling();
     start_telemetry();
-
-    static bool resetReasonTaskStarted = false;
-    if (!resetReasonTaskStarted) {
-        resetReasonTaskStarted = true;
-        bootResetReason         = esp_reset_reason();
-        xTaskCreatePinnedToCore(reportResetReasonTask, "rstreason", 4096, nullptr, 1, nullptr, SUPPORT_TASK_CORE);
-    }
 
     // ---------------------------------------------------------------------------------
     // Primary loop! Upon a system abort, this exits back to main() to reset the system.
@@ -889,11 +825,6 @@ void protocol_do_cycle_stop() {
     protocol_disable_steppers();
 
     switch (sys.state()) {
-        case State::ConfigAlarm:
-        case State::Alarm:
-            // A queued cycle-stop can arrive after an emergency abort or even
-            // after the protocol reset. Completion must never clear that alarm.
-            break;
         case State::Hold:
         case State::SafetyDoor:
         case State::Sleep:
@@ -916,6 +847,8 @@ void protocol_do_cycle_stop() {
                 break;
             }
             // Fall through
+        case State::ConfigAlarm:
+        case State::Alarm:
         case State::CheckMode:
         case State::Idle:
         case State::Cycle:

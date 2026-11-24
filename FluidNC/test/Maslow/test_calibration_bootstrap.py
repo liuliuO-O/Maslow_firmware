@@ -70,8 +70,6 @@ HARNESS = r'''
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "CalibrationStabilityWindow.h"
-#include "SavedAnchorRecovery.h"
 using std::max;
 using std::min;
 unsigned long testClock = 100;
@@ -178,7 +176,7 @@ void clearTrace() {
     saveCalls = 0; failingFitCount = -1; failingSave = false;
 }
 bool completed() {
-    return std::find(logLines.begin(), logLines.end(), "校准完成 | 锚点已保存 | Find Anchors complete") != logLines.end();
+    return std::find(logLines.begin(), logLines.end(), "Find Anchors complete") != logLines.end();
 }
 void prepare(Calibration& c) {
     c.currentState = CALIBRATION_IN_PROGRESS;
@@ -297,7 +295,6 @@ class CalibrationBootstrapTest(unittest.TestCase):
             "void Calibration::allocateCalibrationMemory()",
             "void Calibration::deallocateCalibrationMemory()",
             "void Calibration::resetMeasurementState()",
-            "void Calibration::resetHorizontalSampling()",
             "void Calibration::resetCalibrationState()",
         ]
         production = "\n\n".join(extract_function(source, item) for item in signatures)
@@ -315,7 +312,7 @@ class CalibrationBootstrapTest(unittest.TestCase):
         cpp = Path(cls._directory.name) / "calibration_bootstrap.cpp"
         cls.binary = Path(cls._directory.name) / ("calibration_bootstrap.exe" if os.name == "nt" else "calibration_bootstrap")
         cpp.write_text(program, encoding="utf-8")
-        command = compiler_command(root) + ["-std=c++17", "-O0", "-g", "-I", str(root / "FluidNC/src/Maslow"), str(cpp), "-o", str(cls.binary)]
+        command = compiler_command(root) + ["-std=c++17", "-O0", "-g", str(cpp), "-o", str(cls.binary)]
         result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
             raise AssertionError("Production calibration harness did not compile:\n" + result.stdout)

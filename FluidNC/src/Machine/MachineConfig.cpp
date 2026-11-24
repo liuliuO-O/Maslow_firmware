@@ -105,10 +105,8 @@ namespace Machine {
         handler.item(M + "_Acceptable_Calibration_Threshold", Maslow.calibration.acceptableCalibrationThreshold, 0, 1);
         handler.item(M + "_Apply_Tension_Belt_Retraction_Limit", Maslow.calibration.applyTensionBeltRetractionLimitMm, 0.0, 4250.0);
         handler.item(M + "_Apply_Tension_Allow_Limiting", Maslow.calibration.applyTensionAllowLimiting);
-        handler.item(M + "_Apply_Tension_Max_Residual_Mm", Maslow.calibration.applyTensionMaxResidualMm, 0.5, 8.0);
         handler.item(M + "_Extend_Dist", Maslow.calibration.extendDist, 0, 4250);
 
-        handler.item(M + "_Jog_Max_Feed", Maslow.jogMaxFeed, 1.0f, 10000.0f);
         handler.item(M + "_Scale_X", Maslow.scaleX, .8, 1.2);
         handler.item(M + "_Scale_Y", Maslow.scaleY, .8, 1.2);
         handler.item(M + "_debugEnabled", Maslow.debugEnabled);
@@ -226,7 +224,7 @@ namespace Machine {
 
     const std::string dcM4Anchors = M + "_tlX: -27.6\n" + M + "_tlY: 2064.9\n" + M + "_trX: 2924.3\n" + M + "_trY: 2066.5\n" + M +
                                     "_blX: 0\n" + M + "_blY: 0\n" + M + "_brX: 2953.2\n" + M + "_brY: 0\n";
-    const std::string dcM4ZAxis = M + "_tlZ: 35\n" + M + "_trZ: 35\n" + M + "_blZ: 35\n" + M + "_brZ: 35\n";
+    const std::string dcM4ZAxis = M + "_tlZ: 100\n" + M + "_trZ: 56\n" + M + "_blZ: 34\n" + M + "_brZ: 78\n";
 
     const std::string dcM4CurrentThreshold = M + "_Retract_Current_Threshold: 1300\n" + M + "_Acceptable_Calibration_Threshold: 0.5\n";
     const std::string dcM4ApplyTensionLimit =
@@ -251,16 +249,16 @@ namespace Machine {
                                      "  MaslowKinematics:\n"
                                      "    tlX: 0.0\n"
                                      "    tlY: 2000.0\n"
-                                     "    tlZ: 35.0\n"
+                                     "    tlZ: 100.0\n"
                                      "    trX: 3000.0\n"
                                      "    trY: 2000.0\n"
-                                     "    trZ: 35.0\n"
+                                     "    trZ: 100.0\n"
                                      "    blX: 0.0\n"
                                      "    blY: 0.0\n"
-                                     "    blZ: 35.0\n"
+                                     "    blZ: 100.0\n"
                                      "    brX: 3000.0\n"
                                      "    brY: 0.0\n"
-                                     "    brZ: 35.0\n"
+                                     "    brZ: 100.0\n"
                                      "    beltEndExtension: 30.0\n"
                                      "    armLength: 123.4\n"
                                      "    beltToothSpacing: 1.9988\n"

@@ -14,7 +14,6 @@
 #include <cmath>
 #include <algorithm>
 #include "../Maslow/Maslow.h"
-#include "../Maslow/SavedAnchorRecovery.h"
 
 /*
 Default configuration for Maslow CNC:
@@ -23,16 +22,16 @@ kinematics:
   MaslowKinematics:
     tlX: -27.6
     tlY: 2064.9
-    tlZ: 35.0
+    tlZ: 100.0
     trX: 2924.3
     trY: 2066.5
-    trZ: 35.0
+    trZ: 56.0
     blX: 0.0
     blY: 0.0
-    blZ: 35.0
+    blZ: 34.0
     brX: 2953.2
     brY: 0.0
-    brZ: 35.0
+    brZ: 78.0
     beltEndExtension: 30.0
     armLength: 123.4
     beltToothSpacing: 1.9988  # mm between adjacent belt teeth
@@ -119,64 +118,107 @@ namespace Kinematics {
             target[Y_AXIS] = maxY;
         }
 
-        float segmentStart[MAX_N_AXIS] = {};
-        std::copy_n(position, n_axis, segmentStart);
-        const float cartesianDistance = vector_distance(target, position, 3);
-        const bool hasXYMotion = std::hypot(target[X_AXIS] - position[X_AXIS], target[Y_AXIS] - position[Y_AXIS]) >= 0.001f;
-        int segmentCount = 1;
-        if (!_isSegmenting && hasXYMotion && cartesianDistance > _maxSegmentLength) {
-            segmentCount = static_cast<int>(std::min(1000.0f, std::ceil(cartesianDistance / _maxSegmentLength)));
-            if (cartesianDistance > 100.0f && segmentCount > 100) {
-                segmentCount = std::max(segmentCount, static_cast<int>(std::min(1000.0f, cartesianDistance / 2.0f)));
+        // Calculate cartesian distance of the move (X,Y,Z only)
+        float cartesian_distance = vector_distance(target, position, 3);  // Only X,Y,Z for cartesian
+
+        // Check if this is a Z-only move by examining X,Y changes
+        float xy_distance    = sqrt((target[X_AXIS] - position[X_AXIS]) * (target[X_AXIS] - position[X_AXIS]) +
+                                 (target[Y_AXIS] - position[Y_AXIS]) * (target[Y_AXIS] - position[Y_AXIS]));
+        bool  is_z_only_move = (xy_distance < 0.001f);  // Consider moves < 0.001mm as Z-only
+
+        // For long XY moves, segment the path to maintain belt length synchronization
+        // This prevents linear interpolation in motor space from causing belt slack
+        // Only segment if we're not already in a segmentation to prevent recursion
+        // Apply to both feed moves and rapid moves to ensure consistent belt tension
+        if (!_isSegmenting && !is_z_only_move && cartesian_distance > _maxSegmentLength) {
+            // Calculate initial segments using base segment length
+            uint16_t segments = uint16_t(ceilf(cartesian_distance / _maxSegmentLength));
+
+            // For very long moves, ensure we don't exceed segment limit while maintaining reasonable segmentation
+            if (segments > 1000) {
+                // Cap at 1000 segments and adjust segment length accordingly
+                segments = 1000;
+            } else if (cartesian_distance > 100.0f && segments > 100) {
+                // For long moves (>100mm), use finer segmentation to minimize belt slack
+                // but ensure we don't create an excessive number of segments
+                uint16_t desiredSegments = std::min(uint16_t(cartesian_distance / 2.0f), uint16_t(1000));
+                segments                 = std::max(segments, desiredSegments);
+            }
+
+            if (segments > 1 && segments <= 1000) {  // Increased limit for better belt synchronization
+                // Set flag to prevent recursion
+                _isSegmenting = true;
+
+                // Similar to arc segmentation in MotionControl.cpp
+                // Multiply inverse feed_rate to compensate for the fact that this movement is approximated
+                // by a number of discrete segments. The inverse feed_rate should be correct for the sum of
+                // all segments.
+                if (pl_data->motion.inverseTime) {
+                    pl_data->feed_rate *= segments;
+                    pl_data->motion.inverseTime = 0;  // Force as feed absolute mode over segments.
+                }
+
+                // Calculate increments per segment
+                float increment_per_segment[MAX_N_AXIS];
+                for (size_t axis = 0; axis < n_axis && axis < MAX_N_AXIS; axis++) {
+                    increment_per_segment[axis] = (target[axis] - position[axis]) / segments;
+                }
+
+                // Current position for segmentation
+                float segment_position[MAX_N_AXIS];
+                for (size_t axis = 0; axis < n_axis && axis < MAX_N_AXIS; axis++) {
+                    segment_position[axis] = position[axis];
+                }
+
+                float original_feedrate = pl_data->feed_rate;  // Save original for proper distribution
+
+                // Submit each segment except the last one
+                for (uint16_t i = 1; i < segments; i++) {
+                    // Calculate intermediate target position
+                    float intermediate_target[MAX_N_AXIS];
+                    for (size_t axis = 0; axis < n_axis && axis < MAX_N_AXIS; axis++) {
+                        intermediate_target[axis] = position[axis] + (increment_per_segment[axis] * i);
+                    }
+
+                    // Create a copy of plan data for this segment
+                    plan_line_data_t segment_pl_data = *pl_data;
+                    segment_pl_data.feed_rate        = original_feedrate;  // Reset to original before scaling
+
+                    // Submit this segment to the motion controller in cartesian space
+                    // This is similar to how arc segmentation works - use mc_linear()
+                    // which will call cartesian_to_motors() for proper kinematics transformation
+                    if (!mc_linear(intermediate_target, &segment_pl_data, segment_position)) {
+                        return false;  // If any segment fails, fail the whole move
+                    }
+
+                    // Update segment position for next iteration
+                    for (size_t axis = 0; axis < n_axis && axis < MAX_N_AXIS; axis++) {
+                        segment_position[axis] = intermediate_target[axis];
+                    }
+                }
+
+                // Fall through to handle the final segment to the target position
+                // Update position to be the last segment position for final segment calculation
+                for (size_t axis = 0; axis < n_axis && axis < MAX_N_AXIS; axis++) {
+                    position[axis] = segment_position[axis];
+                }
+
+                // Reset feed rate for final segment
+                pl_data->feed_rate = original_feedrate;
+
+                // Clear the segmentation flag
+                _isSegmenting = false;
             }
         }
 
-        plan_line_data_t motorPlan = *pl_data;
-        if (!_isSegmenting && hasXYMotion && motorPlan.is_jog && !motorPlan.motion.rapidMotion &&
-            !motorPlan.motion.inverseTime && Maslow.calibration.currentState == READY_TO_CUT) {
-            motorPlan.feed_rate = std::min(motorPlan.feed_rate, Maslow.jogMaxFeed);
-            log_info("Maslow XY jog profile=jog-fit-r1 requested_mm_min=" << pl_data->feed_rate
-                     << " effective_mm_min=" << motorPlan.feed_rate
-                     << " start_xy=" << position[X_AXIS] << ',' << position[Y_AXIS]
-                     << " target_xy=" << target[X_AXIS] << ',' << target[Y_AXIS]
-                     << " distance_mm=" << cartesianDistance);
-        }
-        if (motorPlan.motion.inverseTime) {
-            // The planner converts inverse time into a speed for each motor block.
-            motorPlan.feed_rate *= segmentCount;
-        }
-
-        if (segmentCount > 1) {
-            _isSegmenting = true;
-            for (int segment = 1; segment < segmentCount; ++segment) {
-                const float fraction = static_cast<float>(segment) / segmentCount;
-                float intermediate[MAX_N_AXIS] = {};
-                for (size_t axis = 0; axis < n_axis; ++axis) {
-                    intermediate[axis] = position[axis] + (target[axis] - position[axis]) * fraction;
-                }
-
-                if (!mc_linear(intermediate, &motorPlan, segmentStart)) {
-                    _isSegmenting = false;
-                    return false;
-                }
-                std::copy_n(intermediate, n_axis, segmentStart);
-            }
-            _isSegmenting = false;
-        }
-
+        // Handle the final segment (or the entire move if no segmentation was needed)
         float motors[MAX_N_AXIS] = {};
         transform_cartesian_to_motors(motors, target);
-        const float segmentDistance = vector_distance(target, segmentStart, 3);
-        if (!motorPlan.motion.rapidMotion && !motorPlan.motion.inverseTime && segmentDistance > 0.0f) {
-            float startMotors[MAX_N_AXIS] = {};
-            transform_cartesian_to_motors(startMotors, segmentStart);
-            const float motorDistance = vector_distance(motors, startMotors, n_axis);
-            // Give the Cartesian segment and its motor block the same nominal duration.
-            if (motorDistance > 0.0f) {
-                motorPlan.feed_rate *= motorDistance / segmentDistance;
-            }
-        }
-        return mc_move_motors(motors, &motorPlan);
+
+        // Feedrate scaling removed: feedrate now stays in XY coordinates
+        // The machine will move at the set feedrate in XY coordinates rather than scaling to belt space
+
+        return mc_move_motors(motors, pl_data);
     }
 
     void MaslowKinematics::motors_to_cartesian(float* cartesian, float* motors, int n_axis) {
@@ -192,30 +234,35 @@ namespace Kinematics {
         motors[5] = X axis = (not used)
         */
 
-        const float z = motors[4];
-        cartesian[Z_AXIS] = z;
-        const float effectiveZ = _fixedZ ? 0.0f : z;
-        const float tlZ = effectiveZ + anchor_location[_TL][Coord_Z] + _spoilboardThickness + _workThickness;
-        const float trZ = effectiveZ + anchor_location[_TR][Coord_Z] + _spoilboardThickness + _workThickness;
-        const float tlDistance = measurementToXYPlane(motors[_TL], std::fabs(tlZ));
-        const float trDistance = measurementToXYPlane(motors[_TR], std::fabs(trZ));
+        // The Z coordinate is straightforward - it's just the Z motor position
+        cartesian[Z_AXIS] = motors[4];  // Z from Z axis (index 4 in ABCDZX)
 
-        float x = 0, y = 0;
-        const bool haveSeed = computeXYfromBeltLengths(tlDistance, trDistance, x, y)
-            && std::isfinite(x) && std::isfinite(y);
-        cartesian[X_AXIS] = haveSeed ? x / Maslow.scaleX : 0;
-        cartesian[Y_AXIS] = haveSeed ? y / Maslow.scaleY : 0;
-        if (Maslow.calibration.currentState == READY_TO_CUT) {
-            const double lengths[ARM_COUNT] = { motors[0], motors[1], motors[2], motors[3] };
-            const auto predict = [this, z](int arm, double px, double py) {
-                return compute(arm, px * Maslow.scaleX, py * Maslow.scaleY, z);
-            };
-            const auto fit = MaslowSavedAnchorRecovery::fitPosition(lengths, predict, []() {},
-                cartesian[X_AXIS], cartesian[Y_AXIS]);
-            if (fit.converged) {
-                cartesian[X_AXIS] = fit.x;
-                cartesian[Y_AXIS] = fit.y;
-            }
+        // For X,Y coordinates, we use the TL and TR belt lengths to solve the forward kinematics
+        // We need to convert the raw belt lengths to XY plane distances first
+        float tlBeltLength = motors[0];  // Top Left belt length (A axis)
+        float trBeltLength = motors[1];  // Top Right belt length (B axis)
+
+        // Calculate complete z-components including spoilboard and work thickness
+        // This must match the z-component calculation used in forward kinematics
+        float z        = motors[4];
+        float tlTotalZ = 0.0f - (z + anchor_location[_TL][Coord_Z] + _spoilboardThickness + _workThickness);
+        float trTotalZ = 0.0f - (z + anchor_location[_TR][Coord_Z] + _spoilboardThickness + _workThickness);
+
+        // Convert angled belt measurements to XY plane distances using complete z-components
+        float tlXYDistance = measurementToXYPlane(tlBeltLength, fabs(tlTotalZ));
+        float trXYDistance = measurementToXYPlane(trBeltLength, fabs(trTotalZ));
+
+        // Solve for X,Y position using intersection of circles
+        float x, y;
+        if (computeXYfromBeltLengths(tlXYDistance, trXYDistance, x, y) && !std::isnan(x) && !std::isnan(y)) {
+            // Apply inverse scale factors to convert from scaled motor space back to cartesian space
+            cartesian[X_AXIS] = x / Maslow.scaleX;
+            cartesian[Y_AXIS] = y / Maslow.scaleY;
+        } else {
+            // If we can't solve the kinematics, fall back to (0,0)
+            // This can happen if belt lengths are inconsistent or zero
+            cartesian[X_AXIS] = 0.0f;
+            cartesian[Y_AXIS] = 0.0f;
         }
 
         // Only virtual XYZ are used. Initialize the remaining configured
@@ -243,9 +290,10 @@ namespace Kinematics {
         // This allows the Z-axis to move independently when belts are not calibrated
         if (Maslow.calibration.currentState == READY_TO_CUT) {
             // Compute belt lengths for each corner and assign to correct axis
-            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                motors[arm] = compute(arm, x, y, z);
-            }
+            motors[0] = computeTL(x, y, z);  // Top Left -> A axis
+            motors[1] = computeTR(x, y, z);  // Top Right -> B axis
+            motors[2] = computeBL(x, y, z);  // Bottom Left -> C axis
+            motors[3] = computeBR(x, y, z);  // Bottom Right -> D axis
         } else {
             // When belts are not ready, keep them at their current positions
             // This prevents the motion planner from synchronizing Z-axis with large belt movements
@@ -270,20 +318,24 @@ namespace Kinematics {
         }
     }
 
-    // Keep the pose fit's trial coordinates and objective in double precision.
-    double MaslowKinematics::compute(int arm, double x, double y, double z) const {
+    // Belt length calculation functions - moved from Maslow.cpp
+    float MaslowKinematics::compute(int arm, float x, float y, float z) {
         // Move from lower left corner coordinates to centered coordinates
         x       = x + _centerX;
         y       = y + _centerY;
-        const double a = anchor_location[arm][Coord_X] - x;  // X dist from corner to router center
-        const double b = anchor_location[arm][Coord_Y] - y;  // Y dist from corner to router center
+        float a = anchor_location[arm][Coord_X] - x;  // X dist from corner to router center
+        float b = anchor_location[arm][Coord_Y] - y;  // Y dist from corner to router center
         // When fixedZ is true, don't use current Z position - only use fixed anchor Z values
-        const double effectiveZ = _fixedZ ? 0.0 : z;
-        const double c          = 0.0f - (effectiveZ + anchor_location[arm][Coord_Z] + _spoilboardThickness +
+        float effectiveZ = _fixedZ ? 0.0f : z;
+        float c          = 0.0f - (effectiveZ + anchor_location[arm][Coord_Z] + _spoilboardThickness +
                           _workThickness);  // Z dist from corner to router center (includes material thickness)
 
-        const double xyBeltLength = std::sqrt(a * a + b * b) - (static_cast<double>(_beltEndExtension) + _armLength);
-        return std::sqrt(xyBeltLength * xyBeltLength + c * c);
+        float XYlength = sqrt(a * a + b * b);  // Get the distance in the XY plane from the corner to the router center
+        float XYBeltLength =
+            XYlength - (_beltEndExtension + _armLength);           // Subtract the belt end extension and arm length to get the belt length
+        float length = sqrt(XYBeltLength * XYBeltLength + c * c);  // Get the angled belt length
+
+        return length;
     }
 
     bool MaslowKinematics::canHome(AxisMask axisMask) {

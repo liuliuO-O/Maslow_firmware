@@ -52,7 +52,7 @@ namespace Kinematics {
         ~MaslowKinematics();
 
         // Public access to compute functions for calibration system
-        double compute(int arm, double x, double y, double z) const;
+        float compute(int arm, float x, float y, float z);
         // Deprecated: Use compute(arm, x, y, z) instead
         float computeTL(float x, float y, float z) { return compute(_TL, x, y, z); }
         float computeTR(float x, float y, float z) { return compute(_TR, x, y, z); }
@@ -98,10 +98,10 @@ namespace Kinematics {
         // Anchor point coordinates (in mm) - [ARM_COUNT][Coord_COUNT]
         // Access as: anchor_location[arm][coord] where arm is _TL/_TR/_BL/_BR and coord is Coord_X/Coord_Y/Coord_Z
         float anchor_location[ARM_COUNT][Coord_COUNT] = {
-            { -27.6f, 2064.9f, 35.0f },   // _TL: Top Left (X, Y, Z)
-            { 2924.3f, 2066.5f, 35.0f },  // _TR: Top Right (X, Y, Z)
-            { 0.0f, 0.0f, 35.0f },        // _BL: Bottom Left (X, Y, Z)
-            { 2953.2f, 0.0f, 35.0f }      // _BR: Bottom Right (X, Y, Z)
+            { -27.6f, 2064.9f, 100.0f },  // _TL: Top Left (X, Y, Z)
+            { 2924.3f, 2066.5f, 56.0f },  // _TR: Top Right (X, Y, Z)
+            { 0.0f, 0.0f, 34.0f },        // _BL: Bottom Left (X, Y, Z)
+            { 2953.2f, 0.0f, 78.0f }      // _BR: Bottom Right (X, Y, Z)
         };
 
         // Belt and arm parameters (in mm)

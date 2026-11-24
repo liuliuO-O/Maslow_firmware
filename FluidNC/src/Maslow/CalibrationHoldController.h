@@ -83,7 +83,7 @@ struct Profile {
     bool     releaseOnMotion   = false;
     bool     movingReference   = false;  // Keep filter and slew history across trajectory samples.
     // Loop gains are per-profile: the fixed-reference 300 PWM/mm setting
-    // saturates the 800 PWM cap at only 2.67 mm of error, which on the moving
+    // saturated the old 800 PWM cap at only 2.67 mm of error, which on the moving
     // bootstrap trajectory produced a +/-800 PWM bang-bang limit cycle.  Other
     // profiles keep the historical gains through these defaults.
     double   kp                = proportionalGain;
@@ -94,10 +94,14 @@ struct Profile {
 constexpr Profile bootstrapSampleProfile{0.0, 600.0};
 constexpr Profile bootstrapTravelProfile = [] {
     Profile p = bootstrapSampleProfile;
-    p.driveLimitPwm = 800.0;
+    // The 2026-11-23 point-7 run held 800 PWM for 21 trace samples and ended at
+    // 1137 ADC while the transfer was already within the loose calibration
+    // tolerance.  Bound travel effort below the preload hold cap; sampling still
+    // uses its separate full-tension profile.
+    p.driveLimitPwm = 700.0;
     p.movingReference = true;
     // 2026-11-20 wp=9 field log: with kp=300 an error of only 2.67 mm saturates
-    // the 800 PWM cap, and the measured belt oscillated +/-20..30 mm with a
+    // the old 800 PWM cap, and the measured belt oscillated +/-20..30 mm with a
     // period near one second while the planner target was frozen by the pace
     // gate.  Halve-and-then-some the stiffness and double the measured-speed
     // damping for moving-reference travel only.  Fixed-reference hold, settle
