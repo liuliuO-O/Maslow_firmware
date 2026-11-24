@@ -83,6 +83,13 @@ void DCMotor::halfIn() {
  *  @param speed The speed the motor should spin (-1023 to 1023)
  */
 void DCMotor::runAtPWM(long signed_speed) {
+    // Zero effort means zero drive. The historical map() below turned 0 into
+    // motorStartsToMovePWM (75), which kept the bridge energized at rest.
+    if (signed_speed == 0) {
+        ledcWrite(_channel1, 0);
+        ledcWrite(_channel2, 0);
+        return;
+    }
     //Motor driver accepts -maxPWMvalue to maxPWMvalue but doesn't begin moving until motorStartsToMovePWM so we scale
 
     int  motorStartsToMovePWM = 75;

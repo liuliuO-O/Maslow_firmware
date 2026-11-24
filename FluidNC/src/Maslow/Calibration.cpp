@@ -1,4 +1,5 @@
 #include "Calibration.h"
+#include "CalibrationSampleWindow.h"
 #include "Maslow.h"
 #include "../Kinematics/MaslowKinematics.h"
 #include "../Serial.h"
@@ -1985,14 +1986,17 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
                         log_info(Maslow.axis_id_to_label(i).c_str() << " " << measurements[j][i]);
                     }
                 }
-                //reset the run counter to run the measurements again
-                if (++criticalCounter >= 10) {
-                    log_error("Find Anchors stopped: 10 sample batches exceeded repeatability limit " << repeatabilityLimit << "mm");
+                // Replace only the oldest four-belt snapshot. One new acquisition
+                // then re-checks the rolling window instead of restarting all six.
+                if (++criticalCounter >= 55) {
+                    log_error("Find Anchors stopped: 55 rolling replacements exceeded repeatability limit " << repeatabilityLimit << "mm");
                     resetCalibrationState();
                     criticalCounter = 0;
                     requestStateChange(EXTENDEDOUT);
                     return false;
                 }
+                MaslowCalibrationSamples::slide(measurements);
+                run = 5;  // The next acquisition writes sample[3] and checks the new window.
                 return false;
             }
 
