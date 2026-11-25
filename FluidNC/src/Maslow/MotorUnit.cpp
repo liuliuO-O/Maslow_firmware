@@ -360,6 +360,56 @@ bool MotorUnit::recomputeReadyPID() {
 }
 
 //------------------------------------------------------
+//------------------------------------------------------ Fixed-reference hold / settle
+//------------------------------------------------------
+// These two loops belong to ReadyHoldController (READY_TO_CUT idle hold and
+// post-jog settle).  They drive through runAtPWMDirect() but use their own
+// controller instances, so Calibration.cpp's positionPID and the Ready motion
+// loop are untouched.  Encoder-paced de-duplication keeps the 250 Hz scheduler
+// from advancing either controller twice on one encoder sample.
+
+bool MotorUnit::recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile) {
+    const unsigned long nowMs = millis();
+    if (!hasFreshEncoderPosition(nowMs)) {
+        stop();
+        return false;
+    }
+    if (calibrationHold.active() && calibrationHoldSequence == encoderDiagnosticLastTime) return true;
+
+    if (!calibrationHold.update(static_cast<uint32_t>(nowMs), getPosition(), setpoint, profile)) {
+        stop();
+        return false;
+    }
+    calibrationHoldSequence = encoderDiagnosticLastTime;
+    _commandPWM             = std::lround(calibrationHold.output());
+    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
+    return true;
+}
+
+// Settle the belts to the final planned lengths with breakaway assist and the
+// full bridge range.  A fresh controller per attempt is required because a
+// repeated jog can land on the same targets as the previous attempt.
+bool MotorUnit::recomputeSettlePID() {
+    const unsigned long nowMs     = millis();
+    const double        position  = getPosition();
+    if (!hasFreshEncoderPosition(nowMs) || !std::isfinite(position) || !std::isfinite(setpoint)) {
+        stop();
+        return false;
+    }
+    if (settleHold.active() && settleHoldSequence == encoderDiagnosticLastTime) return true;
+
+    if (!settleHold.update(static_cast<uint32_t>(nowMs), position, setpoint,
+                           MaslowCalibrationHold::settleProfile)) {
+        stop();
+        return false;
+    }
+    settleHoldSequence = encoderDiagnosticLastTime;
+    _commandPWM        = std::lround(settleHold.output());
+    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
+    return true;
+}
+
+//------------------------------------------------------
 //------------------------------------------------------ Homing/calibration functions
 //------------------------------------------------------
 

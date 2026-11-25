@@ -8,6 +8,7 @@
 #include "Arduino.h"
 #include "Wire.h"
 #include "AS5600.h"
+#include "CalibrationHoldController.h"
 #include "MiniPID.h"  //https://github.com/tekdemo/MiniPID
 #include "DCMotor.h"
 #include "memory"
@@ -58,6 +59,14 @@ public:
     bool hasFreshEncoderPosition(unsigned long now) const {
         return encoderDiagnosticInitialized && (now - encoderDiagnosticLastTime) <= 100;
     }
+    // Independent READY_TO_CUT hold/settle loops. They use their own
+    // controllers and are never entered from the calibration path.
+    void     resetCalibrationHold() { calibrationHoldSequence = 0; calibrationHold.reset(); }
+    bool     recomputeCalibrationHold(const MaslowCalibrationHold::Profile& profile = MaslowCalibrationHold::holdProfile);
+    bool     recomputeSettlePID();
+    void     resetSettleHold() { settleHoldSequence = 0; settleHold.reset(); }
+    double   getCalibrationHoldVelocity() const { return calibrationHold.velocity(); }
+    double   getCalibrationHoldAssist() const { return calibrationHold.assistOutput(); }
     double   recomputePID();
     // --- READY_TO_CUT-only motion loop (restored 11/18 breakaway + recovery) ---
     bool     recomputeReadyPID();
@@ -84,6 +93,14 @@ public:
     bool   onTarget(double precision);
 
 private:
+    // Fixed-reference hold and post-jog settle controllers. Separate from
+    // positionPID/readyPositionPID so neither calibration nor Ready motion is
+    // perturbed by the idle hold.
+    MaslowCalibrationHold::Controller calibrationHold;
+    MaslowCalibrationHold::Controller settleHold;
+    uint32_t calibrationHoldSequence = 0;
+    uint32_t settleHoldSequence = 0;
+
     uint32_t encoderReadFailures = 0;  // Cumulative since boot, including mux selection failures.
     bool     encoderDiagnosticInitialized = false;
     int32_t  encoderDiagnosticLastCounts = 0;
