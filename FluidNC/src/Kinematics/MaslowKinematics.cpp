@@ -14,7 +14,6 @@
 #include <cmath>
 #include <algorithm>
 #include "../Maslow/Maslow.h"
-#include "../Maslow/SavedAnchorRecovery.h"
 
 /*
 Default configuration for Maslow CNC:
@@ -127,17 +126,6 @@ namespace Kinematics {
                                  (target[Y_AXIS] - position[Y_AXIS]) * (target[Y_AXIS] - position[Y_AXIS]));
         bool  is_z_only_move = (xy_distance < 0.001f);  // Consider moves < 0.001mm as Z-only
 
-        plan_line_data_t readyJogPlan;
-        if (!_isSegmenting && !is_z_only_move && pl_data->is_jog && !pl_data->motion.rapidMotion &&
-            !pl_data->motion.inverseTime && Maslow.calibration.currentState == READY_TO_CUT) {
-            readyJogPlan = *pl_data;
-            readyJogPlan.feed_rate = std::min(readyJogPlan.feed_rate, Maslow.jogMaxFeed);
-            log_info("Maslow XY jog profile=jog-fit-r1 requested_mm_min=" << pl_data->feed_rate
-                     << " effective_mm_min=" << readyJogPlan.feed_rate
-                     << " distance_mm=" << cartesian_distance);
-            pl_data = &readyJogPlan;
-        }
-
         // For long XY moves, segment the path to maintain belt length synchronization
         // This prevents linear interpolation in motor space from causing belt slack
         // Only segment if we're not already in a segmentation to prevent recursion
@@ -227,19 +215,10 @@ namespace Kinematics {
         float motors[MAX_N_AXIS] = {};
         transform_cartesian_to_motors(motors, target);
 
-        plan_line_data_t motorPlan = *pl_data;
-        const float segmentDistance = vector_distance(target, position, 3);
-        if (Maslow.calibration.currentState == READY_TO_CUT && !motorPlan.motion.rapidMotion &&
-            !motorPlan.motion.inverseTime && segmentDistance > 0.0f) {
-            float startMotors[MAX_N_AXIS] = {};
-            transform_cartesian_to_motors(startMotors, position);
-            const float motorDistance = vector_distance(motors, startMotors, n_axis);
-            if (motorDistance > 0.0f) {
-                motorPlan.feed_rate *= motorDistance / segmentDistance;
-            }
-        }
+        // Feedrate scaling removed: feedrate now stays in XY coordinates
+        // The machine will move at the set feedrate in XY coordinates rather than scaling to belt space
 
-        return mc_move_motors(motors, &motorPlan);
+        return mc_move_motors(motors, pl_data);
     }
 
     void MaslowKinematics::motors_to_cartesian(float* cartesian, float* motors, int n_axis) {
@@ -284,20 +263,6 @@ namespace Kinematics {
             // This can happen if belt lengths are inconsistent or zero
             cartesian[X_AXIS] = 0.0f;
             cartesian[Y_AXIS] = 0.0f;
-        }
-
-        if (Maslow.calibration.currentState == READY_TO_CUT) {
-            const double lengths[ARM_COUNT] = { motors[_TL], motors[_TR], motors[_BL], motors[_BR] };
-            const auto predict = [this, z](int arm, double px, double py) {
-                return static_cast<double>(compute(arm, static_cast<float>(px * Maslow.scaleX),
-                                                    static_cast<float>(py * Maslow.scaleY), z));
-            };
-            const auto fit = MaslowSavedAnchorRecovery::fitPosition(
-                lengths, predict, []() {}, cartesian[X_AXIS], cartesian[Y_AXIS]);
-            if (fit.converged) {
-                cartesian[X_AXIS] = fit.x;
-                cartesian[Y_AXIS] = fit.y;
-            }
         }
 
         // Only virtual XYZ are used. Initialize the remaining configured

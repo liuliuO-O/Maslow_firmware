@@ -195,26 +195,12 @@ void Maslow_::update() {
         digitalWrite(ETHERNETLEDPIN, HIGH);
     }
 
-    // Polled arm/disarm for the independent READY hold. Runs before the
-    // jog->Idle handoff so a settle can be started on the same transition.
-    readyHold.tick();
-
     //Save the z-axis position if the prevous state was jog or cycle and the current state is idle
     if ((prevState == State::Jog || prevState == State::Cycle) && sys.state() == State::Idle) {
         saveZPos();
-        // Finish the final planned belt lengths before idle hold takes over.
-        // A successful settle saves the belt positions itself; a rejected
-        // settle keeps the original baseline behaviour.
-        bool settling = readyHold.beginSettling();
-        if (settling) {
-            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                axis[arm].setTarget(steps_to_mpos(get_axis_motor_steps(arm), arm));
-            }
-        }
-        // Only save belt positions when in RETRACTED or EXTENDEDOUT state
-        // (belts are tight and valid) and no READY settle is in progress.
+        // Only save belt positions when in READY_TO_CUT, RETRACTED, or EXTENDEDOUT state (belts are tight and valid)
         int currentMaslowState = calibration.getCurrentState();
-        if (!settling && (currentMaslowState == RETRACTED || currentMaslowState == EXTENDEDOUT)) {
+        if (currentMaslowState == READY_TO_CUT || currentMaslowState == RETRACTED || currentMaslowState == EXTENDEDOUT) {
             saveBeltPositions();
         }
     }
@@ -282,6 +268,7 @@ void Maslow_::update() {
             beltLength[_BR] = steps_to_mpos(get_axis_motor_steps(3), 3);  // BR from D axis (axis 3)
             float zPosition = steps_to_mpos(get_axis_motor_steps(4), 4);  // Z from Z axis (axis 4)
 
+            // Set individual belt targets using the computed positions
             for (int arm = _TL; arm < ARM_COUNT; arm++) {
                 axis[arm].setTarget(beltLength[arm]);
             }
@@ -305,9 +292,11 @@ void Maslow_::update() {
 
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
             if (calibration.currentState == READY_TO_CUT) {
-                // READY 编码器新鲜度守卫已撤除：ready 位置环自带堵转卸载/复电恢复，
-                // 单帧 I2C 迟到不能判定为致命故障（ Cycle 的 15mm 判据仍保留在 safety_control()）。
                 Maslow.recomputePID();
+
+                // Read-only tracking log. Prints actual/target/PWM/current for all
+                // four belts so the next step of READY work can be based on data
+                // instead of guesses. It changes no control behaviour.
                 const State motionState = sys.state();
                 if (motionState == State::Jog || motionState == State::Cycle) {
                     static unsigned long lastReadyTrackLog = 0;
@@ -332,9 +321,7 @@ void Maslow_::update() {
         } else {  //This is confusing to understand. This is an else if so this is only run if we are not in jog, cycle, or homing
             // Clear any motor override flags to ensure motors stop
             calibration.clearMotorOverrides();
-            // READY_TO_CUT idle hold owns the belts while it is armed; every
-            // other state keeps the original unconditional stop.
-            if (!readyHold.maintain()) Maslow.stopMotors();
+            Maslow.stopMotors();
         }
 
         //If we are in any state other than idle or alarm turn the cooling fan on
@@ -454,21 +441,10 @@ double Maslow_::getTargetZ() {
 
 //updates motor powers for all axis, based on targets set by setTargets()
 void Maslow_::recomputePID() {
-    // READY_TO_CUT uses the dedicated breakaway/recovery loop restored from the
-    // proven 11/18 build. Calibration.cpp calls MotorUnit::recomputePID()
-    // directly, so calibration behaviour is completely unaffected by this
-    // dispatch.
-    if (calibration.currentState == READY_TO_CUT) {
-        axis[_BL].recomputeReadyPID();
-        axis[_BR].recomputeReadyPID();
-        axis[_TR].recomputeReadyPID();
-        axis[_TL].recomputeReadyPID();
-    } else {
-        axis[_BL].recomputePID();
-        axis[_BR].recomputePID();
-        axis[_TR].recomputePID();
-        axis[_TL].recomputePID();
-    }
+    axis[_BL].recomputePID();
+    axis[_BR].recomputePID();
+    axis[_TR].recomputePID();
+    axis[_TL].recomputePID();
 
     digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
 
@@ -476,17 +452,6 @@ void Maslow_::recomputePID() {
         1) {  //The servo drives have a fault pin that goes high when there is a fault (ie one over heats). We should probably call panic here. Also this should probably be read in the main loop
         log_info("Servo fault!");
     }
-}
-
-// Drive all four belts with the breakaway-assist settle profile. Used only by
-// ReadyHoldController while settling after a jog/cycle; real motion still uses
-// recomputePID() and calibration still calls MotorUnit::recomputePID() directly.
-bool Maslow_::recomputeSavedAnchorSettle() {
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        if (!axis[arm].recomputeSettlePID()) return false;
-    }
-    digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
-    return true;
 }
 
 //------------
@@ -1126,10 +1091,8 @@ void Maslow_::print_motor_currents() {
     unsigned long        currentTime       = millis();
 
     if (currentTime - lastExecutionTime >= 1000) {
-        const char* phase = readyHold.isSettling() ? "settling" : readyHold.isArmed() ? "ready_hold" : "idle";
         log_info("TLC: " << axis[_TL].getMotorCurrent() << " TRC: " << axis[_TR].getMotorCurrent()
-                         << " BLC: " << axis[_BL].getMotorCurrent() << " BRC: " << axis[_BR].getMotorCurrent()
-                         << " phase=" << phase);
+                         << " BLC: " << axis[_BL].getMotorCurrent() << " BRC: " << axis[_BR].getMotorCurrent());
         lastExecutionTime = currentTime;
     }
 }
@@ -1162,9 +1125,6 @@ void Maslow_::stop() {
 
 // Stop all the motors
 void Maslow_::stopMotors() {
-    // Any explicit stop also ends the independent READY hold. cancel() is
-    // idempotent and never touches calibration state or NVS.
-    readyHold.cancel();
     axis[_BL].stop();
     axis[_BR].stop();
     axis[_TR].stop();
@@ -1352,8 +1312,6 @@ void Maslow_::safety_control() {
         }
 
         //If the motor has a position error greater than 15mm and we are running a file or jogging
-        // 回到 Cycle-only 判据：READY Jog 的可恢复静摩擦卡滞由 ready 位置环的
-        // 卸载/斜坡复电负责，不再在这里累计并触发 eStop。
         previousPositionError[i] = axis[i].getPositionError();
         if ((abs(axis[i].getPositionError()) > 15) && (sys.state() == State::Cycle)) {
             positionErrorCounter[i]++;

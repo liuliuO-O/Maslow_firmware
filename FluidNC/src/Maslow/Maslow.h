@@ -7,7 +7,6 @@
 #include "MaslowEnums.h"
 #include "MotorUnit.h"
 #include "Calibration.h"
-#include "ReadyHoldController.h"
 #include "../System.h"  // sys.*
 #include "../Planner.h"
 #include <nvs.h>
@@ -94,10 +93,6 @@ public:
     double getTargetY();
     double getTargetZ();
     void   recomputePID();
-    /** Drives the four belts with the breakaway-assist settle profile after a
-     *  jog/cycle. Real motion keeps using recomputePID(); calibration is not
-     *  involved in either path. */
-    bool   recomputeSavedAnchorSettle();
 
     //Save and load z-axis position, set z-stop
     void saveZPos();
@@ -142,10 +137,6 @@ public:
 
     Calibration calibration;
 
-    // Independent READY_TO_CUT settle / idle hold. Never writes calibration
-    // state, NVS, homing flags or slack flags.
-    ReadyHoldController readyHold;
-
     void getInfo();
     bool telemetry_enabled = false;
     // TODO: probably need to use this for all fields in telemetry, but we'll try without first
@@ -184,9 +175,6 @@ public:
     float workAreaY             = 1220.0;
     float workAreaCenterOffsetX = 0.0;
     float workAreaCenterOffsetY = 0.0;
-
-    // Ready XY manual-jog limit used by the proven 2026-11-18 motion path.
-    float jogMaxFeed = 800.0f;
 
     // Park position (machine coordinates, Z moved first)
     float parkZ = 2.0;

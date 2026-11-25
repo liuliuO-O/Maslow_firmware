@@ -33,9 +33,6 @@ public:
     void   halfIn();
     void   runAtSpeed(uint8_t direction, uint16_t speed);
     void   runAtPWM(long signed_speed);
-    // Ready-only path: equal-high bridge outputs apply dynamic braking at zero
-    // duty instead of the legacy minimum-speed map. Never used by calibration.
-    void   runAtPWMDirect(long signed_speed);
     void   stop();
     void   highZ();
     double readCurrent();
