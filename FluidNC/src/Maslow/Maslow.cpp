@@ -195,18 +195,12 @@ void Maslow_::update() {
         digitalWrite(ETHERNETLEDPIN, HIGH);
     }
 
-    static bool readyPendingSave = false;
     //Save the z-axis position if the prevous state was jog or cycle and the current state is idle
     if ((prevState == State::Jog || prevState == State::Cycle) && sys.state() == State::Idle) {
         saveZPos();
         // Only save belt positions when in READY_TO_CUT, RETRACTED, or EXTENDEDOUT state (belts are tight and valid)
         int currentMaslowState = calibration.getCurrentState();
-        if (currentMaslowState == READY_TO_CUT) {
-            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                axis[arm].setTarget(steps_to_mpos(get_axis_motor_steps(arm), arm));
-            }
-            readyPendingSave = true;
-        } else if (currentMaslowState == RETRACTED || currentMaslowState == EXTENDEDOUT) {
+        if (currentMaslowState == RETRACTED || currentMaslowState == EXTENDEDOUT) {
             saveBeltPositions();
         }
     }
@@ -264,13 +258,6 @@ void Maslow_::update() {
         //------------------------ Maslow State Machine
 
         //-------Jog or G-code execution.
-        static bool readyIdleInitialized = false;
-        static unsigned long readySettleStart = 0;
-        if (calibration.currentState != READY_TO_CUT) {
-            readyIdleInitialized = false;
-            readySettleStart = 0;
-            readyPendingSave = false;
-        }
         if (sys.state() == State::Jog || sys.state() == State::Cycle || sys.state() == State::Hold) {
             // With MaslowKinematics, read belt motor positions directly from the axis system
             // Axis mapping: A=TL, B=TR, C=BL, D=BR, Z=Router
@@ -304,7 +291,6 @@ void Maslow_::update() {
 
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
             if (calibration.currentState == READY_TO_CUT) {
-                readyIdleInitialized = true;
                 // READY 编码器新鲜度守卫已撤除：ready 位置环自带堵转卸载/复电恢复，
                 // 单帧 I2C 迟到不能判定为致命故障（ Cycle 的 15mm 判据仍保留在 safety_control()）。
                 Maslow.recomputePID();
@@ -332,35 +318,7 @@ void Maslow_::update() {
         } else {  //This is confusing to understand. This is an else if so this is only run if we are not in jog, cycle, or homing
             // Clear any motor override flags to ensure motors stop
             calibration.clearMotorOverrides();
-            if (calibration.currentState == READY_TO_CUT && sys.state() == State::Idle) {
-                if (!readyIdleInitialized) {
-                    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                        axis[arm].setTarget(steps_to_mpos(get_axis_motor_steps(arm), arm));
-                    }
-                    readyIdleInitialized = true;
-                }
-                bool settled = true;
-                for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-                    if (std::fabs(axis[arm].getPositionError()) > 0.2) settled = false;
-                }
-                if (settled) {
-                    readySettleStart = 0;
-                    Maslow.stopMotors();
-                    if (readyPendingSave) {
-                        saveBeltPositions();
-                        readyPendingSave = false;
-                    }
-                } else {
-                    if (readySettleStart == 0) readySettleStart = millis();
-                    if (millis() - readySettleStart > 2000) {
-                        eStop("Ready belts did not settle within 2 seconds");
-                        return;
-                    }
-                    Maslow.recomputePID();
-                }
-            } else {
-                Maslow.stopMotors();
-            }
+            Maslow.stopMotors();
         }
 
         //If we are in any state other than idle or alarm turn the cooling fan on
