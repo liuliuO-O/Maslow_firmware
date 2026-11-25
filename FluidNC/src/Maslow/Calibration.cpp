@@ -1596,6 +1596,8 @@ bool Calibration::computeXYfromLengths(double TL, double TR, float& x, float& y)
  */
 bool Calibration::take_measurement(float result[4], int dir, int run, int current, int waypoint) {
     serviceCalibrationWatchdogs(false);
+    const bool bootstrapSampling = horizontalBootstrapSampling();
+    if (bootstrapSampling) current = std::min(current, 850);
     diagnosticRun = run;
     diagnosticCurrentThreshold = current;
     if (orientation == VERTICAL || waypoint > 5) diagnosticStage("measure");
@@ -1691,6 +1693,19 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
             bool* tight                     = horizontalTight;
             bool& initial_tension_complete = horizontalInitialTensionComplete;
 
+            if (bootstrapSampling && measurementState.fixedReferencePoint != waypoint) {
+                measurementState.fixedReferencePoint = waypoint;
+                measurementState.stability.reset();
+                initial_tension_complete = false;
+                horizontalHoldConflictStart = 0;
+                for (int arm = 0; arm < ARM_COUNT; ++arm) {
+                    tight[arm] = false;
+                    Maslow.axis[arm].stop();
+                    Maslow.axis[arm].reset();
+                    Maslow.axis[arm].resetPID();
+                }
+            }
+
             // Phase 1: Pull all four belts tight simultaneously to eliminate slack
             if (!initial_tension_complete) {
                 diagnosticStage("horizontal_initial_tighten");
@@ -1719,6 +1734,12 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
                     // from this phase. stop() does not provide active position hold.
                     Maslow.axis[_BL].stop();
                     Maslow.axis[_BR].stop();
+                    if (bootstrapSampling) {
+                        for (int arm = 0; arm < ARM_COUNT; ++arm) {
+                            Maslow.axis[arm].reset();
+                            Maslow.axis[arm].resetPID();
+                        }
+                    }
                     initial_tension_complete = true;
                     // Set TL and TR targets to their current positions to prevent unwanted movement
                     Maslow.axis[_TL].setTarget(Maslow.axis[_TL].getPosition());
@@ -1732,7 +1753,9 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
 
             diagnosticTightMask = (tight[_TL] ? 1U : 0U) | (tight[_TR] ? 2U : 0U)
                                 | (tight[_BL] ? 4U : 0U) | (tight[_BR] ? 8U : 0U);
-            diagnosticStage("horizontal_measure_bottom");
+            const bool bothBottomTight = tight[_BL] && tight[_BR];
+            diagnosticStage(!bootstrapSampling ? "horizontal_measure_bottom" :
+                            bothBottomTight ? "horizontal_settle_fixed_reference" : "horizontal_tension_fixed_reference");
             // Phase 2: Hold TL and TR in position, then pull BL and BR based on x-coordinate
             // This ensures TL and TR remain as stable reference points for position calculation
             Maslow.axis[_TL].recomputePID();
@@ -1762,70 +1785,78 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
                 horizontalHoldConflictStart = 0;
             }
 
-            // Pull bottom belts based on x-coordinate (same logic as vertical mode)
-            if (Maslow.x < 0) {
-                // On the left side, pull BL first, then BR
-                if (!tight[_BL]) {
-                    if (Maslow.axis[_BL].pull_tight(current)) {
-                        tight[_BL] = true;
-                    }
-                    return false;
-                }
-                if (!tight[_BR]) {
-                    if (Maslow.axis[_BR].pull_tight(current)) {
-                        tight[_BR] = true;
-                    }
-                    return false;
-                }
-            } else {
-                // On the right side, pull BR first, then BL
-                if (!tight[_BR]) {
-                    if (Maslow.axis[_BR].pull_tight(current)) {
-                        tight[_BR] = true;
-                    }
-                    return false;
-                }
-                if (!tight[_BL]) {
-                    if (Maslow.axis[_BL].pull_tight(current)) {
-                        tight[_BL] = true;
-                    }
-                    return false;
+            const int first = Maslow.x < 0 ? _BL : _BR;
+            const int second = first == _BL ? _BR : _BL;
+            if (bootstrapSampling) {
+                for (int arm : {first, second}) {
+                    if (tight[arm]) Maslow.axis[arm].recomputePID();
                 }
             }
-
-            // Once both bottom belts are tight, take the measurement
-            if (tight[_BL] && tight[_BR]) {
-                auto kinematics = getKinematics();
-                if (!kinematics)
-                    return false;
-
-                // Get current Z position to accurately convert measurements to XY plane
-                float* mpos     = get_mpos();
-                float  currentZ = mpos[2];
-
-                // Compute total vertical distances from each anchor to router (including current Z position)
-                float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-                float trTotalZ = (currentZ + kinematics->getTrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-                float blTotalZ = (currentZ + kinematics->getBlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-                float brTotalZ = (currentZ + kinematics->getBrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
-
-                //take measurement and record it to the calibration data array.
-                result[0] = measurementToXYPlane(Maslow.axis[_TL].getPosition(), tlTotalZ);
-                result[1] = measurementToXYPlane(Maslow.axis[_TR].getPosition(), trTotalZ);
-                result[2] = measurementToXYPlane(Maslow.axis[_BL].getPosition(), blTotalZ);
-                result[3] = measurementToXYPlane(Maslow.axis[_BR].getPosition(), brTotalZ);
-                log_info("CALDIAG measurement wp=" << waypoint << " run=" << run
-                         << " TL=" << result[_TL] << " TR=" << result[_TR]
-                         << " BL=" << result[_BL] << " BR=" << result[_BR]);
-                // Reset all flags for next measurement
-                tight[_TL]               = false;
-                tight[_TR]               = false;
-                tight[_BL]               = false;
-                tight[_BR]               = false;
-                initial_tension_complete = false;
-                return true;
+            if (!bothBottomTight) {
+                const int arm = tight[first] ? second : first;
+                if (Maslow.axis[arm].pull_tight(current)) {
+                    tight[arm] = true;
+                    if (bootstrapSampling) {
+                        Maslow.axis[arm].setTarget(Maslow.axis[arm].getPosition());
+                        Maslow.axis[arm].resetPID();
+                        if (arm == second) measurementState.sampleWindowStarted = millis();
+                    }
+                }
+                return false;
             }
-            return false;
+
+            if (bootstrapSampling) {
+                const unsigned long now = millis();
+                float positions[ARM_COUNT];
+                bool held = true;
+                for (int arm = 0; arm < ARM_COUNT; ++arm) {
+                    auto& axis = Maslow.axis[arm];
+                    positions[arm] = axis.getPosition();
+                    held = held && axis.hasFreshEncoderPosition(now)
+                           && std::fabs(positions[arm] - axis.getTarget()) <= MaslowCalibrationStability::maxPositionErrorMm
+                           && std::fabs(axis.getMotorPower()) < 1000.0;
+                }
+                if (!measurementState.stability.update(now, positions, held)) {
+                    if (now - measurementState.sampleWindowStarted >= 8000) {
+                        log_error("Horizontal calibration: no stable sampling window within 8 seconds at waypoint " << waypoint);
+                        horizontalMeasurementFault = true;
+                    }
+                    return false;
+                }
+                measurementState.stability.reset();
+                measurementState.sampleWindowStarted = now;
+            }
+            auto kinematics = getKinematics();
+            if (!kinematics)
+                return false;
+
+            // Get current Z position to accurately convert measurements to XY plane
+            float* mpos     = get_mpos();
+            float  currentZ = mpos[2];
+
+            // Compute total vertical distances from each anchor to router (including current Z position)
+            float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
+            float trTotalZ = (currentZ + kinematics->getTrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
+            float blTotalZ = (currentZ + kinematics->getBlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
+            float brTotalZ = (currentZ + kinematics->getBrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
+
+            //take measurement and record it to the calibration data array.
+            result[0] = measurementToXYPlane(Maslow.axis[_TL].getPosition(), tlTotalZ);
+            result[1] = measurementToXYPlane(Maslow.axis[_TR].getPosition(), trTotalZ);
+            result[2] = measurementToXYPlane(Maslow.axis[_BL].getPosition(), blTotalZ);
+            result[3] = measurementToXYPlane(Maslow.axis[_BR].getPosition(), brTotalZ);
+            log_info("CALDIAG measurement wp=" << waypoint << " run=" << run
+                     << " TL=" << result[_TL] << " TR=" << result[_TR]
+                     << " BL=" << result[_BL] << " BR=" << result[_BR]);
+            // Bootstrap snapshots and rolling replacements share this waypoint's references.
+            if (bootstrapSampling) return true;
+            // Reset all flags for next measurement
+            tight[_TL]               = false;
+            tight[_TR]               = false;
+            tight[_BL]               = false;
+            tight[_BR]               = false;
+            initial_tension_complete = false;
+            return true;
         }
         // For subsequent waypoints (6+), pull belts simultaneously for faster measurements
         else {
@@ -1962,22 +1993,11 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
         if (run > 5) {
             run = 0;
 
-            // Check adjacent retained samples against the active repeatability limit.
-            float maxDeviation[4] = { 0 };
-            float maxDeviationAbs = 0;
-            for (int i = 0; i < 4; i++) {
-                for (int j = 0; j < 3; j++) {
-                    //find max deviation between measurements
-                    maxDeviation[i] = max(maxDeviation[i], abs(measurements[j][i] - measurements[j + 1][i]));
-                }
-            }
-
-            for (int i = 0; i < 4; i++) {
-                maxDeviationAbs = max(maxDeviationAbs, maxDeviation[i]);
-            }
-            if (maxDeviationAbs > repeatabilityLimit) {
-                log_error("Measurement error: repeatability " << maxDeviationAbs << "mm exceeds " << repeatabilityLimit << "mm; retrying waypoint " << waypoint);
-                log_info("Max deviation: " << maxDeviationAbs);
+            const auto quality = MaslowCalibrationSamples::evaluate(measurements);
+            const float deviation = horizontalBootstrapSampling() ? quality.span : quality.adjacent;
+            if (deviation > repeatabilityLimit) {
+                log_error("Measurement error: repeatability " << deviation << "mm exceeds " << repeatabilityLimit << "mm; retrying waypoint " << waypoint);
+                log_info("Max deviation: " << deviation);
 
                 //print all the measurements in readable form:
                 for (int i = 0; i < 4; i++) {
@@ -2027,8 +2047,12 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
                 avg                           = sum / 4;
                 calibration_data[waypoint][i] = avg;  //This is the only time we should be writing to the calibration data array
                 sum                           = 0;
-                criticalCounter               = 0;
             }
+            if (horizontalBootstrapSampling()) {
+                log_info("CALDIAG repeatability_ok wp=" << waypoint << " span_mm=" << quality.span
+                         << " windows_rejected=" << criticalCounter);
+            }
+            criticalCounter = 0;
             log_info("Measured waypoint " << waypoint);
             log_info("Waypoint " << waypoint << " coordinates: X=" << calibrationGrid[waypoint][0] << " Y=" << calibrationGrid[waypoint][1]);
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "MaslowEnums.h"
+#include "CalibrationStabilityWindow.h"
 
 class Calibration {
 public:
@@ -93,6 +94,9 @@ public:
     int currentState = UNKNOWN;
 
 private:
+    bool horizontalBootstrapSampling() const {
+        return currentState == CALIBRATION_IN_PROGRESS && calibrationBootstrap17 && orientation == HORIZONTAL;
+    }
     // Diagnostic firmware: logging only; never changes motion or error state.
     void diagnosticStage(const char* stage);
     void diagnosticSnapshot();
@@ -143,6 +147,9 @@ private:
     struct MeasurementState {
         int run = 0;
         int retries = 0;
+        int fixedReferencePoint = -1;
+        unsigned long sampleWindowStarted = 0;
+        MaslowCalibrationStability::Window stability;
         float samples[4][4] = {};
         bool bottomLeftTight = false;
         bool bottomRightTight = false;

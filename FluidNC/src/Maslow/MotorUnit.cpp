@@ -5,6 +5,7 @@
 #include "MotorUnit.h"
 #include "../Report.h"
 #include "Maslow.h"
+#include <algorithm>
 #include <cmath>
 
 // PID controller tuning
@@ -42,6 +43,11 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
 
     positionPID.setPID(P, I, D);
     positionPID.setOutputLimits(-1023, 1023);
+
+    // Independent ready-loop PID with the same proven pure-P baseline.
+    // It is never reset by calibration's resetPID() path.
+    readyPositionPID.setPID(P, I, D);
+    readyPositionPID.setOutputLimits(-1023, 1023);
 
     if (!motor_test()) {
         log_error("Motor not found on " << encAddrLabel.c_str());
@@ -208,6 +214,149 @@ double MotorUnit::recomputePID() {
     motor.runAtPWM(_commandPWM);
 
     return _commandPWM;
+}
+
+//------------------------------------------------------
+//------------------------------------------------------ READY-only motion loop
+//------------------------------------------------------
+// These helpers restore the proven 11/18 breakaway-assist and stall-recovery
+// behaviour without touching MotorUnit::recomputePID(), positionPID or any
+// calibration asset. Only Maslow_::recomputePID() dispatches here when the
+// machine is in READY_TO_CUT.
+
+void MotorUnit::beginReadyUnload(unsigned long now, unsigned long durationMs) {
+    if (durationMs == 0) durationMs = 60;
+    readyUnloadUntilMs  = now + durationMs;
+    readyRampStartMs    = 0;
+    readyRampUntilMs    = 0;
+    readyLastSampleTime = 0;  // Force a fresh evaluation when the rest ends.
+    readyPositionPID.reset();  // Ready's own PID only; positionPID is untouched.
+    motor.highZ();             // Equal-low bridge: let stall current decay.
+    _commandPWM = 0.0;
+}
+
+void MotorUnit::finishReadyUnload(unsigned long now, unsigned long rampMs) {
+    readyUnloadUntilMs = 0;
+    if (rampMs == 0) rampMs = 140;
+    readyRampStartMs    = now;
+    readyRampUntilMs    = now + rampMs;
+    readyLastSampleTime = 0;
+}
+
+bool MotorUnit::readyUnloadActive(unsigned long now) const {
+    return static_cast<long>(readyUnloadUntilMs - now) > 0;
+}
+
+bool MotorUnit::recomputeReadyPID() {
+    const unsigned long nowMs = millis();
+
+    // The unloaded window belongs to the recovery state machine. No eStop is
+    // issued here: a recoverable static-friction stall must be allowed to clear.
+    if (readyUnloadActive(nowMs)) {
+        _commandPWM = 0.0;
+        return true;
+    }
+    if (readyUnloadUntilMs != 0) {
+        finishReadyUnload(nowMs);
+    }
+
+    const double position = getPosition();
+    if (!hasFreshEncoderPosition(nowMs) || !std::isfinite(position) || !std::isfinite(setpoint)) {
+        stop();
+        return false;
+    }
+
+    // Encoder-paced de-duplication. The scheduler calls this loop at ~250 Hz
+    // but a new encoder sample only exists when its timestamp changes.
+    if (readyLastSampleTime != 0 && readyLastSampleTime == encoderDiagnosticLastTime) {
+        return true;
+    }
+    readyLastSampleTime = encoderDiagnosticLastTime;
+
+    const double error = setpoint - position;
+    if (readyTune.deadbandMm > 0.0 && std::fabs(error) <= readyTune.deadbandMm) {
+        return true;  // Hold the previously computed duty inside the band.
+    }
+
+    double effort = 0.0;
+    if (readyTune.isDefault()) {
+        // Identical pure-P maths to the legacy loop, on an isolated PID instance.
+        effort = readyPositionPID.getOutput(position, setpoint);
+    } else {
+        effort = std::clamp(readyTune.kp * error, -1023.0, 1023.0);
+    }
+
+    // Breakaway assist: once the error exceeds the static-friction threshold
+    // and the belt has essentially stopped, add extra gain so the bridge can
+    // break it free instead of sitting at a duty that only produces heat.
+    if (std::fabs(error) > readyTune.breakawayErrorMm && std::fabs(getBeltSpeed()) < 0.2) {
+        effort = std::clamp(effort * readyTune.breakawayKpScale, -1023.0, 1023.0);
+    }
+
+    // Reproduce the historical runAtPWM() duty map (75 PWM minimum-speed
+    // threshold) but drive through runAtPWMDirect(), so zero duty is equal-high
+    // dynamic braking as in the proven 11/18 ready path.
+    double duty = 0.0;
+    if (effort != 0.0) {
+        duty = std::copysign(75.0 + std::fabs(effort) * (948.0 / 1023.0), effort);
+    }
+    duty = std::clamp(duty, -1023.0, 1023.0);
+
+    if (readyTune.slewPwmPerSecond > 0.0 && readyLastCommandMs != 0) {
+        const unsigned long elapsedMs = nowMs - readyLastCommandMs;
+        const double seconds = (elapsedMs > 0 && elapsedMs <= 100) ? elapsedMs / 1000.0 : 0.004;
+        const double maxChange = readyTune.slewPwmPerSecond * seconds;
+        duty = std::clamp(duty, _commandPWM - maxChange, _commandPWM + maxChange);
+    }
+    readyLastCommandMs = nowMs;
+
+    // After an unload, let the current climb back instead of slamming full duty
+    // onto a belt that was just stuck.
+    if (static_cast<long>(readyRampUntilMs - nowMs) > 0) {
+        const unsigned long span = readyRampUntilMs - readyRampStartMs;
+        const double fraction = span == 0 ? 1.0
+                                          : std::min(1.0, static_cast<double>(nowMs - readyRampStartMs) / span);
+        const double cap = 1023.0 * std::max(0.12, fraction);
+        duty = std::clamp(duty, -cap, cap);
+    }
+
+    _commandPWM = std::lround(duty);
+    motor.runAtPWMDirect(static_cast<long>(_commandPWM));
+
+    // ---- Stall self-recovery -------------------------------------------------
+    // Full output for 600 ms with < 0.4 mm travel is a recoverable static
+    // friction stall: brief unload then a short re-power ramp. At most two
+    // attempts inside a bounded 2.8 s window; a real jam is left to the
+    // unchanged Cycle-only position-error guard in safety_control().
+    if (readyRecoveryWindowMs != 0 && nowMs - readyRecoveryWindowMs > readyTune.recoveryWindowMs) {
+        readyRecoveryAttempts = 0;
+        readyRecoveryWindowMs = 0;
+    }
+    if (std::fabs(error) < 0.5) {
+        readyRecoveryAttempts = 0;
+        readyRecoveryWindowMs = 0;
+        readyStallWindowMs    = 0;
+    }
+
+    if (std::fabs(duty) >= readyTune.stallPwm) {
+        if (readyStallWindowMs == 0) {
+            readyStallWindowMs = nowMs;
+            readyStallStartPos = position;
+        } else if (nowMs - readyStallWindowMs >= static_cast<unsigned long>(readyTune.stallWindowMs)) {
+            const double moved = std::fabs(position - readyStallStartPos);
+            if (moved < readyTune.stallMotionMm && readyRecoveryAttempts < readyTune.maxRecoveryAttempts) {
+                if (readyRecoveryWindowMs == 0) readyRecoveryWindowMs = nowMs;
+                ++readyRecoveryAttempts;
+                beginReadyUnload(nowMs, 60);
+            }
+            readyStallWindowMs = nowMs;
+            readyStallStartPos = position;
+        }
+    } else {
+        readyStallWindowMs = 0;
+    }
+
+    return true;
 }
 
 //------------------------------------------------------

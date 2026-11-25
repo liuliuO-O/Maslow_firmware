@@ -20,6 +20,123 @@ class HorizontalSamplingTest(unittest.TestCase):
                 "-I",str(root/"FluidNC/src/Maslow"),str(cpp),"-o",str(binary)],check=True)
             subprocess.run([str(binary)],check=True)
 
+    def test_rollback_bootstrap_sampling(self):
+        root = Path(__file__).resolve().parents[3]
+        source = (root / "FluidNC/src/Maslow/Calibration.cpp").read_text(encoding="utf-8-sig")
+        production = "\n".join(extract_function(source, signature) for signature in (
+            "bool Calibration::take_measurement(", "void Calibration::resetMeasurementState("))
+        self.compile_and_run(r"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+#define private public
+#include "Calibration.h"
+#undef private
+unsigned long clockMs=100;
+unsigned long millis(){return clockMs;}
+using std::abs;
+using std::min;
+using std::max;
+std::vector<std::string> logs;
+#define log_info(x) do {std::ostringstream s;s<<x;logs.push_back(s.str());}while(false)
+#define log_error(x) log_info(x)
+void serviceCalibrationWatchdogs(bool=false){}
+struct Axis {
+    double position=1000,target=1000,pwm=0;
+    int pulls=0,pids=0,sets=0,stops=0,finishAfter=1,lastThreshold=-1;
+    bool fresh=true;
+    bool hasFreshEncoderPosition(unsigned long) const { return fresh; }
+    uint32_t failures=0,steps=0;
+    double getPosition(){return position;}
+    double getTarget(){return target;}
+    double getMotorPower(){return pwm;}
+    uint32_t getEncoderReadFailures(){return failures;}
+    uint32_t getEncoderLargeSteps(){return steps;}
+    void setTarget(double p){target=p;++sets;}
+    void stop(){pwm=0;++stops;}
+    void reset(){}
+    void resetPID(){}
+    double recomputePID(){++pids;pwm=std::max(-1023.0,std::min(1023.0,(target-position)*300));return pwm;}
+    bool pull_tight(int adc){lastThreshold=adc;++pulls;pwm=-500;if(pulls>=finishAfter){stop();return true;}return false;}
+};
+using MotorUnit = Axis;
+struct Machine {
+    Axis axis[4];float x=0,y=0;int stops=0;
+    void stopMotors(){++stops;for(auto& a:axis)a.stop();}
+} Maslow;
+struct Kinematics {
+    float getTlZ(){return 0;}float getTrZ(){return 0;}
+    float getBlZ(){return 0;}float getBrZ(){return 0;}
+    float getSpoilboardThickness(){return 0;}float getWorkThickness(){return 0;}
+} kin;
+bool haveKinematics=true;
+Kinematics* getKinematics(){return haveKinematics?&kin:nullptr;}
+float mpos[5]={};
+float* get_mpos(){return mpos;}
+Calibration::Calibration(){}
+void Calibration::diagnosticStage(const char* stage){diagnosticPhase=stage;}
+float Calibration::measurementToXYPlane(float length,float){return length;}
+PRODUCTION
+int main() {
+    float sample[4] = {};
+    Calibration c;
+    c.currentState = CALIBRATION_IN_PROGRESS;
+    auto tick = [&](int point, int run = 0, int adc = 950) {
+        clockMs += 25;
+        return c.take_measurement(sample, UP, run, adc, point);
+    };
+
+    // Preload once, capture BR, then keep BR on target while BL finishes.
+    assert(!tick(0));
+    assert(Maslow.axis[_TL].lastThreshold == 850);
+    Maslow.axis[_BL].finishAfter = 5;
+    for (int i = 0; i < 5; ++i) assert(!tick(0));
+    assert(Maslow.axis[_BR].pids >= 3);
+    int pulls[4], sets[4];
+    for (int arm = 0; arm < 4; ++arm) {
+        pulls[arm] = Maslow.axis[arm].pulls;
+        sets[arm] = Maslow.axis[arm].sets;
+    }
+    // Warm-ups, retained samples and a rolling replacement share all four references.
+    for (int run : {0, 1, 2, 3, 4, 5, 5}) {
+        int ticks = 0;
+        do { ++ticks; assert(ticks <= 32); } while (!tick(0, run));
+        assert(ticks >= 30);
+        for (int arm = 0; arm < 4; ++arm) {
+            assert(sample[arm] == 1000 && Maslow.axis[arm].pulls == pulls[arm]);
+            assert(Maslow.axis[arm].sets == sets[arm]);
+        }
+    }
+    Maslow.axis[_TL].fresh = false;
+    for (int i = 0; i < 40; ++i) assert(!tick(0, 5));
+    Maslow.axis[_TL].fresh = true;
+    for (int i = 0; i < 30; ++i) assert(!tick(0, 5));
+    assert(tick(0, 5));
+    assert(!tick(1, 0, 700));
+    assert(Maslow.axis[_TL].pulls == pulls[_TL] + 1 && Maslow.axis[_TL].lastThreshold == 700);
+    c.resetMeasurementState();
+    assert(c.measurementState.fixedReferencePoint == -1);
+    assert(!tick(1) && Maslow.axis[_TL].pulls == pulls[_TL] + 2);
+    tick(6);
+    assert(Maslow.axis[_BR].lastThreshold == 850);
+    c.resetMeasurementState();
+    c.currentState = TAKING_SLACK;
+    assert(!tick(0) && Maslow.axis[_TL].lastThreshold == 950);
+    c.currentState = CALIBRATION_IN_PROGRESS;
+    c.calibrationBootstrap17 = false;
+    c.resetMeasurementState();
+    assert(!tick(0) && Maslow.axis[_TL].lastThreshold == 950);
+    c.orientation = VERTICAL;
+    c.calibrationBootstrap17 = true;
+    assert(!tick(0) && Maslow.axis[_BR].lastThreshold == 950);
+}
+""".replace("PRODUCTION", production))
+
     def test_bootstrap_travel_tracks_measured_lengths_and_stops_on_faults(self):
         root = Path(__file__).resolve().parents[3]
         source = (root / "FluidNC/src/Maslow/Calibration.cpp").read_text(encoding="utf-8-sig")

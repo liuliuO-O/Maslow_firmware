@@ -104,6 +104,19 @@ void DCMotor::runAtPWM(long signed_speed) {
 }
 
 /*!
+ *  @brief  Apply an effective duty directly, without the minimum-speed map.
+ *
+ *  PWM-mode equal-high inputs apply dynamic braking (DRV8873 Table 5). This is
+ *  the ready-only recovery path restored from the proven 11/18 build;
+ *  runAtPWM() above keeps its historical zero-speed behaviour for calibration.
+ *  @param signed_speed Effective duty (-1023 to 1023).
+ */
+void DCMotor::runAtPWMDirect(long signed_speed) {
+    signed_speed = signed_speed < -1023 ? -1023 : signed_speed > 1023 ? 1023 : signed_speed;
+    runAtSpeed(signed_speed < 0 ? BACKWARD : FORWARD, static_cast<uint16_t>(abs(signed_speed)));
+}
+
+/*!
  *  @brief  Run the motors in the given direction at the given speed. All other
  *  speed setting functions use this to actually write to the outputs
  *  @param  direction Direction backward (0) or forward (1, or ~0)

@@ -29,6 +29,8 @@ struct Axis {
         if (tick == finish) { stop(); return true; }
         return false;
     }
+    void reset() {}
+    void resetPID() {}
     void stop() { ++stops; pwm = 0; }
     double getPosition() { return position; }
     void setTarget(double p) { target = p; }
@@ -37,6 +39,8 @@ struct { Axis axis[4]; } Maslow;
 void diagnosticStage(const char*) {}
 bool tight[4];
 bool initial_tension_complete;
+const bool bootstrapSampling = false;
+constexpr int ARM_COUNT = 4;
 unsigned diagnosticTightMask;
 bool step(int current) {
 BLOCK

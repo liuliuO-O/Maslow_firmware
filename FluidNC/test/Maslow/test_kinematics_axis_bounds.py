@@ -32,9 +32,11 @@ class MaslowAxisBoundsTest(unittest.TestCase):
 #include <iostream>
 #include <limits>
 #include <vector>
+#include "SavedAnchorRecovery.h"
 constexpr int MAX_N_AXIS=6, X_AXIS=0, Y_AXIS=1, Z_AXIS=2;
-constexpr int _TL=0, _TR=1, Coord_Z=2, READY_TO_CUT=7;
+constexpr int _TL=0, _TR=1, _BL=2, _BR=3, ARM_COUNT=4, Coord_Z=2, READY_TO_CUT=7;
 #define log_error(...) ((void)0)
+#define log_info(...) ((void)0)
 struct Axes { size_t _numberAxis=5; } axes;
 struct { Axes* _axes=&axes; } configuration;
 auto config=&configuration;
@@ -43,13 +45,20 @@ struct {
   float scaleX=2, scaleY=3;
   struct { int currentState=READY_TO_CUT; } calibration;
 } Maslow;
-struct plan_line_data_t { struct { bool inverseTime=false; } motion; float feed_rate=120; };
+struct plan_line_data_t {
+  struct { bool inverseTime=false, rapidMotion=false; } motion;
+  float feed_rate=120;
+  bool is_jog=false;
+};
 float vector_distance(float* a,float* b,int n) { float s=0; for(int i=0;i<n;++i)s+=(a[i]-b[i])*(a[i]-b[i]); return std::sqrt(s); }
 int get_axis_motor_steps(int axis) { return 100+axis; }
 float steps_to_mpos(int steps,int) { return float(steps); }
 std::vector<std::vector<float>> submitted;
-bool mc_move_motors(float* motors,plan_line_data_t*) {
-  submitted.emplace_back(motors,motors+axes._numberAxis); return true;
+std::vector<float> submittedFeeds;
+bool mc_move_motors(float* motors,plan_line_data_t* data) {
+  submitted.emplace_back(motors,motors+axes._numberAxis);
+  submittedFeeds.push_back(data->feed_rate);
+  return true;
 }
 bool mc_linear(float*,plan_line_data_t*,float*);
 class MaslowKinematics {
@@ -65,6 +74,9 @@ public:
   float computeTR(float,float y,float) { return 1100+y; }
   float computeBL(float x,float y,float) { return 1200+x+y; }
   float computeBR(float x,float y,float) { return 1300-x-y; }
+  float compute(int arm,float x,float y,float z) {
+    return arm==0?computeTL(x,y,z):arm==1?computeTR(x,y,z):arm==2?computeBL(x,y,z):computeBR(x,y,z);
+  }
   float measurementToXYPlane(float value,float) { return value; }
   bool computeXYfromBeltLengths(float a,float b,float& x,float& y) { x=a; y=b; return true; }
 } kin;
@@ -104,6 +116,15 @@ int main() {
     check(kin.cartesian_to_motors(long_move,&data,position),"segmented move failed");
     check(submitted.size()==6 && submitted.back()[0]==1060,"segmentation output incorrect");
     check(!kin._isSegmenting,"segmentation flag not restored");
+    plan_line_data_t jog;
+    jog.is_jog=true;
+    jog.feed_rate=2500;
+    float jogPosition[MAX_N_AXIS]={0,0,0,0,0,0};
+    submitted.clear();
+    submittedFeeds.clear();
+    check(kin.cartesian_to_motors(short_move,&jog,jogPosition),"Ready XY jog failed");
+    check(submittedFeeds.size()==1 && submittedFeeds[0]==500,"Ready XY jog was not paced at 500mm/min");
+    check(jog.feed_rate==2500,"Ready XY jog modified caller plan data");
   }
   for(size_t invalid:{4u,7u}) {
     axes._numberAxis=invalid;
@@ -123,7 +144,7 @@ int main() {
             cpp = Path(directory)/'bounds.cpp'
             exe = Path(directory)/'bounds.exe'
             cpp.write_text(harness, encoding='utf-8')
-            subprocess.run(command+['-std=c++17','-O0',str(cpp),'-o',str(exe)],check=True)
+            subprocess.run(command+['-std=c++17','-O0','-I',str(root/'FluidNC/src/Maslow'),str(cpp),'-o',str(exe)],check=True)
             subprocess.run([str(exe)],check=True)
 
 

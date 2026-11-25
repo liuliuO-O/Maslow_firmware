@@ -176,6 +176,9 @@ public:
     float workAreaCenterOffsetX = 0.0;
     float workAreaCenterOffsetY = 0.0;
 
+    // Ready XY manual-jog limit used by the proven 2026-11-18 motion path.
+    float jogMaxFeed = 800.0f;
+
     // Park position (machine coordinates, Z moved first)
     float parkZ = 2.0;
     float parkX = 0.0;

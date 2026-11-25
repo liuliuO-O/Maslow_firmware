@@ -13,6 +13,29 @@
 #include "memory"
 #include "SparkFun_I2C_Mux_Arduino_Library.h"
 
+// Ready-only motion tuning. The defaults keep the base control law identical to
+// the legacy pure-P loop (kp=300, no deadband, no slew limit). Breakaway assist
+// and stall self-recovery are independent safety mechanisms layered on top and
+// are active only in READY_TO_CUT; nothing in this struct is used by calibration.
+struct ReadyMotionTune {
+    double kp                  = 300.0;  // Base PWM per mm of belt error.
+    double deadbandMm          = 0.0;    // 0 = chase every encoder count, as before.
+    double slewPwmPerSecond    = 0.0;    // 0 = unlimited duty change.
+    double breakawayErrorMm    = 0.30;   // Error above static friction threshold.
+    double breakawayKpScale    = 1.60;   // Extra gain while breaking static friction.
+    double stallPwm            = 950.0;  // Duty considered "full output".
+    double stallWindowMs       = 600.0;  // Full output with no motion before unload.
+    double stallMotionMm       = 0.40;   // Displacement that clears a stall window.
+    int    maxRecoveryAttempts = 2;      // Unload/ramp retries per window.
+    unsigned long recoveryWindowMs = 2800;  // Total bounded recovery window.
+
+    bool isDefault() const {
+        return kp == 300.0 && deadbandMm == 0.0 && slewPwmPerSecond == 0.0 && breakawayErrorMm == 0.30 &&
+               breakawayKpScale == 1.60 && stallPwm == 950.0 && stallWindowMs == 600.0 && stallMotionMm == 0.40 &&
+               maxRecoveryAttempts == 2 && recoveryWindowMs == 2800;
+    }
+};
+
 class MotorUnit {
 public:
     void     begin(int backwardPin, int forwardPin, int readbackPin, int encoderAddress, int channel1, int channel2,
@@ -32,7 +55,15 @@ public:
     void     stop();
     bool     updateEncoderPosition();
     uint32_t getEncoderReadFailures() const { return encoderReadFailures; }
+    bool hasFreshEncoderPosition(unsigned long now) const {
+        return encoderDiagnosticInitialized && (now - encoderDiagnosticLastTime) <= 100;
+    }
     double   recomputePID();
+    // --- READY_TO_CUT-only motion loop (restored 11/18 breakaway + recovery) ---
+    bool     recomputeReadyPID();
+    void     beginReadyUnload(unsigned long now, unsigned long durationMs = 60);
+    void     finishReadyUnload(unsigned long now, unsigned long rampMs = 140);
+    bool     readyUnloadActive(unsigned long now) const;
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
     bool     comply();
@@ -61,8 +92,23 @@ private:
     uint32_t encoderDiagnosticSuppressed = 0;
     int     _encoderAddress;
     AS5600  encoder;
-    MiniPID positionPID;  //These are the P,I,D values for the servo motors
+    MiniPID positionPID;  //These are the P,I,D values for the servo motors (shared with calibration - DO NOT TOUCH)
     DCMotor motor;
+
+    // Ready-only position loop state. Kept separate from positionPID so that
+    // unloading/resetting ready motion can never perturb an in-flight calibration.
+    MiniPID       readyPositionPID;
+    ReadyMotionTune readyTune;
+    unsigned long readyLastSampleTime    = 0;    // Encoder timestamp used for sample de-duplication.
+    unsigned long readyLastCommandMs     = 0;    // For the optional duty slew limit.
+    unsigned long readyUnloadUntilMs     = 0;    // Non-zero while the bridge is fully unloaded.
+    unsigned long readyRampStartMs       = 0;
+    unsigned long readyRampUntilMs       = 0;    // Short re-power ramp after an unload.
+    unsigned long readyStallWindowMs     = 0;    // Start of the full-output/no-motion window.
+    double        readyStallStartPos     = 0.0;
+    int           readyRecoveryAttempts  = 0;
+    unsigned long readyRecoveryWindowMs  = 0;    // Start of the bounded overall recovery window.
+
     double  setpoint                           = 0.0;
     double  _mmPerRevolution                   = 43.975;  //If the amount of belt extended is too long, this number needs to be bigger
     int     _stallThreshold                    = 25;      //The number of times in a row needed to trigger a warning

@@ -60,6 +60,7 @@ def compiler_command(root):
 HARNESS = r'''
 #include <algorithm>
 #include <array>
+#include "CalibrationStabilityWindow.h"
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -312,7 +313,7 @@ class CalibrationBootstrapTest(unittest.TestCase):
         cpp = Path(cls._directory.name) / "calibration_bootstrap.cpp"
         cls.binary = Path(cls._directory.name) / ("calibration_bootstrap.exe" if os.name == "nt" else "calibration_bootstrap")
         cpp.write_text(program, encoding="utf-8")
-        command = compiler_command(root) + ["-std=c++17", "-O0", "-g", str(cpp), "-o", str(cls.binary)]
+        command = compiler_command(root) + ["-std=c++17", "-O0", "-g", "-I", str(root / "FluidNC/src/Maslow"), str(cpp), "-o", str(cls.binary)]
         result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
             raise AssertionError("Production calibration harness did not compile:\n" + result.stdout)
