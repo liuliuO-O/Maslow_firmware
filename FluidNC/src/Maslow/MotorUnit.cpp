@@ -5,6 +5,7 @@
 #include "MotorUnit.h"
 #include "../Report.h"
 #include "Maslow.h"
+#include <algorithm>
 #include <cmath>
 
 // PID controller tuning
@@ -207,6 +208,12 @@ double MotorUnit::recomputePID() {
 
     motor.runAtPWM(_commandPWM);
 
+    return _commandPWM;
+}
+
+double MotorUnit::driveCoordinatedPWM(double command) {
+    _commandPWM = std::clamp(command, -1023.0, 1023.0);
+    motor.runAtPWM(static_cast<long>(std::lround(_commandPWM)));
     return _commandPWM;
 }
 

@@ -93,6 +93,7 @@ public:
     double getTargetY();
     double getTargetZ();
     void   recomputePID();
+    bool   recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float zPosition);
 
     //Save and load z-axis position, set z-stop
     void saveZPos();
@@ -193,6 +194,15 @@ private:
     unsigned long complyCallTimer  = millis();
     unsigned int  panicCount       = 0;
     bool          watchdogFired    = false;
+
+    // READY_TO_CUT coordinated controller diagnostics. Safety checks use the
+    // reachable projected error instead of the mutually contradictory raw
+    // four-belt residual whenever the coordinator produced a valid solution.
+    bool   readyCoordinationValid = false;
+    int    readyCoordinationRank = 0;
+    double readyProjectedError[ARM_COUNT] = {};
+    double readyResidualRms = 0.0;
+    double readyCommonScale = 1.0;
 
     //Stores a reference to the global system runtime function to be called when blocking operations are needed
     void (*_sys_rt)() = nullptr;

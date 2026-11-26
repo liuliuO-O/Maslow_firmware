@@ -3,6 +3,7 @@
 // following exception: it may not be used for any reason by MakerMade or anyone with a business or personal connection to MakerMade
 
 #include "Maslow.h"
+#include "ReadyMotionCoordinator.h"
 #include "../Report.h"
 #include "../WebUI/WifiConfig.h"
 #include "../Protocol.h"
@@ -241,6 +242,12 @@ void Maslow_::update() {
             axis[arm].update();  //update motor currents and belt speeds like this for now
         }
 
+        const State readyMotionState = sys.state();
+        if (calibration.currentState != READY_TO_CUT ||
+            (readyMotionState != State::Jog && readyMotionState != State::Cycle && readyMotionState != State::Hold)) {
+            readyCoordinationValid = false;
+        }
+
         if (safetyOn)
             safety_control();
 
@@ -292,7 +299,7 @@ void Maslow_::update() {
 
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
             if (calibration.currentState == READY_TO_CUT) {
-                Maslow.recomputePID();
+                Maslow.recomputeCoordinatedPID(beltLength, zPosition);
 
                 // Read-only tracking log. Prints actual/target/PWM/current for all
                 // four belts so the next step of READY work can be based on data
@@ -303,14 +310,18 @@ void Maslow_::update() {
                     if (millis() - lastReadyTrackLog >= 250) {
                         lastReadyTrackLog = millis();
                         log_info("READY_TRACK state=" << (motionState == State::Jog ? "Jog" : "Cycle")
+                                 << " coordinated=" << readyCoordinationValid
+                                 << " rank=" << readyCoordinationRank
+                                 << " scale=" << readyCommonScale
+                                 << " residual=" << readyResidualRms
                                  << " TL=" << axis[_TL].getPosition() << '/' << axis[_TL].getTarget()
-                                 << '/' << axis[_TL].getMotorPower() << '/' << axis[_TL].getMotorCurrent()
+                                 << '/' << readyProjectedError[_TL] << '/' << axis[_TL].getMotorPower() << '/' << axis[_TL].getMotorCurrent()
                                  << " TR=" << axis[_TR].getPosition() << '/' << axis[_TR].getTarget()
-                                 << '/' << axis[_TR].getMotorPower() << '/' << axis[_TR].getMotorCurrent()
+                                 << '/' << readyProjectedError[_TR] << '/' << axis[_TR].getMotorPower() << '/' << axis[_TR].getMotorCurrent()
                                  << " BL=" << axis[_BL].getPosition() << '/' << axis[_BL].getTarget()
-                                 << '/' << axis[_BL].getMotorPower() << '/' << axis[_BL].getMotorCurrent()
+                                 << '/' << readyProjectedError[_BL] << '/' << axis[_BL].getMotorPower() << '/' << axis[_BL].getMotorCurrent()
                                  << " BR=" << axis[_BR].getPosition() << '/' << axis[_BR].getTarget()
-                                 << '/' << axis[_BR].getMotorPower() << '/' << axis[_BR].getMotorCurrent());
+                                 << '/' << readyProjectedError[_BR] << '/' << axis[_BR].getMotorPower() << '/' << axis[_BR].getMotorCurrent());
                     }
                 }
             }
@@ -440,6 +451,87 @@ double Maslow_::getTargetZ() {
 }
 
 //updates motor powers for all axis, based on targets set by setTargets()
+bool Maslow_::recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float zPosition) {
+    using namespace Kinematics;
+    MaslowKinematics* kinematics = getMaslowKinematics();
+
+    double actual[ARM_COUNT] = {};
+    double target[ARM_COUNT] = {};
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        actual[arm] = axis[arm].getPosition();
+        target[arm] = beltTargets[arm];
+    }
+
+    if (!kinematics) {
+        readyCoordinationValid = false;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) readyProjectedError[arm] = target[arm] - actual[arm];
+        recomputePID();
+        return false;
+    }
+
+    // Recover the planner's Cartesian target from its internally consistent
+    // belt targets. The existing forward transform uses TL/TR only here, which
+    // is exact for planner-generated targets and avoids solving from noisy
+    // physical measurements.
+    float motorTarget[MAX_N_AXIS] = {};
+    float cartesianTarget[MAX_N_AXIS] = {};
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) motorTarget[arm] = beltTargets[arm];
+    motorTarget[4] = zPosition;
+    kinematics->motors_to_cartesian(cartesianTarget, motorTarget, 5);
+
+    const float x = cartesianTarget[X_AXIS] * scaleX;
+    const float y = cartesianTarget[Y_AXIS] * scaleY;
+    const float z = zPosition;
+    if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) {
+        readyCoordinationValid = false;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) readyProjectedError[arm] = target[arm] - actual[arm];
+        recomputePID();
+        return false;
+    }
+
+    // Numerical derivatives deliberately call the production belt geometry so
+    // anchor heights, material thickness, scale factors, and fixed-Z settings
+    // stay identical to the kinematics used by the planner.
+    constexpr double epsilonMm = 0.25;
+    double jacobian[ARM_COUNT][ReadyMotionCoordinator::CartesianDimensions] = {};
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        jacobian[arm][0] =
+            (kinematics->compute(arm, x + epsilonMm * scaleX, y, z) -
+             kinematics->compute(arm, x - epsilonMm * scaleX, y, z)) /
+            (2.0 * epsilonMm);
+        jacobian[arm][1] =
+            (kinematics->compute(arm, x, y + epsilonMm * scaleY, z) -
+             kinematics->compute(arm, x, y - epsilonMm * scaleY, z)) /
+            (2.0 * epsilonMm);
+        jacobian[arm][2] =
+            (kinematics->compute(arm, x, y, z + epsilonMm) -
+             kinematics->compute(arm, x, y, z - epsilonMm)) /
+            (2.0 * epsilonMm);
+    }
+
+    const auto coordinated = ReadyMotionCoordinator::compute(actual, target, jacobian);
+    readyCoordinationValid = coordinated.valid;
+    readyCoordinationRank = coordinated.rank;
+    readyResidualRms = coordinated.residualRms;
+    readyCommonScale = coordinated.commonScale;
+
+    if (!coordinated.valid) {
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) readyProjectedError[arm] = target[arm] - actual[arm];
+        recomputePID();
+        return false;
+    }
+
+    targetX = cartesianTarget[X_AXIS];
+    targetY = cartesianTarget[Y_AXIS];
+    targetZ = zPosition;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        readyProjectedError[arm] = coordinated.projectedError[arm];
+        axis[arm].driveCoordinatedPWM(coordinated.duty[arm]);
+    }
+    digitalWrite(coolingFanPin, HIGH);
+    return true;
+}
+
 void Maslow_::recomputePID() {
     axis[_BL].recomputePID();
     axis[_BR].recomputePID();
@@ -1304,19 +1396,28 @@ void Maslow_::safety_control() {
         } else
             axisSlackCounter[i] = 0;
 
+        // A four-belt machine has one redundant length constraint. In READY the
+        // coordinator removes that non-Cartesian residual, so safety must watch
+        // the error the motors are actually being asked to correct rather than
+        // tripping on a harmless frame/stretch inconsistency.
+        const double controlledPositionError =
+            calibration.currentState == READY_TO_CUT && readyCoordinationValid
+                ? -readyProjectedError[i]
+                : axis[i].getPositionError();
+
         //If the motor has a position error greater than 1mm and we are running a file or jogging
-        if ((abs(axis[i].getPositionError()) > 1) && (sys.state() == State::Jog || sys.state() == State::Cycle) && !tick[i]) {
+        if ((abs(controlledPositionError) > 1) && (sys.state() == State::Jog || sys.state() == State::Cycle) && !tick[i]) {
             // log_error("Position error on " << axis_id_to_label(i).c_str() << " axis exceeded 1mm, error is " << axis[i].getPositionError()
             //                                << "mm");
             tick[i] = true;
         }
 
         //If the motor has a position error greater than 15mm and we are running a file or jogging
-        previousPositionError[i] = axis[i].getPositionError();
-        if ((abs(axis[i].getPositionError()) > 15) && (sys.state() == State::Cycle)) {
+        previousPositionError[i] = controlledPositionError;
+        if ((abs(controlledPositionError) > 15) && (sys.state() == State::Cycle)) {
             positionErrorCounter[i]++;
             log_warn("Position error on " << axis_id_to_label(i).c_str() << " axis exceeded 15mm while running. Error is "
-                                          << axis[i].getPositionError() << "mm" << " Counter: " << positionErrorCounter[i]);
+                                          << controlledPositionError << "mm" << " Counter: " << positionErrorCounter[i]);
             log_warn("Previous error was " << previousPositionError[i] << "mm");
 
             if (positionErrorCounter[i] > 5) {

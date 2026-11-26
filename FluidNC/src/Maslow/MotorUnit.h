@@ -37,6 +37,9 @@ public:
         return encoderDiagnosticInitialized && (now - encoderDiagnosticLastTime) <= 100;
     }
     double   recomputePID();
+    // READY_TO_CUT coordinator output. This bypasses the independent belt PID
+    // without changing its state, so calibration continues to use recomputePID().
+    double   driveCoordinatedPWM(double command);
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
     bool     comply();
