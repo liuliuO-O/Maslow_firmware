@@ -71,6 +71,8 @@ namespace MotorDrivers {
     public:
         TrinamicBase() = default;
 
+        uint16_t microsteps() const override { return static_cast<uint16_t>(_microsteps); }
+
         void group(Configuration::HandlerBase& handler) override {
             StandardStepper::group(handler);
 

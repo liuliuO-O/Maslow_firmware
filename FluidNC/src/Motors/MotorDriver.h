@@ -93,6 +93,11 @@ namespace MotorDrivers {
         // Test for a real motor as opposed to a NullMotor placeholder
         virtual bool isReal() { return true; }
 
+        // Number of driver microsteps generated for each full motor step.
+        // Ordinary step/dir drivers default to full-step operation; drivers
+        // with runtime-configurable microstepping override this value.
+        virtual uint16_t microsteps() const { return 1; }
+
         // Virtual base classes require a virtual destructor.
         virtual ~MotorDriver() {}
 

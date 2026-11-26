@@ -4,6 +4,7 @@
 #include "Settings.h"
 
 #include "Machine/MachineConfig.h"
+#include "Motors/MotorDriver.h"
 #include "Configuration/RuntimeSetting.h"
 #include "Configuration/AfterParse.h"
 #include "Configuration/Validator.h"
@@ -870,6 +871,106 @@ static Error maslow_stop(const char* value, WebUI::AuthenticationLevel auth_leve
     Maslow.stop();  // Complete cleanup (calibration state, arm reset, etc.)
     return Error::Ok;
 }
+
+// Run the configured MZ motor through the normal FluidNC planner so the
+// configured acceleration, feed rate and UART current settings remain in
+// effect.  A 1.8 degree motor has 200 full steps per
+// mechanical revolution; the configured driver microstep count determines
+// how many STEP pulses are required.  Deriving the distance from both the
+// driver setting and steps_per_mm keeps the command exact when either changes.
+static bool maslow_z_motor_360_not_idle() {
+    return sys.state() != State::Idle;
+}
+
+static Error maslow_z_motor_360(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    constexpr int   maxCycles                 = 100;
+    constexpr float stepsPerMotorRevolution   = 200.0f;
+    constexpr float testFeedMmPerMinute       = 30.0f;
+
+    int cycles = 1;
+    if (value && *value) {
+        char* end = nullptr;
+        long  parsedCycles = strtol(value, &end, 10);
+        while (end && isspace(*end)) {
+            ++end;
+        }
+        if (end == value || (end && *end != '\0')) {
+            return Error::BadNumberFormat;
+        }
+        if (parsedCycles < 1 || parsedCycles > maxCycles) {
+            log_error("$MZ360 cycle count must be from 1 to " << maxCycles);
+            return Error::NumberRange;
+        }
+        cycles = static_cast<int>(parsedCycles);
+    }
+
+    // Maslow stores motor axes as A,B,C,D,Z while G-code still exposes
+    // Cartesian X,Y,Z.  Locate the configured motor Z axis by name instead of
+    // using the Cartesian Z_AXIS index (2, which is the C belt axis here).
+    const char*  zAxisName  = strchr(Machine::Axes::_names, 'Z');
+    const size_t zMotorAxis = zAxisName ? static_cast<size_t>(zAxisName - Machine::Axes::_names) : MAX_N_AXIS;
+    auto* zAxis = zMotorAxis < static_cast<size_t>(config->_axes->_numberAxis) ? config->_axes->_axis[zMotorAxis] : nullptr;
+    if (!zAxis || zAxis->_stepsPerMm <= 0.0f) {
+        log_error("$MZ360 requires a configured Z axis with positive steps_per_mm");
+        return Error::ConfigurationInvalid;
+    }
+
+    auto* zMotor = zAxis->_motors[0];
+    if (!zMotor || !zMotor->_driver || !zMotor->_driver->isReal()) {
+        log_error("$MZ360 requires a real Z motor0 driver");
+        return Error::ConfigurationInvalid;
+    }
+
+    const uint16_t configuredMicrosteps = zMotor->_driver->microsteps();
+    const float    pulsesPerRevolution  = stepsPerMotorRevolution * configuredMicrosteps;
+    const float    revolutionMm         = pulsesPerRevolution / zAxis->_stepsPerMm;
+
+    // Read the current planner motor-space position.  Submitting motor-space
+    // targets keeps A/B/C/D unchanged even when READY_TO_CUT kinematics would
+    // normally compensate belt lengths for a Cartesian Z change.
+    float origin[MAX_N_AXIS] = {};
+    for (int axis = 0; axis < config->_axes->_numberAxis; ++axis) {
+        origin[axis] = steps_to_mpos(get_axis_motor_steps(axis), axis);
+    }
+
+    auto moveZMotorTo = [&](float zTarget) {
+        float target[MAX_N_AXIS] = {};
+        for (int axis = 0; axis < config->_axes->_numberAxis; ++axis) {
+            target[axis] = origin[axis];
+        }
+        target[zMotorAxis] = zTarget;
+
+        plan_line_data_t planData = {};
+        planData.feed_rate        = testFeedMmPerMinute;
+        planData.spindle_speed    = gc_state.spindle_speed;
+        planData.spindle          = gc_state.modal.spindle;
+        planData.coolant          = gc_state.modal.coolant;
+        planData.line_number      = 0;
+        planData.is_jog           = false;
+
+        if (!mc_move_motors(target, &planData)) {
+            return false;
+        }
+        protocol_buffer_synchronize();
+        return !sys.abort();
+    };
+
+    log_info("MZ 360 test: " << cycles << " cycle(s), microsteps " << configuredMicrosteps << ", "
+                              << pulsesPerRevolution << " pulses/rev, " << revolutionMm << " mm/rev");
+
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        if (!moveZMotorTo(origin[zMotorAxis] + revolutionMm)) {
+            return Error::IdleError;
+        }
+        if (!moveZMotorTo(origin[zMotorAxis])) {
+            return Error::IdleError;
+        }
+    }
+
+    log_info("MZ 360 test complete");
+    return Error::Ok;
+}
+
 static Error maslow_telemetry_dump(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (!value || !*value) {
         value = std::string(MASLOW_TELEM_FILE).c_str();
@@ -1140,6 +1241,7 @@ void make_user_commands() {
     new UserCommand("CO", "Config/Overwrite", overwrite_config, anyState);
 
     new UserCommand("STOP", M + "/stop", maslow_stop, anyState);  // experimental
+    new UserCommand("MZ360", M + "/zMotor360", maslow_z_motor_360, maslow_z_motor_360_not_idle);
     // new UserCommand("WDT", M+"/width", maslow_set_width, anyState);
     // new UserCommand("HGT", M+"/height", maslow_set_height, anyState);
     new UserCommand("SFON", M + "/safetyON", maslow_safety_on, anyState);
