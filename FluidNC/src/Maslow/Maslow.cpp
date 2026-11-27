@@ -243,8 +243,31 @@ void Maslow_::update() {
         }
 
         const State readyMotionState = sys.state();
-        if (calibration.currentState != READY_TO_CUT ||
-            (readyMotionState != State::Jog && readyMotionState != State::Cycle && readyMotionState != State::Hold)) {
+        const bool readySystemMotion = readyMotionState == State::Jog || readyMotionState == State::Cycle ||
+                                       readyMotionState == State::Hold;
+        const bool readyDriveGate = calibration.currentState == READY_TO_CUT && readySystemMotion;
+        static bool readyGateInitialized = false;
+        static bool previousReadyDriveGate = false;
+        static State previousReadyMotionState = State::Idle;
+        static int previousReadyCalibrationState = UNKNOWN;
+        if (!readyGateInitialized || readyDriveGate != previousReadyDriveGate ||
+            readyMotionState != previousReadyMotionState || calibration.currentState != previousReadyCalibrationState) {
+            const char* action = readyDriveGate ? "驱动四带协调器"
+                               : readySystemMotion ? "未进入Ready_禁止驱动"
+                               : readyMotionState == State::Homing ? "执行校准归位"
+                               : "非运动状态_停止皮带电机";
+            log_info("READY_GATE 门控 时间ms=" << static_cast<unsigned int>(now)
+                     << " 系统状态=" << stateName(readyMotionState)
+                     << " 校准状态=" << calibration.currentState
+                     << " 允许驱动=" << readyDriveGate
+                     << " 动作=" << action);
+            if (!readyDriveGate) readyLogTargetInitialized = false;
+            readyGateInitialized = true;
+            previousReadyDriveGate = readyDriveGate;
+            previousReadyMotionState = readyMotionState;
+            previousReadyCalibrationState = calibration.currentState;
+        }
+        if (!readyDriveGate) {
             readyCoordinationValid = false;
         }
 
@@ -301,27 +324,76 @@ void Maslow_::update() {
             if (calibration.currentState == READY_TO_CUT) {
                 Maslow.recomputeCoordinatedPID(beltLength, zPosition);
 
-                // Read-only tracking log. Prints actual/target/PWM/current for all
-                // four belts so the next step of READY work can be based on data
-                // instead of guesses. It changes no control behaviour.
+                // 只读协调器诊断，不改变任何电机输出。总览行回答：运动指令经过
+                // 投影后还剩多少，以及四根目标带长能否还原成一致的笛卡尔目标。
+                // 分轴行把原始/投影/残差误差、名义指令、实际桥占空比、速度和
+                // 电流放在一起，用来区分“没下令”“下令但不动”和“状态机停机”。
                 const State motionState = sys.state();
-                if (motionState == State::Jog || motionState == State::Cycle) {
+                if (motionState == State::Jog || motionState == State::Cycle || motionState == State::Hold) {
                     static unsigned long lastReadyTrackLog = 0;
                     if (millis() - lastReadyTrackLog >= 250) {
                         lastReadyTrackLog = millis();
-                        log_info("READY_TRACK state=" << (motionState == State::Jog ? "Jog" : "Cycle")
-                                 << " coordinated=" << readyCoordinationValid
-                                 << " rank=" << readyCoordinationRank
-                                 << " scale=" << readyCommonScale
-                                 << " residual=" << readyResidualRms
-                                 << " TL=" << axis[_TL].getPosition() << '/' << axis[_TL].getTarget()
-                                 << '/' << readyProjectedError[_TL] << '/' << axis[_TL].getMotorPower() << '/' << axis[_TL].getMotorCurrent()
-                                 << " TR=" << axis[_TR].getPosition() << '/' << axis[_TR].getTarget()
-                                 << '/' << readyProjectedError[_TR] << '/' << axis[_TR].getMotorPower() << '/' << axis[_TR].getMotorCurrent()
-                                 << " BL=" << axis[_BL].getPosition() << '/' << axis[_BL].getTarget()
-                                 << '/' << readyProjectedError[_BL] << '/' << axis[_BL].getMotorPower() << '/' << axis[_BL].getMotorCurrent()
-                                 << " BR=" << axis[_BR].getPosition() << '/' << axis[_BR].getTarget()
-                                 << '/' << readyProjectedError[_BR] << '/' << axis[_BR].getMotorPower() << '/' << axis[_BR].getMotorCurrent());
+                        double targetDelta[ARM_COUNT] = {};
+                        unsigned targetMovingMask = 0;
+                        unsigned zeroCommandMask = 0;
+                        unsigned projectionZeroMask = 0;
+                        unsigned driveNoMotionMask = 0;
+                        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                            if (readyLogTargetInitialized) {
+                                targetDelta[arm] = axis[arm].getTarget() - readyPreviousLogTarget[arm];
+                                if (std::fabs(targetDelta[arm]) > 0.01) targetMovingMask |= 1u << arm;
+                            }
+                            if (std::fabs(readyBridgeDuty[arm]) < 0.5) zeroCommandMask |= 1u << arm;
+                            if (std::fabs(readyRawError[arm]) > 0.02 &&
+                                std::fabs(readyProjectedError[arm]) <= 0.02) {
+                                projectionZeroMask |= 1u << arm;
+                            }
+                            if (std::fabs(readyBridgeDuty[arm]) >= 75.0 &&
+                                std::fabs(axis[arm].getBeltSpeed()) < 0.05) {
+                                driveNoMotionMask |= 1u << arm;
+                            }
+                            readyPreviousLogTarget[arm] = axis[arm].getTarget();
+                        }
+                        readyLogTargetInitialized = true;
+                        // 四个掩码均按 TL=1、TR=2、BL=4、BR=8 编码；多个轴相加。
+                        log_info("READY_COORD 协调总览 时间ms=" << static_cast<unsigned int>(millis())
+                                 << " 状态=" << stateName(motionState)
+                                 << " 协调有效=" << readyCoordinationValid
+                                 << " 投影秩=" << readyCoordinationRank
+                                 << " 笛卡尔目标XYZ=" << readyCartesianTarget[0] << '/' << readyCartesianTarget[1] << '/'
+                                 << readyCartesianTarget[2]
+                                 << " 目标反解RMS=" << readyTargetFitRms
+                                 << " 原始误差RMS=" << readyRawRms
+                                 << " 投影误差RMS=" << readyProjectedRms
+                                 << " 被丢残差RMS=" << readyResidualRms
+                                 << " 投影保留比例=" << readyRetainedRatio
+                                 << " 统一限幅比例=" << readyCommonScale
+                                 << " 目标推进掩码=" << targetMovingMask
+                                 << " 零指令掩码=" << zeroCommandMask
+                                 << " 被投影清零掩码=" << projectionZeroMask
+                                 << " 有驱动无位移掩码=" << driveNoMotionMask
+                                 << " 掩码位=TL1_TR2_BL4_BR8");
+                        log_info("READY_AXIS 分轴数据 列=实测,目标,目标增量,原始误差,投影误差,残差,名义指令,桥占空比,带速,电流"
+                                 << " TL=" << axis[_TL].getPosition() << ',' << axis[_TL].getTarget()
+                                 << ',' << targetDelta[_TL] << ',' << readyRawError[_TL] << ',' << readyProjectedError[_TL]
+                                 << ',' << readyResidualError[_TL] << ',' << readyNominalDuty[_TL]
+                                 << ',' << readyBridgeDuty[_TL] << ',' << axis[_TL].getBeltSpeed()
+                                 << ',' << axis[_TL].getMotorCurrent()
+                                 << " TR=" << axis[_TR].getPosition() << ',' << axis[_TR].getTarget()
+                                 << ',' << targetDelta[_TR] << ',' << readyRawError[_TR] << ',' << readyProjectedError[_TR]
+                                 << ',' << readyResidualError[_TR] << ',' << readyNominalDuty[_TR]
+                                 << ',' << readyBridgeDuty[_TR] << ',' << axis[_TR].getBeltSpeed()
+                                 << ',' << axis[_TR].getMotorCurrent()
+                                 << " BL=" << axis[_BL].getPosition() << ',' << axis[_BL].getTarget()
+                                 << ',' << targetDelta[_BL] << ',' << readyRawError[_BL] << ',' << readyProjectedError[_BL]
+                                 << ',' << readyResidualError[_BL] << ',' << readyNominalDuty[_BL]
+                                 << ',' << readyBridgeDuty[_BL] << ',' << axis[_BL].getBeltSpeed()
+                                 << ',' << axis[_BL].getMotorCurrent()
+                                 << " BR=" << axis[_BR].getPosition() << ',' << axis[_BR].getTarget()
+                                 << ',' << targetDelta[_BR] << ',' << readyRawError[_BR] << ',' << readyProjectedError[_BR]
+                                 << ',' << readyResidualError[_BR] << ',' << readyNominalDuty[_BR]
+                                 << ',' << readyBridgeDuty[_BR] << ',' << axis[_BR].getBeltSpeed()
+                                 << ',' << axis[_BR].getMotorCurrent());
                     }
                 }
             }
@@ -451,6 +523,14 @@ double Maslow_::getTargetZ() {
 }
 
 //updates motor powers for all axis, based on targets set by setTargets()
+static double readyEffectiveBridgeDuty(double command) {
+    const long rounded = static_cast<long>(std::lround(std::clamp(command, -1023.0, 1023.0)));
+    if (rounded == 0) return 0.0;
+    const long magnitude = rounded < 0 ? -rounded : rounded;
+    const long mapped = 75 + magnitude * (1023 - 75) / 1023;
+    return rounded < 0 ? -static_cast<double>(mapped) : static_cast<double>(mapped);
+}
+
 bool Maslow_::recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float zPosition) {
     using namespace Kinematics;
     MaslowKinematics* kinematics = getMaslowKinematics();
@@ -460,12 +540,29 @@ bool Maslow_::recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float 
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         actual[arm] = axis[arm].getPosition();
         target[arm] = beltTargets[arm];
+        readyRawError[arm] = target[arm] - actual[arm];
+        readyProjectedError[arm] = readyRawError[arm];
+        readyResidualError[arm] = 0.0;
+        readyNominalDuty[arm] = 0.0;
+        readyBridgeDuty[arm] = 0.0;
     }
+    readyCoordinationRank = 0;
+    readyRawRms = 0.0;
+    readyProjectedRms = 0.0;
+    readyResidualRms = 0.0;
+    readyRetainedRatio = 1.0;
+    readyCommonScale = 1.0;
+    readyTargetFitRms = 0.0;
+    readyCartesianTarget[0] = readyCartesianTarget[1] = 0.0f;
+    readyCartesianTarget[2] = zPosition;
 
     if (!kinematics) {
         readyCoordinationValid = false;
-        for (int arm = _TL; arm < ARM_COUNT; ++arm) readyProjectedError[arm] = target[arm] - actual[arm];
         recomputePID();
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            readyNominalDuty[arm] = axis[arm].getMotorPower();
+            readyBridgeDuty[arm] = readyEffectiveBridgeDuty(readyNominalDuty[arm]);
+        }
         return false;
     }
 
@@ -482,12 +579,25 @@ bool Maslow_::recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float 
     const float x = cartesianTarget[X_AXIS] * scaleX;
     const float y = cartesianTarget[Y_AXIS] * scaleY;
     const float z = zPosition;
+    readyCartesianTarget[0] = cartesianTarget[X_AXIS];
+    readyCartesianTarget[1] = cartesianTarget[Y_AXIS];
+    readyCartesianTarget[2] = zPosition;
     if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) {
         readyCoordinationValid = false;
-        for (int arm = _TL; arm < ARM_COUNT; ++arm) readyProjectedError[arm] = target[arm] - actual[arm];
         recomputePID();
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            readyNominalDuty[arm] = axis[arm].getMotorPower();
+            readyBridgeDuty[arm] = readyEffectiveBridgeDuty(readyNominalDuty[arm]);
+        }
         return false;
     }
+
+    double targetFitSquared = 0.0;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        const double fitError = target[arm] - kinematics->compute(arm, x, y, z);
+        targetFitSquared += fitError * fitError;
+    }
+    readyTargetFitRms = std::sqrt(targetFitSquared / ARM_COUNT);
 
     // Numerical derivatives deliberately call the production belt geometry so
     // anchor heights, material thickness, scale factors, and fixed-Z settings
@@ -512,12 +622,18 @@ bool Maslow_::recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float 
     const auto coordinated = ReadyMotionCoordinator::compute(actual, target, jacobian);
     readyCoordinationValid = coordinated.valid;
     readyCoordinationRank = coordinated.rank;
+    readyRawRms = coordinated.rawRms;
+    readyProjectedRms = coordinated.projectedRms;
     readyResidualRms = coordinated.residualRms;
+    readyRetainedRatio = coordinated.retainedRatio;
     readyCommonScale = coordinated.commonScale;
 
     if (!coordinated.valid) {
-        for (int arm = _TL; arm < ARM_COUNT; ++arm) readyProjectedError[arm] = target[arm] - actual[arm];
         recomputePID();
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            readyNominalDuty[arm] = axis[arm].getMotorPower();
+            readyBridgeDuty[arm] = readyEffectiveBridgeDuty(readyNominalDuty[arm]);
+        }
         return false;
     }
 
@@ -525,7 +641,11 @@ bool Maslow_::recomputeCoordinatedPID(const float beltTargets[ARM_COUNT], float 
     targetY = cartesianTarget[Y_AXIS];
     targetZ = zPosition;
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        readyRawError[arm] = coordinated.rawError[arm];
         readyProjectedError[arm] = coordinated.projectedError[arm];
+        readyResidualError[arm] = coordinated.residual[arm];
+        readyNominalDuty[arm] = coordinated.duty[arm];
+        readyBridgeDuty[arm] = readyEffectiveBridgeDuty(coordinated.duty[arm]);
         axis[arm].driveCoordinatedPWM(coordinated.duty[arm]);
     }
     digitalWrite(coolingFanPin, HIGH);

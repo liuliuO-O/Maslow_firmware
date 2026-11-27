@@ -24,10 +24,14 @@ public:
     struct Result {
         bool   valid = false;
         int    rank = 0;
+        double rawError[BeltCount] = {};
         double projectedError[BeltCount] = {};
         double residual[BeltCount] = {};
         double duty[BeltCount] = {};
+        double rawRms = 0.0;
+        double projectedRms = 0.0;
         double residualRms = 0.0;
+        double retainedRatio = 1.0;
         double commonScale = 1.0;
     };
 
@@ -38,10 +42,9 @@ public:
         Result result;
         if (!(std::isfinite(kp) && kp > 0.0 && std::isfinite(maxPwm) && maxPwm > 0.0)) return result;
 
-        double rawError[BeltCount] = {};
         for (int belt = 0; belt < BeltCount; ++belt) {
             if (!(std::isfinite(actual[belt]) && std::isfinite(target[belt]))) return result;
-            rawError[belt] = target[belt] - actual[belt];
+            result.rawError[belt] = target[belt] - actual[belt];
         }
 
         // Modified Gram-Schmidt gives an orthonormal basis for the columns of
@@ -73,23 +76,40 @@ public:
 
         for (int vector = 0; vector < result.rank; ++vector) {
             double component = 0.0;
-            for (int belt = 0; belt < BeltCount; ++belt) component += rawError[belt] * basis[vector][belt];
+            for (int belt = 0; belt < BeltCount; ++belt) component += result.rawError[belt] * basis[vector][belt];
             for (int belt = 0; belt < BeltCount; ++belt) result.projectedError[belt] += component * basis[vector][belt];
         }
 
+        double rawSquared = 0.0;
+        double projectedSquared = 0.0;
         double residualSquared = 0.0;
         double largestUnscaledDuty = 0.0;
         for (int belt = 0; belt < BeltCount; ++belt) {
-            result.residual[belt] = rawError[belt] - result.projectedError[belt];
+            result.residual[belt] = result.rawError[belt] - result.projectedError[belt];
+            rawSquared += result.rawError[belt] * result.rawError[belt];
+            projectedSquared += result.projectedError[belt] * result.projectedError[belt];
             residualSquared += result.residual[belt] * result.residual[belt];
             if (std::fabs(result.projectedError[belt]) <= deadbandMm) result.projectedError[belt] = 0.0;
             largestUnscaledDuty = std::max(largestUnscaledDuty, std::fabs(kp * result.projectedError[belt]));
         }
 
+        result.rawRms = std::sqrt(rawSquared / BeltCount);
+        result.projectedRms = std::sqrt(projectedSquared / BeltCount);
         result.residualRms = std::sqrt(residualSquared / BeltCount);
+        if (rawSquared > 1e-12) result.retainedRatio = std::sqrt(projectedSquared / rawSquared);
+
+        // Diagnostic only: report how much a global limit would have scaled the
+        // outputs. This value is logged but no longer applied to the duty cycle.
         if (largestUnscaledDuty > maxPwm) result.commonScale = maxPwm / largestUnscaledDuty;
+
+        // Per-belt clamping replaces the old global commonScale. A single diverging
+        // belt (e.g. a TR/BL anchor residual that a fixed-Z planner can never reach)
+        // used to scale ALL four motors down to ~5% via one shared factor, stalling
+        // the whole machine. Clamping each belt independently keeps healthy axes at
+        // full authority while the diverging belt simply saturates on its own.
         for (int belt = 0; belt < BeltCount; ++belt) {
-            result.duty[belt] = kp * result.projectedError[belt] * result.commonScale;
+            const double unscaledDuty = kp * result.projectedError[belt];
+            result.duty[belt] = std::clamp(unscaledDuty, -maxPwm, maxPwm);
         }
         result.valid = true;
         return result;

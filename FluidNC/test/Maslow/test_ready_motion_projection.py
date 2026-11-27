@@ -35,9 +35,14 @@ int main() {
     check(result.valid && result.rank == 2, "fixed-Z projection rank");
     const double expected[4] = {-5, -1, 1, 5};
     for (int i = 0; i < 4; ++i) {
+        check(std::fabs(result.rawError[i] - target[i]) < 1e-9, "raw error diagnostic changed");
         check(std::fabs(result.projectedError[i] - expected[i]) < 1e-9, "unreachable residual not removed");
         check(std::fabs(result.residual[i] - 5) < 1e-9, "residual diagnostic changed");
     }
+    check(std::fabs(result.rawRms - std::sqrt(38.0)) < 1e-9, "raw RMS diagnostic changed");
+    check(std::fabs(result.projectedRms - std::sqrt(13.0)) < 1e-9, "projected RMS diagnostic changed");
+    check(std::fabs(result.residualRms - 5.0) < 1e-9, "residual RMS diagnostic changed");
+    check(std::fabs(result.retainedRatio - std::sqrt(13.0 / 38.0)) < 1e-9, "retained ratio diagnostic changed");
 
     // A large request must scale every channel by one factor. Independent
     // clipping would turn 4:2:1 into 1:1:1 and break the Cartesian direction.
@@ -77,6 +82,12 @@ int main() {
         self.assertIn("ReadyMotionCoordinator::compute(actual, target, jacobian)", maslow)
         self.assertIn("axis[arm].driveCoordinatedPWM(coordinated.duty[arm])", maslow)
         self.assertIn("readyProjectedError[i]", maslow)
+        self.assertIn('log_info("READY_GATE 门控 时间ms="', maslow)
+        self.assertIn('log_info("READY_COORD 协调总览 时间ms="', maslow)
+        self.assertIn('log_info("READY_AXIS 分轴数据 列=', maslow)
+        self.assertIn("目标反解RMS=", maslow)
+        self.assertIn("目标推进掩码=", maslow)
+        self.assertIn("readyEffectiveBridgeDuty", maslow)
         self.assertIn("double MotorUnit::driveCoordinatedPWM", motor)
 
 

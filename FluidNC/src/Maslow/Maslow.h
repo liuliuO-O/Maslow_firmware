@@ -195,14 +195,24 @@ private:
     unsigned int  panicCount       = 0;
     bool          watchdogFired    = false;
 
-    // READY_TO_CUT coordinated controller diagnostics. Safety checks use the
-    // reachable projected error instead of the mutually contradictory raw
-    // four-belt residual whenever the coordinator produced a valid solution.
+    // READY_TO_CUT 四带协调器诊断量。只记录数据，不参与控制决策；安全检查在
+    // 协调结果有效时仍使用可实现的投影误差，而不是互相矛盾的四带原始残差。
     bool   readyCoordinationValid = false;
     int    readyCoordinationRank = 0;
+    double readyRawError[ARM_COUNT] = {};
     double readyProjectedError[ARM_COUNT] = {};
+    double readyResidualError[ARM_COUNT] = {};
+    double readyNominalDuty[ARM_COUNT] = {};
+    double readyBridgeDuty[ARM_COUNT] = {};
+    double readyRawRms = 0.0;
+    double readyProjectedRms = 0.0;
     double readyResidualRms = 0.0;
+    double readyRetainedRatio = 1.0;
     double readyCommonScale = 1.0;
+    double readyTargetFitRms = 0.0;
+    float  readyCartesianTarget[3] = {};
+    bool   readyLogTargetInitialized = false;
+    double readyPreviousLogTarget[ARM_COUNT] = {};
 
     //Stores a reference to the global system runtime function to be called when blocking operations are needed
     void (*_sys_rt)() = nullptr;
