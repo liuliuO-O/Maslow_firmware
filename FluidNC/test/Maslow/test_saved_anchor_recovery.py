@@ -19,6 +19,8 @@ class SavedAnchorRecoveryTest(unittest.TestCase):
             'bool Calibration::failApplyTension(',
             'bool Calibration::applyTensionFeedbackHealthy(',
             'bool Calibration::updateApplyTensionHold(',
+            'bool Calibration::updateReadyTensionHold(',
+            'void Calibration::beginReadyTensionHold(',
             'bool Calibration::savedAnchorHoldSettled(',
             'bool Calibration::keepSettledSavedAnchorHold(',
             'void Calibration::logSavedAnchorSettling(',
@@ -29,6 +31,7 @@ class SavedAnchorRecoveryTest(unittest.TestCase):
             'void Calibration::resetMotionStallTracking(',
             'bool Calibration::beginSavedAnchorMotionSettling(',
             'bool Calibration::maintainSavedAnchorHold(',
+            'bool Calibration::updateApplyTensionRelease(',
             'bool Calibration::takeSlackFunc(',
             'bool Calibration::all_axis_homed(',
             'bool Calibration::allAxisExtended(',
@@ -70,6 +73,24 @@ class SavedAnchorRecoveryTest(unittest.TestCase):
     def test_jammed_axis_is_named_and_stops_driving_instead_of_timing_out(self):
         self.check('settle_stall')
 
+    def test_geometry_retry_can_recover_and_bounds_release_failures(self):
+        self.check('release_retry')
+
+    def test_long_preload_continues_while_retracting_then_samples(self):
+        self.check('long_preload')
+
+    def test_preload_progress_is_directional_bounded_and_wrap_safe(self):
+        self.check('preload_progress')
+
+    def test_accepted_endpoint_yields_to_inward_tension_wait(self):
+        self.check('accepted_wait')
+
+    def test_wait_still_stops_on_drift_feedback_loss_and_missing_load(self):
+        self.check('wait_faults')
+
+    def test_partial_output_without_progress_also_yields(self):
+        self.check('partial_wait')
+
     def test_repeated_settle_misses_void_the_reference_after_three(self):
         self.check('settle_streak')
 
@@ -102,6 +123,7 @@ enum class State { Idle, Homing, Alarm };
 struct { State value=State::Idle; void set_state(State s){value=s;} State state() const {return value;} } sys;
 struct Axis {
     double position=0, target=0, settledLength=0, pwm=0, velocity=0, assist=0;
+    double holdOverride=std::numeric_limits<double>::quiet_NaN(), currentOverride=-1;
     bool fresh=true, holdHealthy=true, noCurrent=false;
     int pulls=0, holds=0, finishAfter=1, targets=0;
     uint32_t failures=0, steps=0;
@@ -117,7 +139,7 @@ struct Axis {
     void resetPID() {}
     void resetSettleHold() {}
     void setTarget(double p) { target=p; ++targets; }
-    double getMotorCurrent() const { return noCurrent ? 0 : pulls>=finishAfter && pwm<0 ? 765 : 250; }
+    double getMotorCurrent() const { return currentOverride >= 0 ? currentOverride : noCurrent ? 0 : pulls>=finishAfter && pwm<0 ? 765 : 250; }
     double getBeltSpeed() const { return 0; }
     double getCalibrationHoldVelocity() const { return velocity; }
     double getCalibrationHoldAssist() const { return assist; }
@@ -129,6 +151,7 @@ struct Axis {
     bool recomputeCalibrationHold() {
         ++holds;
         pwm=std::clamp(300*(target-position),-MaslowCalibrationHold::maxDrivePWM,MaslowCalibrationHold::maxDrivePWM);
+        if (std::isfinite(holdOverride)) pwm=holdOverride;
         return holdHealthy;
     }
 };
@@ -179,6 +202,7 @@ struct FieldGeometry {
 float mpos[5]={0,0,3,0,0};
 float* get_mpos() {return mpos;}
 int readyTransitions=0;
+bool releaseStuck=false;
 Calibration::Calibration() {}
 void Calibration::printCurrentState() {}
 bool Calibration::requestStateChange(int state) {
@@ -196,6 +220,7 @@ void prepare(double x=12, double y=-8, double bias=0) {
     c.retractCurrentThreshold=850;
     sys.set_state(State::Idle);
     readyTransitions=0;
+    releaseStuck=false;
     logs.clear();
     for (int a=0;a<4;++a) {
         auto& axis=Maslow.axis[a];
@@ -212,7 +237,11 @@ void begin() {
     sys.set_state(State::Homing);
 }
 bool tick(uint32_t elapsed=25) {
-    clockMs+=elapsed; return Maslow.calibration.takeSlackFunc();
+    clockMs+=elapsed;
+    if(Maslow.calibration.applyTensionRecovery.retryReleasing && !releaseStuck) {
+        for(auto& a:Maslow.axis) if(a.pwm>0) a.position+=std::min(.1,std::max(0.,a.target-a.position));
+    }
+    return Maslow.calibration.takeSlackFunc();
 }
 void prime() {
     for (int i=0;i<100 && !Maslow.calibration.applyTensionRecovery.sampling;++i) assert(!tick());
@@ -220,7 +249,7 @@ void prime() {
 }
 void finish() {
     bool done=false;
-    for (int i=0;i<600 && !done;++i) done=tick();
+    for (int i=0;i<1600 && !done;++i) done=tick();
     assert(done);
 }
 // Quality failures hand control back as Idle/EXTENDEDOUT and keep the reference;
@@ -231,6 +260,24 @@ void stopped(int expectedState, bool homed, State expectedSys=State::Alarm) {
     assert(sys.value==expectedSys && readyTransitions==0);
     assert(!c.applyTensionRecovery.active && !c.savedAnchorHoldActive);
     for (const auto& a:Maslow.axis) assert(a.pwm==0);
+}
+void acceptedEndpoint(bool saturated=true) {
+    prepare(); begin(); finish();
+    auto& c=Maslow.calibration;
+    assert(c.beginSavedAnchorMotionSettling());
+    Maslow.axis[_TR].position=Maslow.axis[_TR].target+2.188;
+    Maslow.axis[_BR].position=Maslow.axis[_BR].target-.596;
+    assert(c.maintainSavedAnchorHold());
+    clockMs+=100;
+    assert(c.maintainSavedAnchorHold());
+    assert(c.applyTensionRecovery.endpointAccepted);
+    if(saturated) Maslow.axis[_TR].holdOverride=-800;
+    for(auto& a:Maslow.axis) { a.finishAfter=100000; a.currentOverride=765; }
+    for(int i=0;i<140 && !c.applyTensionRecovery.readyTensionHold;++i) {
+        clockMs+=25;
+        assert(c.maintainSavedAnchorHold());
+    }
+    assert(c.applyTensionRecovery.readyTensionHold);
 }
 int main(int argc,char**argv) {
     assert(argc==2);
@@ -252,7 +299,8 @@ int main(int argc,char**argv) {
         finish();
         assert(readyTransitions==1 && c.currentState==READY_TO_CUT && sys.value==State::Idle);
         assert(c.applyTensionRecovery.snapshots==6 && c.savedAnchorHoldActive);
-        assert(clockMs<6000);
+        // Recent travel adds at most one progress window before stable capture.
+        assert(clockMs<6000+MaslowSavedAnchorRecovery::preloadProgressWindowMs);
         bool recoveredOffCenter=false;
         for (const auto& message : logs) {
             if (message.find("RESTORE fit converged=1 x=173 y=-107")!=std::string::npos) recoveredOffCenter=true;
@@ -329,6 +377,93 @@ int main(int argc,char**argv) {
         assert(sys.value==State::Idle && c.currentState==EXTENDEDOUT && c.all_axis_homed());
         assert(!c.savedAnchorHoldActive && c.settleFailureStreak==0 && Maslow.staleMarks==0);
         for (const auto& a : Maslow.axis) assert(a.pwm==0);
+    } else if (scenario=="preload_progress") {
+        MaslowSavedAnchorRecovery::PreloadProgress p;
+        p.reset(10,100);
+        assert(!p.update(510,98)); // Strictly more than 2 mm.
+        assert(p.update(1010,97.9) && p.recent(1010));
+        assert(!p.recent(2011));
+        assert(!p.update(2011,97.8)); // Old observations do not renew a timeout.
+        assert(!p.update(2030,100)); // Outward travel is not progress.
+        assert(!p.update(2050,98)); // Nor returning to a previous length.
+        assert(p.update(2090,95.7));
+        p.reset(100,100);
+        for(int i=1;i<=20;++i) assert(!p.update(100+i*100,100-i*.1)); // Slow drift <2 mm/s.
+        assert(!p.recent(2100));
+        p.reset(UINT32_MAX-500,100);
+        assert(p.update(499,97.9) && p.recent(500));
+        assert(!p.recent(1500));
+    } else if (scenario=="long_preload") {
+        prepare();
+        auto& longBelt=Maslow.axis[_BR];
+        longBelt.position=longBelt.settledLength+720;
+        longBelt.finishAfter=100000;
+        longBelt.currentOverride=250;
+        begin();
+        const double start=longBelt.position;
+        // 8 mm/s for 80 s: exceeds both former time limits and 300 mm.
+        for(int i=0;i<3200;++i) {
+            longBelt.position-=.2;
+            assert(!tick());
+            assert(c.currentState==TAKING_SLACK && !c.applyTensionRecovery.sampling);
+            assert(longBelt.pwm<=0);
+        }
+        assert(start-longBelt.position>639);
+        assert(std::fabs(c.applyTensionRecovery.startLength[_BR]-start)<.001);
+        assert(c.applyTensionRecovery.retractionCheckpoint[_BR]<start-600);
+        assert(std::any_of(logs.begin(),logs.end(),[](const auto& s) {
+            return s.find("RESTORE_PRELOAD_CONTINUE belt=3")!=std::string::npos;
+        }));
+        // A long run that stops making progress is still bounded.
+        longBelt.currentOverride=765;
+        longBelt.position=longBelt.settledLength;
+        // This final observation exceeds the last distance segment but has
+        // recent measured inward progress, so it renews just like normal travel.
+        longBelt.finishAfter=1;
+        prime(); finish();
+        assert(c.currentState==READY_TO_CUT && c.savedAnchorHoldActive && clockMs>80000);
+        prepare();
+        for(auto& a:Maslow.axis) {a.finishAfter=100000; a.currentOverride=250;}
+        begin();
+        for(int i=0;i<1400;++i) {Maslow.axis[_BR].position-=.2; assert(!tick());}
+        const auto last=c.applyTensionRecovery.lastPreloadProgress;
+        bool done=false;
+        for(int i=0;i<1600 && !done;++i) done=tick();
+        assert(done && clockMs-last>=30000 && c.currentState==EXTENDEDOUT);
+    } else if (scenario=="accepted_wait" || scenario=="partial_wait") {
+        acceptedEndpoint(scenario=="accepted_wait");
+        double targets[4];
+        for(int i=0;i<4;++i) targets[i]=Maslow.axis[i].target;
+        for(int i=0;i<120;++i) { clockMs+=25; assert(c.maintainSavedAnchorHold()); }
+        assert(c.currentState==READY_TO_CUT && c.savedAnchorHoldActive && sys.value==State::Idle);
+        assert(c.settleFailureStreak==0 && Maslow.staleMarks==0);
+        for(int i=0;i<4;++i) {
+            assert(Maslow.axis[i].target==targets[i]);
+            assert(Maslow.axis[i].pwm<=0 && Maslow.axis[i].pwm>=-800);
+        }
+        assert(c.beginSavedAnchorMotionSettling());
+        assert(!c.applyTensionRecovery.readyTensionHold && !c.applyTensionRecovery.endpointAccepted);
+        // The next move's out-of-band jam is still fatal.
+        Maslow.axis[_TR].position=Maslow.axis[_TR].target+3.4;
+        bool alive=true;
+        for(int i=0;i<80 && alive;++i) {clockMs+=25; alive=c.maintainSavedAnchorHold();}
+        assert(!alive && c.currentState==EXTENDEDOUT && !c.savedAnchorHoldActive);
+    } else if (scenario=="wait_faults") {
+        acceptedEndpoint();
+        Maslow.axis[_BR].position=Maslow.axis[_BR].target-2.6;
+        clockMs+=25; assert(!c.maintainSavedAnchorHold());
+        assert(c.currentState==EXTENDEDOUT && !c.savedAnchorHoldActive);
+        for(const auto& a:Maslow.axis) assert(a.pwm==0);
+        acceptedEndpoint();
+        Maslow.axis[_TR].fresh=false;
+        clockMs+=25; c.maintainSavedAnchorHold();
+        assert(c.currentState==UNKNOWN && sys.value==State::Alarm);
+        acceptedEndpoint();
+        Maslow.axis[_BR].currentOverride=0;
+        bool alive=true;
+        for(int i=0;i<400 && alive;++i) {clockMs+=25; alive=c.maintainSavedAnchorHold();}
+        assert(!alive && c.currentState==EXTENDEDOUT && !c.savedAnchorHoldActive);
+        for(const auto& a:Maslow.axis) assert(a.pwm==0);
     } else if (scenario=="settle_streak") {
         prepare(); begin(); finish();
         // The first two misses keep the reference so Apply Tension can be retried
@@ -385,7 +520,7 @@ int main(int argc,char**argv) {
         Maslow.axis[2].failures += MaslowCalibrationStability::maxTransientEncoderReadFailures;
         assert(tick());stopped(UNKNOWN,false);
         prepare();begin();prime();Maslow.axis[3].fresh=false;assert(tick());stopped(UNKNOWN,false);
-        prepare();begin();Maslow.axis[0].position-=301;assert(tick());stopped(EXTENDEDOUT,true,State::Idle);
+        prepare();begin();Maslow.axis[0].position-=301;assert(tick(1001));stopped(EXTENDEDOUT,true,State::Idle);
         prepare();begin();assert(tick(30000));stopped(EXTENDEDOUT,true,State::Idle);
         prepare();begin();assert(tick(60000));stopped(EXTENDEDOUT,true,State::Idle);
 
@@ -405,6 +540,31 @@ int main(int argc,char**argv) {
 
         prepare();begin();prime();Maslow.axis[0].position+=8;
         assert(!tick());assert(tick(1500));stopped(EXTENDEDOUT,true,State::Idle);
+    } else if (scenario=="release_retry") {
+        prepare(12,-8,6); begin();
+        while(!c.applyTensionRecovery.retryReleasing) assert(!tick());
+        assert(c.applyTensionRecovery.geometryRetries==1 && readyTransitions==0);
+        for(int arm=0;arm<4;++arm) assert(std::fabs(Maslow.axis[arm].target-c.applyTensionRecovery.releaseLength[arm]-2)<.001);
+        // A friction-related length error clears on the next tensioning pass.
+        Maslow.axis[0].settledLength-=6;
+        finish();
+        assert(c.currentState==READY_TO_CUT && readyTransitions==1);
+        assert(c.applyTensionRecovery.geometryRetries==1);
+        assert(std::any_of(logs.begin(),logs.end(),[](const auto& s){return s.find("RESTORE_BELT belt=BL")!=std::string::npos;}));
+        prepare(12,-8,6); begin();
+        while(!c.applyTensionRecovery.retryReleasing) assert(!tick());
+        releaseStuck=true; finish();
+        stopped(EXTENDEDOUT,true,State::Idle);
+        assert(std::any_of(logs.begin(),logs.end(),[](const auto& s){return s.find("cannot release all belts")!=std::string::npos;}));
+        prepare(12,-8,6); begin();
+        while(!c.applyTensionRecovery.retryReleasing) assert(!tick());
+        Maslow.axis[_BR].fresh=false;
+        assert(tick()); stopped(UNKNOWN,false);
+        prepare(12,-8,6); begin(); finish();
+        stopped(EXTENDEDOUT,true,State::Idle);
+        unsigned releases=0;
+        for(const auto& s:logs) if(s.find("RESTORE_RETRY phase=release")!=std::string::npos) ++releases;
+        assert(releases==2);
     } else if (scenario=="geometry") {
         // Four lengths within the failed log's printed rounding, including the low-residual case.
         const FieldGeometry field;

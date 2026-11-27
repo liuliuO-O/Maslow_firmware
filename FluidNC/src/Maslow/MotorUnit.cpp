@@ -440,8 +440,46 @@ bool MotorUnit::comply() {
 
 // Pulls_tight and zeros axis; returns true when done
 bool MotorUnit::retract() {
-    if (!pull_tight(Maslow.calibration.retractCurrentThreshold))
+    const uint32_t now = static_cast<uint32_t>(millis());
+    const int threshold = Maslow.calibration.retractCurrentThreshold;
+    if (!hasFreshEncoderFeedback(now) || !std::isfinite(getPosition())) {
+        stop();
+        tightOutcome_ = TIGHT_STALLED;
+        log_error("Retract reference rejected: encoder feedback unavailable");
         return false;
+    }
+    if (!retractConfirming) {
+        if (!pull_tight(threshold)) return false;
+        // A current spike while the belt is travelling is only a candidate.
+        // Hold the load and prove the physical end is stationary before zeroing.
+        retractConfirming = true;
+        retractConfirmSince = now;
+        retractLowLoadSince = 0;
+        retractConfirmLength = getPosition();
+    }
+    motor.backward(tightHoldPwm);
+    _commandPWM = -tightHoldPwm;
+    if (std::fabs(getPosition() - retractConfirmLength) > 0.25) {
+        retractConfirmLength = getPosition();
+        retractConfirmSince = now;
+    }
+    const double load = getMotorCurrent();
+    if (!std::isfinite(load) || load < 0.82 * threshold) {
+        retractConfirmSince = now;
+        if (retractLowLoadSince == 0) retractLowLoadSince = now == 0 ? 1 : now;
+        if (now - retractLowLoadSince >= 300) {
+            // The increment did not establish standing load. Resume the ramp;
+            // neither the encoder zero nor the homed flag has been changed.
+            reset();
+            log_info("RETRACT_CONFIRM result=retry reason=load_not_established");
+        }
+        return false;
+    }
+    retractLowLoadSince = 0;
+    if (now - retractConfirmSince < 300) return false;
+    retractConfirming = false;
+    stop();
+    log_info("RETRACT_CONFIRM result=accepted stable_ms=300 span_mm=0.250 adc=" << load);
 
     String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
     log_info("收带 | " << encAddrLabel.c_str() << " 已拉紧并归零");
@@ -712,6 +750,9 @@ void MotorUnit::reset() {
     // a clean latch; the fault only suppresses output until the caller resets.
     tightOutcome_  = TIGHT_PULLING;
     tightHoldPwm   = 0;
+    retractConfirming = false;
+    retractConfirmSince = retractLowLoadSince = 0;
+    retractConfirmLength = lastPosition;
     stallCheckMs   = 0;
     stallCheckPos  = lastPosition;
     stallMs        = 0;

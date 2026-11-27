@@ -1421,12 +1421,14 @@ bool Calibration::beginApplyTension() {
     const uint32_t now = static_cast<uint32_t>(millis());
     ApplyTensionRecoveryState next;
     next.active = true;
-    next.started = next.lastDiagnostic = next.lastPreloadUpdate = now;
+    next.started = next.lastDiagnostic = next.lastPreloadUpdate = next.lastPreloadProgress = now;
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         auto& axis = Maslow.axis[arm];
         const double length = axis.getPosition();
         if (!axis.hasFreshEncoderFeedback(now) || !std::isfinite(length) || length <= 0) return false;
         next.startLength[arm] = length;
+        next.retractionCheckpoint[arm] = length;
+        next.preloadProgress[arm].reset(now, length);
         next.readFailures[arm] = axis.getEncoderReadFailures();
         next.largeSteps[arm] = axis.getEncoderLargeSteps();
     }
@@ -1568,6 +1570,7 @@ bool Calibration::applyTensionFeedbackHealthy(uint32_t now) {
 
 bool Calibration::updateApplyTensionHold(uint32_t now) {
     auto& recovery = applyTensionRecovery;
+    if (recovery.readyTensionHold) return updateReadyTensionHold(now);
     bool conflict = false;
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         auto& axis = Maslow.axis[arm];
@@ -1587,6 +1590,24 @@ bool Calibration::updateApplyTensionHold(uint32_t now) {
     // preload state, so this must not preempt takeSlackFunc().
     if (savedAnchorHoldActive) {
         const unsigned stalled = detectMotionStall(now, MaslowCalibrationHold::maxDrivePWM);
+        const bool accepted = recovery.endpointAccepted && savedAnchorHoldSettled();
+        // A valid endpoint takes priority over further precision correction.
+        // Also yield after 2 s without meaningful progress below full output.
+        bool refining = false, progressed = false;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            refining = refining || std::fabs(Maslow.axis[arm].getPositionError()) > MaslowCalibrationHold::breakawayErrorMm;
+            progressed = progressed || std::fabs(Maslow.axis[arm].getPosition() - recovery.refinementLength[arm])
+                                      >= MaslowCalibrationStability::stallMinMotionMm;
+        }
+        if (!accepted || !refining || progressed || recovery.refinementSince == 0) {
+            recovery.refinementSince = now;
+            for (int arm = _TL; arm < ARM_COUNT; ++arm)
+                recovery.refinementLength[arm] = Maslow.axis[arm].getPosition();
+        }
+        if (accepted && (stalled || (refining && now - recovery.refinementSince >= 2000))) {
+            beginReadyTensionHold(now);
+            return updateReadyTensionHold(now);
+        }
         if (stalled) {
             logStalledAxes(stalled);
             failApplyTension("position hold stalled at output limit", false, true);
@@ -1601,6 +1622,63 @@ bool Calibration::updateApplyTensionHold(uint32_t now) {
         failApplyTension("position hold conflict at output limit", false);
         return false;
     }
+    return true;
+}
+
+// Keep the planner's original targets: yielding precision is not a new pose
+// reference. All belts pull inward under the same current/speed regulation as
+// preload, bounded by the lower Ready-hold output limit. No outward slack feed.
+void Calibration::beginReadyTensionHold(uint32_t now) {
+    auto& recovery = applyTensionRecovery;
+    recovery.readyTensionHold = true;
+    recovery.holdConflict = false;
+    recovery.tensionHoldUpdated = now - 10;
+    resetMotionStallTracking();
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& drive = recovery.readyTensionDrive[arm];
+        drive = MaslowSavedAnchorRecovery::PreloadDrive{};
+        drive.duty = std::clamp(-Maslow.axis[arm].getMotorPower(), 0.0, MaslowCalibrationHold::maxDrivePWM);
+    }
+    log_info("READY_TENSION_HOLD reason=no_precision_progress limit_mm="
+             << MaslowCalibrationStability::maxSettleErrorMm
+             << " | 落定已通过，停止追加纠偏；向内保张紧，Ready 等待下一动作");
+}
+
+bool Calibration::updateReadyTensionHold(uint32_t now) {
+    auto& recovery = applyTensionRecovery;
+    if (!savedAnchorHoldSettled() || !std::isfinite(retractCurrentThreshold) || retractCurrentThreshold <= 0) {
+        failApplyTension("tension wait left accepted position tolerance", false, true);
+        return false;
+    }
+    const uint32_t elapsed = now - recovery.tensionHoldUpdated;
+    if (elapsed < 10) return true;
+    recovery.tensionHoldUpdated = now;
+    const double seconds = std::min(elapsed, uint32_t(50)) / 1000.0;
+    int duty[ARM_COUNT];
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& axis = Maslow.axis[arm];
+        const double current = axis.getMotorCurrent(), speed = axis.getBeltSpeed();
+        if (!std::isfinite(current) || current < 0 || !std::isfinite(speed)) {
+            failApplyTension("invalid tension wait current or speed", false, true);
+            return false;
+        }
+        auto& drive = recovery.readyTensionDrive[arm];
+        drive.update(seconds, current, speed, retractCurrentThreshold, MaslowSavedAnchorRecovery::preloadCreepMmPerSecond);
+        drive.duty = std::min(drive.duty, MaslowCalibrationHold::maxDrivePWM);
+        duty[arm] = static_cast<int>(std::lround(drive.duty));
+        // Full holding output without load or inward travel is still a fault.
+        if (drive.duty >= MaslowCalibrationHold::maxDrivePWM - 1.0 && current < 0.82 * retractCurrentThreshold) {
+            if (recovery.motionStallSince[arm] == 0
+                || std::fabs(axis.getPosition() - recovery.motionStallAnchor[arm]) >= MaslowCalibrationStability::stallMinMotionMm) {
+                recovery.motionStallSince[arm] = now == 0 ? 1 : now;
+                recovery.motionStallAnchor[arm] = axis.getPosition();
+            } else if (now - recovery.motionStallSince[arm] >= MaslowSavedAnchorRecovery::preloadNoResponseMs) {
+                failApplyTension("tension wait cannot establish belt load", false, true);
+                return false;
+            }
+        } else recovery.motionStallSince[arm] = 0;
+    }
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) Maslow.axis[arm].driveIn(duty[arm]);
     return true;
 }
 
@@ -1729,6 +1807,9 @@ bool Calibration::beginSavedAnchorMotionSettling() {
     auto& recovery = applyTensionRecovery;
     recovery.holdConflict = false;
     recovery.motionSettling = true;
+    recovery.endpointAccepted = false;
+    recovery.readyTensionHold = false;
+    recovery.refinementSince = 0;
     recovery.motionWithinTolerance = false;
     recovery.longestMotionWithinToleranceMs = 0;
     recovery.motionOutsideToleranceMask = 0;
@@ -1767,6 +1848,8 @@ bool Calibration::maintainSavedAnchorHold() {
 
         if (withinTolerance && now - recovery.motionWithinToleranceSince >= 100) {
             recovery.motionSettling = false;
+            recovery.endpointAccepted = true;
+            recovery.refinementSince = 0;
             settleFailureStreak    = 0;
             holdTraceStart         = now;
             holdTraceNext          = now + 250;
@@ -1816,18 +1899,66 @@ bool Calibration::maintainSavedAnchorHold() {
     return true;
 }
 
+// A geometry miss may be trapped friction/slack. Release only 2 mm per belt,
+// then rebuild all four loaded references. Never change anchors or encoder zero.
+bool Calibration::updateApplyTensionRelease(uint32_t now) {
+    auto& recovery = applyTensionRecovery;
+    bool released = true;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& axis = Maslow.axis[arm];
+        const double travel = axis.getPosition() - recovery.releaseLength[arm];
+        if (!std::isfinite(travel) || travel < -1.0 || travel > 3.0)
+            return failApplyTension("geometry retry release exceeded bounded travel", false);
+        if (!axis.recomputeCalibrationHold())
+            return failApplyTension("geometry retry release feedback unavailable", true);
+        released = released && std::fabs(travel - 2.0) <= 0.25;
+    }
+    if (!released) {
+        if (now - recovery.releaseStarted >= 3000)
+            return failApplyTension("geometry retry cannot release all belts by 2 mm", false);
+        return false;
+    }
+    recovery.retryReleasing = false;
+    recovery.lastPreloadProgress = recovery.lastPreloadUpdate = now;
+    recovery.stability.reset();
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& axis = Maslow.axis[arm];
+        axis.resetPID();
+        axis.setTarget(axis.getPosition());
+        recovery.preload[arm] = MaslowSavedAnchorRecovery::PreloadDrive{};
+        recovery.preloadResponding[arm] = false;
+        recovery.retractionCheckpoint[arm] = axis.getPosition();
+        recovery.preloadProgress[arm].reset(now, axis.getPosition());
+        axis.driveIn(0);
+    }
+    log_info("RESTORE_RETRY phase=preload attempt=" << static_cast<unsigned>(recovery.geometryRetries)
+             << " | 小量放带完成，重新张紧复测");
+    return false;
+}
+
 bool Calibration::takeSlackFunc() {
     auto& recovery = applyTensionRecovery;
     const uint32_t now = static_cast<uint32_t>(millis());
     if (!recovery.active) return failApplyTension("no active recovery", false);
     if (!applyTensionFeedbackHealthy(now)) return failApplyTension("stale, failed or discontinuous encoder feedback", true);
-    if (now - recovery.started >= 60000) return failApplyTension("60-second recovery limit", false);
+    if (recovery.retryReleasing) return updateApplyTensionRelease(now);
 
     float raw[ARM_COUNT];
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         raw[arm] = Maslow.axis[arm].getPosition();
-        if (applyTensionAllowLimiting && recovery.startLength[arm] - raw[arm] > applyTensionBeltRetractionLimitMm) {
-            const double amount = recovery.startLength[arm] - raw[arm];
+        if (!recovery.sampling && recovery.preloadProgress[arm].update(now, raw[arm]))
+            recovery.lastPreloadProgress = now;
+        if (applyTensionAllowLimiting && recovery.retractionCheckpoint[arm] - raw[arm] > applyTensionBeltRetractionLimitMm) {
+            if (!recovery.sampling && recovery.preloadProgress[arm].recent(now)) {
+                // The long belt is actually retracting: grant another distance
+                // segment without changing its encoder zero or original length.
+                recovery.retractionCheckpoint[arm] = raw[arm];
+                log_info("RESTORE_PRELOAD_CONTINUE belt=" << arm << " reason=inward_progress retracted_total_mm="
+                         << recovery.startLength[arm] - raw[arm] << " progress_mm="
+                         << MaslowSavedAnchorRecovery::preloadProgressMm);
+                continue;
+            }
+            const double amount = recovery.retractionCheckpoint[arm] - raw[arm];
             const bool stopped = failApplyTension("belt retraction limit exceeded", false);
             log_warn("RESTORE retraction arm=" << arm << " retracted_mm=" << amount
                      << " limit_mm=" << applyTensionBeltRetractionLimitMm);
@@ -1835,8 +1966,10 @@ bool Calibration::takeSlackFunc() {
         }
     }
 
-    if (!recovery.sampling && now - recovery.started >= 30000)
-        return failApplyTension("preload exceeded 30 seconds", false);
+    // Long slack is allowed to take time while measured inward progress
+    // keeps renewing this deadline. Sampling retains its own bounded timeout.
+    if (!recovery.sampling && now - recovery.lastPreloadProgress >= MaslowSavedAnchorRecovery::preloadNoProgressTimeoutMs)
+        return failApplyTension("preload made no qualifying inward progress for 30 seconds", false);
     if (recovery.sampling && now - recovery.samplingStarted >= 12000)
         return failApplyTension("no repeatable held samples within 12 seconds", false);
     if (now - recovery.lastDiagnostic >= 1000) {
@@ -1881,7 +2014,9 @@ bool Calibration::takeSlackFunc() {
                 && MaslowSavedAnchorRecovery::PreloadDrive::loaded(current[arm], speed[arm], threshold);
             recovery.preloadResponding[arm] = recovery.preloadResponding[arm] || loaded || speed[arm] <= -2.0;
             allResponding = allResponding && recovery.preloadResponding[arm];
-            allLoaded = allLoaded && loaded;
+            // Even if the speed/load readings momentarily look settled,
+            // recently retracting slack must finish before capturing references.
+            allLoaded = allLoaded && loaded && !recovery.preloadProgress[arm].recent(now);
             anyLoaded = anyLoaded || loaded;
         }
 
@@ -1956,8 +2091,34 @@ bool Calibration::takeSlackFunc() {
              << " rms_mm=" << fit.rms << " max_mm=" << fit.maxResidual << " latest_max_mm=" << latestMax
              << " repeatability_mm=" << repeatability.span << " limit_mm=" << applyTensionMaxResidualMm);
     if (!fit.converged) return failApplyTension("four-belt position fit did not converge", false);
-    if (!fit.acceptable(applyTensionMaxResidualMm) || latestMax >= applyTensionMaxResidualMm)
-        return failApplyTension("four-belt geometry residual exceeded recovery limit", false);
+    const char* labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        const double expected = predict(arm, fit.x, fit.y);
+        log_info("RESTORE_BELT belt=" << labels[arm] << " measured_mm=" << mean[arm]
+                 << " predicted_mm=" << expected << " residual_mm=" << mean[arm] - expected
+                 << " latest_residual_mm=" << raw[arm] - expected);
+    }
+    if (!fit.acceptable(applyTensionMaxResidualMm) || latestMax >= applyTensionMaxResidualMm) {
+        if (recovery.geometryRetries >= 2)
+            return failApplyTension("four-belt geometry residual exceeded recovery limit after two release retries", false);
+        ++recovery.geometryRetries;
+        recovery.retryReleasing = true;
+        recovery.releaseStarted = now;
+        recovery.sampling = false;
+        recovery.snapshots = recovery.replacements = 0;
+        recovery.holdConflict = false;
+        recovery.stability.reset();
+        recovery.sampleDiagnostics = MaslowCalibrationStability::Diagnostics{};
+        recovery.samplePositionMask = recovery.samplePwmMask = 0;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            recovery.releaseLength[arm] = raw[arm];
+            Maslow.axis[arm].resetPID();
+            Maslow.axis[arm].setTarget(raw[arm] + 2.0);
+        }
+        log_info("RESTORE_RETRY phase=release attempt=" << static_cast<unsigned>(recovery.geometryRetries)
+                 << " release_mm=2.000 max_ms=3000 | 几何残差偏大，小量放带后重新张紧");
+        return false;
+    }
     if (std::fabs(fit.x - Maslow.workAreaCenterOffsetX) > Maslow.workAreaX * 0.5
         || std::fabs(fit.y - Maslow.workAreaCenterOffsetY) > Maslow.workAreaY * 0.5)
         return failApplyTension("recovered position is outside the configured work area", false);

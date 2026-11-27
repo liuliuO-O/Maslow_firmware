@@ -274,6 +274,9 @@ private:
     // Tensioning outcome latch and stall guard state (see pull_tight()).
     TightOutcome tightOutcome_  = TIGHT_PULLING;
     uint16_t     tightHoldPwm   = 0;  // duty held after TIGHT_OK, never re-ramped
+    bool retractConfirming = false;
+    uint32_t retractConfirmSince = 0, retractLowLoadSince = 0;
+    double retractConfirmLength = 0;
     unsigned long stallCheckMs  = 0;
     double        stallCheckPos = 0;
     uint32_t      stallMs       = 0;

@@ -38,11 +38,13 @@ struct String {
     const char* c_str() const { return s.c_str(); }
 };
 struct Labels {
+    struct { int retractCurrentThreshold=1300; } calibration;
     String axis_id_to_label(int) { return String("BR"); }
 } Maslow;
 
 static int warnings = 0;
 #define log_info(x) do { } while (false)
+#define log_error(x) do { } while (false)
 #define log_warn(x) do { ++warnings; } while (false)
 #define log_debug(x) do { } while (false)
 
@@ -79,7 +81,15 @@ struct MotorUnit {
 
     bool   tightFault() const { return tightOutcome_ == TIGHT_STALLED || tightOutcome_ == TIGHT_NO_DRIVE; }
     double getPosition() { return pos; }
-    double getMotorCurrent() { return motor.current; }
+    bool fresh=true, retractConfirming=false;
+    uint32_t retractConfirmSince=0, retractLowLoadSince=0;
+    double retractConfirmLength=0, loadOverride=-1;
+    int zeros=0, resets=0;
+    bool hasFreshEncoderFeedback(uint32_t) {return fresh;}
+    double getMotorCurrent() { return loadOverride>=0?loadOverride:motor.current; }
+    void zero() {++zeros;pos=0;}
+    void reset() {++resets;retractConfirming=false;tightOutcome_=TIGHT_PULLING;retract_speed=0;retract_baseline=700;incrementalThresholdHits=0;stallCheckMs=stallMs=0;}
+    bool retract();
     void   stop() { motor.stop(); _commandPWM = 0; }
     bool   pull_tight(int currentThreshold);
 };
@@ -188,6 +198,39 @@ class TensionStallGuardTest(unittest.TestCase):
             cpp.write_text(program, encoding='utf-8')
             subprocess.run(compiler_command(root) + ['-std=c++11', str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
+
+
+    def test_retract_requires_loaded_stationary_confirmation_before_zero(self):
+        root = Path(__file__).resolve().parents[3]
+        source = (root / 'FluidNC/src/Maslow/MotorUnit.cpp').read_text(encoding='utf-8-sig')
+        block = extract_function(source, 'bool MotorUnit::pull_tight(') + '\n' + extract_function(source, 'bool MotorUnit::retract(')
+        program = HARNESS.split('int main() {')[0].replace('BLOCK', block) + r"""
+int main() {
+    MotorUnit moving;
+    moving.motor.current=1350;
+    // Strong current while travelling must never create a zero reference.
+    for(int i=0;i<600;++i) {
+        moving.pos-=.02; clockMs+=4;
+        assert(!moving.retract() && moving.zeros==0);
+    }
+    bool done=false;
+    for(int i=0;i<100 && !done;++i) {clockMs+=4;done=moving.retract();}
+    assert(done && moving.zeros==1 && moving.pos==0);
+    MotorUnit weak;
+    weak.motor.current=1350; weak.loadOverride=400;
+    for(int i=0;i<600;++i) {clockMs+=4;assert(!weak.retract());}
+    assert(weak.zeros==0 && weak.resets>0);
+    MotorUnit lost;
+    lost.fresh=false; clockMs+=4;
+    assert(!lost.retract() && lost.zeros==0 && lost.motor.pwm==0 && lost.tightFault());
+}
+"""
+        with tempfile.TemporaryDirectory(prefix='maslow-retract-confirm-') as directory:
+            cpp=Path(directory)/'test.cpp'
+            binary=Path(directory)/('test.exe' if os.name=='nt' else 'test')
+            cpp.write_text(program,encoding='utf-8')
+            subprocess.run(compiler_command(root)+['-std=c++11',str(cpp),'-o',str(binary)],check=True)
+            subprocess.run([str(binary)],check=True)
 
 
 if __name__ == '__main__':

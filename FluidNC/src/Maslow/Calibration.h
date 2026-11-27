@@ -132,12 +132,24 @@ private:
     struct ApplyTensionRecoveryState {
         bool active = false;
         bool sampling = false;
+        bool retryReleasing = false;
+        uint8_t geometryRetries = 0;
+        uint32_t releaseStarted = 0;
+        double releaseLength[ARM_COUNT] = {};
         bool preloadResponding[ARM_COUNT] = {};
         MaslowSavedAnchorRecovery::PreloadDrive preload[ARM_COUNT];
+        MaslowSavedAnchorRecovery::PreloadProgress preloadProgress[ARM_COUNT];
+        uint32_t lastPreloadProgress = 0;
+        double retractionCheckpoint[ARM_COUNT] = {};
         uint32_t started = 0, samplingStarted = 0, lastDiagnostic = 0, lastPreloadUpdate = 0;
         uint32_t holdConflictStarted = 0;
         bool holdConflict = false;
         bool motionSettling = false, motionWithinTolerance = false;
+        // Only a successfully accepted endpoint may yield precision correction.
+        bool endpointAccepted = false, readyTensionHold = false;
+        uint32_t refinementSince = 0, tensionHoldUpdated = 0;
+        double refinementLength[ARM_COUNT] = {};
+        MaslowSavedAnchorRecovery::PreloadDrive readyTensionDrive[ARM_COUNT];
         uint32_t motionSettlingStarted = 0, motionWithinToleranceSince = 0;
         uint32_t longestMotionWithinToleranceMs = 0;
         double motionPeakError[ARM_COUNT] = {};
@@ -166,6 +178,7 @@ private:
     uint32_t holdTraceStart = 0, holdTraceNext = 0;
     uint8_t  holdTraceSamples = 0;
     bool beginApplyTension();
+    bool updateApplyTensionRelease(uint32_t now);
     // mechanicalStall marks a jam (full duty, no travel) rather than a precision
     // miss: the belt reference stays valid but the machine must not keep pushing.
     bool failApplyTension(const char* reason, bool referenceInvalid, bool mechanicalStall = false);
@@ -173,6 +186,8 @@ private:
     bool savedAnchorHoldSettled();
     bool keepSettledSavedAnchorHold();
     bool updateApplyTensionHold(uint32_t now);
+    bool updateReadyTensionHold(uint32_t now);
+    void beginReadyTensionHold(uint32_t now);
     void logSavedAnchorSettling(const char* result, uint32_t now) const;
     void logSavedAnchorSampling(const char* result) const;
     // Bitmask of arms pinned at `fullDuty` with less than stallMinMotionMm of

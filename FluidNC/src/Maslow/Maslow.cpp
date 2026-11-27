@@ -26,10 +26,10 @@ extern const char* VERSION_NUMBER;
 
 // Motor and encoder plugs use their matching mainboard ports. Each flag below
 // reverses that encoder reading independently, without changing motor direction.
-static constexpr bool tlEncoderReversed = true;
-static constexpr bool trEncoderReversed = true;
-static constexpr bool blEncoderReversed = true;
-static constexpr bool brEncoderReversed = true;
+static constexpr bool tlEncoderReversed = false;
+static constexpr bool trEncoderReversed = false;
+static constexpr bool blEncoderReversed = false;
+static constexpr bool brEncoderReversed = false;
 
 #define motorPWMFreq 2000
 #define motorPWMRes 10
@@ -1495,33 +1495,65 @@ void Maslow_::safety_control() {
             tick[i] = true;
         }
 
-        // A belt pinned at full output without moving is jammed, not accelerating:
-        // at 800 mm/min a healthy axis covers 8 mm in 600 ms.  Stop here instead of
-        // waiting for the 15 mm deviation, which on 2026-11-16 10:4x meant ~1.2 s of
-        // stall current (BR -1023 PWM / 1191.9 ADC) pushed into the driver.  The
-        // window restarts whenever the belt actually moves, so acceleration and
-        // slow travel do not trip it.
+        // A paying-out belt may be waiting for the other belts to pull the
+        // sled. Lack of payout alone cannot identify a local mechanical jam.
+        // Only inward full-output/no-progress causes the fast stall stop;
+        // the independent 15 mm tracking guard below still bounds all axes.
         static uint32_t stallSinceMs[4]   = { 0, 0, 0, 0 };
         static double   stallAnchorPos[4] = { 0, 0, 0, 0 };
+        static int      stallDirection[4] = { 0, 0, 0, 0 };
+        static bool     payoutReported[4] = { false, false, false, false };
         const double    pwmNow            = axis[i].getMotorPower();
+        const uint32_t  nowMs             = static_cast<uint32_t>(millis());
         if (moving && std::fabs(pwmNow) >= 1000.0) {
-            if (stallSinceMs[i] == 0) {
-                stallSinceMs[i]   = millis();
+            const int direction = pwmNow < 0 ? -1 : 1;
+            const double directedTravel = direction * (axis[i].getPosition() - stallAnchorPos[i]);
+            if (stallSinceMs[i] == 0 || stallDirection[i] != direction || directedTravel >= 0.4) {
+                stallSinceMs[i] = nowMs == 0 ? 1 : nowMs;
                 stallAnchorPos[i] = axis[i].getPosition();
-            } else if (millis() - stallSinceMs[i] >= 600 && std::fabs(axis[i].getPosition() - stallAnchorPos[i]) < 0.4) {
-                const double travelled = std::fabs(axis[i].getPosition() - stallAnchorPos[i]);
-                const double length = axis[i].getPosition(), target = axis[i].getTarget();
-                const double current = axis[i].getMotorCurrent();
-                stallSinceMs[i]      = 0;
-                eStop("运动堵转 | 满输出 600 ms 无位移");
-                log_error((sys.state() == State::Jog ? "点动" : "加工") << "停止 | "
-                          << axis_id_to_label(encoderLines[i]).c_str() << " | 满输出 600 ms 仅位移 " << travelled
-                          << " mm，PWM " << pwmNow << "，电流 " << current << " ADC，实测 " << length << " / 目标 "
-                          << target << " mm，请先查该轴卷轴与带路径");
-                return;
+                stallDirection[i] = direction;
+                payoutReported[i] = false;
+            } else if (nowMs - stallSinceMs[i] >= 600) {
+                if (direction > 0) {
+                    if (!payoutReported[i]) {
+                        payoutReported[i] = true;
+                        log_warn("MOTION_PAYOUT_WAIT axis=" << axis_id_to_label(encoderLines[i]).c_str()
+                                 << " moved_mm=" << directedTravel << " error_mm=" << axis[i].getPositionError()
+                                 << " pwm=" << pwmNow << " adc=" << axis[i].getMotorCurrent()
+                                 << " | 放带等待牵引，不按收带堵转停机；跟随偏差保护仍生效");
+                        log_warn("MOTION_PAYOUT_CONTEXT order=TL/TR/BL/BR pwm="
+                                 << axis[0].getMotorPower() << '/' << axis[1].getMotorPower() << '/'
+                                 << axis[2].getMotorPower() << '/' << axis[3].getMotorPower()
+                                 << " speed_mm_s=" << axis[0].getBeltSpeed() << '/' << axis[1].getBeltSpeed() << '/'
+                                 << axis[2].getBeltSpeed() << '/' << axis[3].getBeltSpeed()
+                                 << " error_mm=" << axis[0].getPositionError() << '/' << axis[1].getPositionError() << '/'
+                                 << axis[2].getPositionError() << '/' << axis[3].getPositionError());
+                    }
+                } else {
+                    const double length = axis[i].getPosition(), target = axis[i].getTarget();
+                    const double current = axis[i].getMotorCurrent();
+                    const bool wasJogging = sys.state() == State::Jog;
+                    double powers[4], errors[4], currents[4];
+                    for (int arm = 0; arm < 4; ++arm) {
+                        powers[arm] = axis[arm].getMotorPower();
+                        errors[arm] = axis[arm].getPositionError();
+                        currents[arm] = axis[arm].getMotorCurrent();
+                    }
+                    stallSinceMs[i] = 0;
+                    eStop("运动堵转 | 收带满输出600 ms无有效向内位移");
+                    log_error("MOTION_NO_PROGRESS direction=in pwm=" << powers[0] << '/' << powers[1] << '/' << powers[2] << '/' << powers[3]
+                              << " error_mm=" << errors[0] << '/' << errors[1] << '/' << errors[2] << '/' << errors[3]
+                              << " adc=" << currents[0] << '/' << currents[1] << '/' << currents[2] << '/' << currents[3]);
+                    log_error((wasJogging ? "点动" : "加工") << "停止 | " << axis_id_to_label(encoderLines[i]).c_str()
+                              << " | 收带600 ms净向内位移 " << directedTravel << " mm，PWM " << pwmNow << "，电流 " << current
+                              << " ADC，实测 " << length << " / 目标 " << target << " mm");
+                    return;
+                }
             }
         } else {
             stallSinceMs[i] = 0;
+            stallDirection[i] = 0;
+            payoutReported[i] = false;
         }
 
         //If the motor has a position error greater than 15mm and we are running a file or jogging

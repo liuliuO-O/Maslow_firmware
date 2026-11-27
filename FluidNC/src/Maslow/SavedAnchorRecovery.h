@@ -9,6 +9,44 @@ constexpr double preloadCreepMmPerSecond = 8.0;
 constexpr double preloadSpeedMmPerSecond = 20.0;
 constexpr uint32_t preloadNoResponseMs = 750;
 
+constexpr double preloadProgressMm = 2.0;
+constexpr uint32_t preloadProgressWindowMs = 1000;
+constexpr uint32_t preloadNoProgressTimeoutMs = 30000;
+
+// Only new net inward travel counts. Paying out and retracting the same slack
+// repeatedly cannot renew a run. Sparse observations cannot prove recent travel.
+struct PreloadProgress {
+    uint32_t windowStarted = 0, lastProgress = 0;
+    double checkpoint = 0, shortest = 0;
+    bool progressed = false;
+
+    void reset(uint32_t now, double length) {
+        windowStarted = now;
+        checkpoint = shortest = length;
+        lastProgress = 0;
+        progressed = false;
+    }
+    bool update(uint32_t now, double length) {
+        if (now - windowStarted > preloadProgressWindowMs) {
+            windowStarted = now;
+            shortest = std::min(shortest, length);
+            checkpoint = shortest;
+            return false;
+        }
+        shortest = std::min(shortest, length);
+        if (checkpoint - shortest > preloadProgressMm) {
+            lastProgress = windowStarted = now;
+            checkpoint = shortest;
+            progressed = true;
+            return true;
+        }
+        return false;
+    }
+    bool recent(uint32_t now) const {
+        return progressed && now - lastProgress <= preloadProgressWindowMs;
+    }
+};
+
 // Current is the board's existing ADC reading, used as a load proxy.
 // Limit inward speed as well as load so one belt cannot take up slack at full speed.
 struct PreloadDrive {
