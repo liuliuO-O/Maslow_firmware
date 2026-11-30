@@ -104,6 +104,9 @@ public:
     int currentState = UNKNOWN;
 
 private:
+    bool horizontalBootstrapSampling() const {
+        return currentState == CALIBRATION_IN_PROGRESS && calibrationBootstrap17 && orientation == HORIZONTAL;
+    }
     // Diagnostic firmware: logging only; never changes motion or error state.
     void diagnosticStage(const char* stage);
     void diagnosticSnapshot();
@@ -228,18 +231,15 @@ private:
     struct MeasurementState {
         int run = 0;
         int retries = 0;
+        int fixedReferencePoint = -1;
+        unsigned long sampleWindowStarted = 0;
+        MaslowCalibrationStability::Window stability;
         float samples[4][4] = {};
         bool bottomLeftTight = false;
         bool bottomRightTight = false;
         bool pull1Tight = false;
         bool pull2Tight = false;
         unsigned long moveBegin = 0;
-        unsigned long moveLastUpdate = 0;
-        double moveElapsedMs = 0;
-        double moveBeltOffset[ARM_COUNT] = {};
-        uint32_t moveDiagnosticLastSample = 0;
-        uint32_t moveReadFailures[ARM_COUNT] = {};
-        uint32_t moveLargeSteps[ARM_COUNT] = {};
         bool moveNeedsInit = true;
         int moveDirection = UP;
         float xStep = 0, yStep = 0;
@@ -249,26 +249,7 @@ private:
         bool settlingCompleted = false;
         unsigned long settlingStart = 0;
     } measurementState;
-    void diagnosticMoveTracking(bool withSlack);
-    bool moveCalibratedHorizontal(double fromX, double fromY, double toX, double toY);
-    void finishCalibrationMove(int direction);
     void resetMeasurementState();
-    void resetHorizontalSampling();
-    bool failHorizontalSampling(const char* reason, unsigned affectedBelts = 0, bool holding = false);
-    bool takeStableHorizontalMeasurement(float result[4], int current, int point);
-    struct HorizontalSamplingState {
-        int point = -1;
-        int firstBottom = _BR;
-        bool holdingSamples = false;
-        unsigned long phaseStarted = 0;
-        uint32_t readFailures[ARM_COUNT] = {};
-        uint32_t largeSteps[ARM_COUNT] = {};
-        MaslowCalibrationStability::Window stability;
-        // Why the 750 ms window keeps resetting: per-arm span resets and
-        // observation gaps.  Reported when the 8 s settle timeout fires.
-        MaslowCalibrationStability::Diagnostics stabilityDiagnostics;
-    } horizontalSampling;
-    bool horizontalSamplingReferenceInvalid = false;
     float coarseStepX = 150.0f, coarseStepY = 150.0f;
 
     //Used to keep track of how often the PID controller is updated

@@ -622,6 +622,63 @@ bool MotorUnit::pull_tight(int currentThreshold) {
     return false;
 }
 
+// Find Anchors repeats the historical ramp/stop tension cycle.
+bool MotorUnit::pullTightForCalibration(int currentThreshold) {
+    // Defensive scope: Ready recovery and retraction retain the existing latch/guard.
+    if (Maslow.calibration.currentState != CALIBRATION_IN_PROGRESS) return pull_tight(currentThreshold);
+    //call at most every 5ms
+    if (millis() - lastCallToRetract < 4) {
+        return false;
+    }
+    lastCallToRetract = millis();
+
+    //Gradually increase the pulling speed
+    if (random(0, 2) == 1) {
+        retract_speed = min(retract_speed + 1, 1023);
+    }
+
+    motor.backward(retract_speed);
+    _commandPWM = -retract_speed;  //This is only used for the getPWM function. There's got to be a tidier way to do this.
+
+    //When taught
+    int currentMeasurement = motor.readCurrent();
+
+    retract_baseline = alpha * float(currentMeasurement) + (1 - alpha) * retract_baseline;
+
+    if (currentMeasurement - retract_baseline > incrementalThreshold) {
+        incrementalThresholdHits = incrementalThresholdHits + 1;
+    } else {
+        incrementalThresholdHits = 0;
+    }
+
+    if (retract_speed > 15) {  //20 is not the actual speed, it is the amount of time so we don't trigger immediately
+        if (currentMeasurement > currentThreshold || incrementalThresholdHits > 2) {
+            // Capture the values used by the original decision before stop/reset.
+            // Report only after stopping; do not add ADC reads or change the condition.
+            const double diagnosticPWM = _commandPWM;
+            const float diagnosticBaseline = retract_baseline;
+            const int diagnosticHits = incrementalThresholdHits;
+            const bool diagnosticAbsolute = currentMeasurement > currentThreshold;
+            const bool diagnosticIncrement = incrementalThresholdHits > 2;
+            //stop motor, reset variables
+            stop();
+            retract_speed    = 0;
+            retract_baseline = 700;
+            log_info("CALDIAG tight_success axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
+                     << " reason=" << (diagnosticAbsolute ? (diagnosticIncrement ? "both" : "absolute") : "increment")
+                     << " adc=" << currentMeasurement << " threshold=" << currentThreshold
+                     << " baseline=" << diagnosticBaseline
+                     << " delta=" << (currentMeasurement - diagnosticBaseline)
+                     << " delta_threshold=" << incrementalThreshold << " hits=" << diagnosticHits
+                     << " pwm_before_stop=" << diagnosticPWM << " pos=" << getPosition());
+            return true;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
 // extends the belt to the target length until it hits the target length, returns true when target length is reached
 bool MotorUnit::extend(double targetLength) {
     //unsigned long timeLastMoved = millis();

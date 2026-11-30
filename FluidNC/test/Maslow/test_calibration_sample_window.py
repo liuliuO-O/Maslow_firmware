@@ -69,6 +69,8 @@ int main() {
         root = Path(__file__).resolve().parents[3]
         source = (root / "FluidNC/src/Maslow/Calibration.cpp").read_text(encoding="utf-8-sig")
         production = extract_function(source, "bool Calibration::take_measurement_avg_with_check(")
+        header = (root / "FluidNC/src/Maslow/Calibration.h").read_text(encoding="utf-8-sig")
+        sampling_scope = extract_function(header, "bool horizontalBootstrapSampling() const")
         program = r"""
 #include "CalibrationSampleWindow.h"
 #include "MaslowEnums.h"
@@ -89,7 +91,10 @@ std::vector<std::string> logs;
 constexpr float BOOTSTRAP17_REPEATABILITY_MM = 15;
 enum class State { Homing, Alarm };
 struct { State current=State::Homing; void set_state(State value){current=value;} } sys;
-struct Machine { void eStop(const char*) {} } Maslow;
+struct Machine {
+    void eStop(const char*) {}
+    std::string axis_id_to_label(int i) {return std::array<std::string,4>{"TL","TR","BL","BR"}[i];}
+} Maslow;
 struct Kinematics {
     float computeTL(float,float,int) {return 100;}
     float computeTR(float,float,int) {return 100;}
@@ -102,8 +107,9 @@ Kinematics* getKinematics() {return &kinematics;}
 class Calibration {
 public:
     struct {int run=0, retries=0; float samples[4][4]={};} measurementState;
+    int orientation=HORIZONTAL;
     bool calibrationBootstrap17=true, horizontalMeasurementFault=false;
-    bool horizontalSamplingReferenceInvalid=false;
+    SAMPLING_SCOPE
     int retractCurrentThreshold=850, currentState=CALIBRATION_IN_PROGRESS;
     float calibration_data[17][4]={}, calibrationGrid[17][2]={};
     float coarseStepX=150, coarseStepY=50;
@@ -119,7 +125,7 @@ public:
         ++next;
         return true;
     }
-    void resetCalibrationState() {measurementState={}; horizontalSamplingReferenceInvalid=false; ++resets;}
+    void resetCalibrationState() {measurementState={}; ++resets;}
     void requestStateChange(int state) {currentState=state;}
     bool adjustFrameSizeToMatchFirstMeasurement() {return true;}
     bool computeXYfromLengths(float,float,float& x,float& y) {x=0;y=0;return true;}
@@ -137,14 +143,20 @@ int main() {
     assert(c.next==7 && c.runs==std::vector<int>({0,1,2,3,4,5,5}));
     assert(c.calibration_data[1][0]==101.5f && c.calibration_data[1][3]==400);
     assert(c.measurementState.run==0 && c.measurementState.retries==0);
-    bool correctLabel=false;
-    for(const auto& line:logs) if(line.find("axis=TL")!=std::string::npos) correctLabel=true;
-    assert(correctLabel);
+    bool reportedRetry=false;
+    for(const auto& line:logs) if(line.find("CALDIAG repeatability_ok wp=1 span_mm=3 windows_rejected=1")!=std::string::npos) reportedRetry=true;
+    assert(reportedRetry);
     // A pending asynchronous acquisition must not shift or consume the window.
     auto saved=c.measurementState.samples[0][0];
     assert(!c.take_measurement_avg_with_check(2,UP));
     assert(c.measurementState.run==0 && c.measurementState.samples[0][0]==saved);
-    // Continuous slow drift was accepted by the old adjacent-only gate.
+    // Vertical uses adjacent differences. Only horizontal bootstrap rejects slow cumulative drift.
+    Calibration bootstrap;
+    bootstrap.orientation=VERTICAL;
+    for(int i=0;i<6;++i) feed(bootstrap,100.f+10.f*i);
+    for(int i=0;i<5;++i) assert(!bootstrap.take_measurement_avg_with_check(1,UP));
+    assert(bootstrap.take_measurement_avg_with_check(1,UP));
+    assert(bootstrap.calibration_data[1][0]==135.f);
     Calibration drift;
     for(int i=0;i<61;++i) feed(drift,100.f+10.f*i);
     for(int i=0;i<60;++i) {
@@ -163,22 +175,14 @@ int main() {
     fault.horizontalMeasurementFault=true;
     assert(!fault.take_measurement_avg_with_check(1,UP));
     assert(fault.resets==1 && !fault.horizontalMeasurementFault);
-    // New fixed-reference failures must not enter the position-saving extended state.
-    Calibration invalidReference;
-    invalidReference.horizontalMeasurementFault=true;
-    invalidReference.horizontalSamplingReferenceInvalid=true;
-    assert(!invalidReference.take_measurement_avg_with_check(1,UP));
-    assert(invalidReference.resets==1 && invalidReference.currentState==UNKNOWN);
-    assert(sys.current==State::Alarm);
-    assert(invalidReference.calibration_data[1][0]==0);
     // Precision mode keeps its stricter 2.5 mm limit.
     Calibration precision;
     precision.calibrationBootstrap17=false;
-    for(float v : {100.f,100.f,100.f,101.f,102.f,103.f}) feed(precision,v);
+    for(float v : {100.f,100.f,100.f,101.f,102.f,105.f}) feed(precision,v);
     for(int i=0;i<6;++i) assert(!precision.take_measurement_avg_with_check(1,UP));
     assert(precision.measurementState.retries==1);
 }
-""".replace("PRODUCTION", production)
+""".replace("SAMPLING_SCOPE", sampling_scope).replace("PRODUCTION", production)
         with tempfile.TemporaryDirectory(prefix="maslow-acquisition-") as directory:
             cpp=Path(directory)/"acquisition.cpp"
             binary=Path(directory)/("acquisition.exe" if os.name=="nt" else "acquisition")

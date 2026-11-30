@@ -297,7 +297,6 @@ class CalibrationBootstrapTest(unittest.TestCase):
             "void Calibration::allocateCalibrationMemory()",
             "void Calibration::deallocateCalibrationMemory()",
             "void Calibration::resetMeasurementState()",
-            "void Calibration::resetHorizontalSampling()",
             "void Calibration::resetCalibrationState()",
         ]
         production = "\n\n".join(extract_function(source, item) for item in signatures)
