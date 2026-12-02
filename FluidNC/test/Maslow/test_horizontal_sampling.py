@@ -49,7 +49,7 @@ void serviceCalibrationWatchdogs(bool=false){}
 struct Axis {
     double position=1000,target=1000,pwm=0;
     int pulls=0,pids=0,sets=0,stops=0,finishAfter=1,lastThreshold=-1;
-    bool fresh=true;
+    bool fresh=true,loaded=false;
     bool hasFreshEncoderFeedback(unsigned long) const { return fresh; }
     uint32_t failures=0,steps=0;
     double getPosition(){return position;}
@@ -59,10 +59,10 @@ struct Axis {
     uint32_t getEncoderLargeSteps(){return steps;}
     void setTarget(double p){target=p;++sets;}
     void stop(){pwm=0;++stops;}
-    void reset(){}
+    void reset(){loaded=false;}
     void resetPID(){}
     double recomputePID(){++pids;pwm=std::max(-1023.0,std::min(1023.0,(target-position)*300));return pwm;}
-    bool pullTightForCalibration(int adc){lastThreshold=adc;++pulls;pwm=-500;if(pulls>=finishAfter){stop();return true;}return false;}
+    bool pullTightForCalibration(int adc,bool retainLoad=false){lastThreshold=adc;pwm=-500;if(retainLoad&&loaded)return true;++pulls;if(pulls>=finishAfter){if(retainLoad)loaded=true;else stop();return true;}return false;}
 };
 using MotorUnit = Axis;
 struct Machine {
@@ -122,8 +122,37 @@ int main() {
     c.resetMeasurementState();
     assert(c.measurementState.fixedReferencePoint == -1);
     assert(!tick(1) && Maslow.axis[_TL].pulls == pulls[_TL] + 2);
-    tick(6);
-    assert(Maslow.axis[_BR].lastThreshold == 850);
+    // Later points preserve direction selection and hold completed pull belts.
+    // Repeated samples, including same-run rolling replacements, each settle anew.
+    for(int direction : {UP,DOWN,LEFT,RIGHT}) {
+        c.resetMeasurementState();Maslow=Machine{};
+        int pullA = direction==UP ? _BR : direction==DOWN ? _TR : direction==LEFT ? _TR : _TL;
+        int pullB = direction==UP ? _BL : direction==DOWN ? _TL : direction==LEFT ? _BR : _BL;
+        Maslow.axis[pullB].finishAfter=6;
+        for(int i=0;i<6;++i) {
+            clockMs+=25;
+            assert(!c.take_measurement(sample,direction,0,950,8));
+        }
+        assert(Maslow.axis[pullA].pulls==1);
+        assert(Maslow.axis[pullB].pulls==6);
+        assert(Maslow.axis[pullA].pids==0 && Maslow.axis[pullA].pwm==-500);
+        // A moving hold axis invalidates the window, even when pulls are done.
+        const int hold = direction==UP ? _TL : direction==DOWN ? _BL : direction==LEFT ? _TL : _TR;
+        double rest=Maslow.axis[hold].position;
+        for(int i=0;i<40;++i){Maslow.axis[hold].position=rest+(i%2?2:0);clockMs+=25;assert(!c.take_measurement(sample,direction,0,950,8));}
+        Maslow.axis[hold].position=rest;
+        for(int i=0;i<30;++i){clockMs+=25;assert(!c.take_measurement(sample,direction,0,950,8));}
+        clockMs+=25;assert(c.take_measurement(sample,direction,0,950,8));
+        for(int trial : {1,1,2}) {
+            int before=Maslow.axis[pullA].pulls;
+            clockMs+=25;assert(!c.take_measurement(sample,direction,trial,950,8));
+            assert(Maslow.axis[pullA].pulls==before); // loaded snapshots never re-ramp
+            for(int i=0;i<29;++i){clockMs+=25;assert(!c.take_measurement(sample,direction,trial,950,8));}
+            clockMs+=25;assert(c.take_measurement(sample,direction,trial,950,8));
+        }
+    }
+
+
     c.resetMeasurementState();
     c.currentState = TAKING_SLACK;
     assert(!tick(0) && Maslow.axis[_TL].lastThreshold == 950);

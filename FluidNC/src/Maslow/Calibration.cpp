@@ -2516,11 +2516,54 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
             holdAxis1->recomputePID();
             holdAxis2->recomputePID();
 
-            if (pullAxis1->pullTightForCalibration(current)) {
-                pull1_tight = true;
+            if (bootstrapSampling &&
+                (measurementState.fixedReferencePoint != waypoint || measurementState.tensionRun != run)) {
+                const bool newPoint = measurementState.fixedReferencePoint != waypoint;
+                measurementState.fixedReferencePoint = waypoint;
+                measurementState.tensionRun = run;
+                measurementState.tensionSettling = false;
+                measurementState.sampleWindowStarted = millis();
+                measurementState.stability.reset();
+                pull1_tight = pull2_tight = false;
+                if (newPoint) {
+                    pullAxis1->reset();
+                    pullAxis2->reset();
+                }
             }
-            if (pullAxis2->pullTightForCalibration(current)) {
-                pull2_tight = true;
+            const auto tensionOrHold = [&](MotorUnit* axis, bool& done) {
+                // Keep a successful pull loaded, including across snapshots.
+                // Position holding at the just-captured length removes its load
+                // as soon as the position error becomes zero.
+                if (axis->pullTightForCalibration(current, bootstrapSampling) && !done) {
+                    done = true;
+                    if (bootstrapSampling) axis->setTarget(axis->getPosition());
+                }
+            };
+            tensionOrHold(pullAxis1, pull1_tight);
+            tensionOrHold(pullAxis2, pull2_tight);
+
+            if (bootstrapSampling) {
+                if (pull1_tight && pull2_tight && !measurementState.tensionSettling) {
+                    measurementState.tensionSettling = true;
+                    measurementState.sampleWindowStarted = millis();
+                    measurementState.stability.reset();
+                }
+                float positions[ARM_COUNT];
+                bool held = pull1_tight && pull2_tight;
+                for (int arm = 0; arm < ARM_COUNT; ++arm) {
+                    auto& axis = Maslow.axis[arm];
+                    positions[arm] = axis.getPosition();
+                    held = held && axis.hasFreshEncoderFeedback(millis());
+                }
+                if (!measurementState.stability.update(millis(), positions, held)) {
+                    const unsigned long timeout = measurementState.tensionSettling ? 8000UL : 20000UL;
+                    if (millis() - measurementState.sampleWindowStarted >= timeout) {
+                        Maslow.stopMotors();
+                        horizontalMeasurementFault = true;
+                        log_error("Horizontal calibration: tension/settling failed at point " << waypoint + 1);
+                    }
+                    return false;
+                }
             }
 
             if (pull1_tight && pull2_tight) {
@@ -2548,6 +2591,10 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
                          << " BL=" << result[_BL] << " BR=" << result[_BR]);
                 pull1_tight = false;
                 pull2_tight = false;
+                if (bootstrapSampling) {
+                    measurementState.tensionRun = -1;
+                    measurementState.stability.reset();
+                }
                 return true;
             }
         }
@@ -3110,7 +3157,7 @@ bool Calibration::generate_calibration_grid() {
     calibrationGrid[pointCount][1] = 0;
 
     recomputePoints[recomputeCount] = pointCount;
-    log_info("Find Anchors profile=" << (calibrationBootstrap17 ? "bootstrap17" : "precision")
+    log_info("Find Anchors acquisition=late-load-r1 profile=" << (calibrationBootstrap17 ? "bootstrap17" : "precision")
              << " points=" << (pointCount + 1) << " grid=" << gridSize
              << " range=" << gridWidth << "x" << gridHeight << "mm"
              << " coarse_step=" << coarseStepX << "," << coarseStepY << "mm"

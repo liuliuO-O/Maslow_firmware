@@ -195,7 +195,7 @@ public:
     bool     extend(double targetLength);
     bool     pull_tight(int currentThreshold);
     // Historical ramp/stop policy, scoped to Find Anchors. Ready/retract use pull_tight().
-    bool     pullTightForCalibration(int currentThreshold);
+    bool     pullTightForCalibration(int currentThreshold, bool retainLoad = false);
     // Latching diagnostics for the tensioning path.  A latched fault suppresses
     // all further pull_tight output until reset()/stop(), so a jam cannot turn
     // into a sustained full-duty command that trips the driver protection.

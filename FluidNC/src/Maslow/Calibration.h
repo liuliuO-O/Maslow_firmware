@@ -232,6 +232,8 @@ private:
         int run = 0;
         int retries = 0;
         int fixedReferencePoint = -1;
+        int tensionRun = -1;
+        bool tensionSettling = false;
         unsigned long sampleWindowStarted = 0;
         MaslowCalibrationStability::Window stability;
         float samples[4][4] = {};

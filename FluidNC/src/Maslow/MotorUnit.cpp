@@ -623,9 +623,18 @@ bool MotorUnit::pull_tight(int currentThreshold) {
 }
 
 // Find Anchors repeats the historical ramp/stop tension cycle.
-bool MotorUnit::pullTightForCalibration(int currentThreshold) {
+bool MotorUnit::pullTightForCalibration(int currentThreshold, bool retainLoad) {
     // Defensive scope: Ready recovery and retraction retain the existing latch/guard.
     if (Maslow.calibration.currentState != CALIBRATION_IN_PROGRESS) return pull_tight(currentThreshold);
+    const bool keepLoaded = retainLoad && Maslow.calibration.calibrationBootstrap17 && Maslow.calibration.orientation == HORIZONTAL;
+    // A successful calibration pull remains loaded until reset() at the next
+    // waypoint/phase. Releasing here made the belt spring back while its peer
+    // was still pulling, then restarted the entire ramp on every sample.
+    if (keepLoaded && tightOutcome_ == TIGHT_OK) {
+        motor.backward(tightHoldPwm);
+        _commandPWM = -tightHoldPwm;
+        return true;
+    }
     //call at most every 5ms
     if (millis() - lastCallToRetract < 4) {
         return false;
@@ -653,24 +662,30 @@ bool MotorUnit::pullTightForCalibration(int currentThreshold) {
 
     if (retract_speed > 15) {  //20 is not the actual speed, it is the amount of time so we don't trigger immediately
         if (currentMeasurement > currentThreshold || incrementalThresholdHits > 2) {
-            // Capture the values used by the original decision before stop/reset.
-            // Report only after stopping; do not add ADC reads or change the condition.
+            // Capture the existing decision; do not add ADC reads or change its criteria.
             const double diagnosticPWM = _commandPWM;
             const float diagnosticBaseline = retract_baseline;
             const int diagnosticHits = incrementalThresholdHits;
             const bool diagnosticAbsolute = currentMeasurement > currentThreshold;
             const bool diagnosticIncrement = incrementalThresholdHits > 2;
-            //stop motor, reset variables
-            stop();
-            retract_speed    = 0;
-            retract_baseline = 700;
+            // Preserve the duty which actually reached the existing tension
+            // criterion. No high-Z gap and no new ramp while peers finish.
+            if (keepLoaded) {
+                tightHoldPwm = retract_speed;
+                tightOutcome_ = TIGHT_OK;
+            } else {
+                stop();
+                retract_speed = 0;
+                retract_baseline = 700;
+            }
             log_info("CALDIAG tight_success axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
                      << " reason=" << (diagnosticAbsolute ? (diagnosticIncrement ? "both" : "absolute") : "increment")
                      << " adc=" << currentMeasurement << " threshold=" << currentThreshold
                      << " baseline=" << diagnosticBaseline
                      << " delta=" << (currentMeasurement - diagnosticBaseline)
                      << " delta_threshold=" << incrementalThreshold << " hits=" << diagnosticHits
-                     << " pwm_before_stop=" << diagnosticPWM << " pos=" << getPosition());
+                     << " pwm_before_stop=" << diagnosticPWM << " pos=" << getPosition()
+                     << " tension_hold=" << keepLoaded << " hold_pwm=" << (keepLoaded ? tightHoldPwm : 0));
             return true;
         } else {
             return false;
