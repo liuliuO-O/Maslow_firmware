@@ -44,6 +44,7 @@ const int     AS5600_ERROR_I2C_READ_0   = -100;
 const int     AS5600_ERROR_I2C_READ_1   = -101;
 const int     AS5600_ERROR_I2C_READ_2   = -102;
 const int     AS5600_ERROR_I2C_READ_3   = -103;
+const int     AS5600_ERROR_POSITION_JUMP = -104;
 const int     AS5600_ERROR_I2C_WRITE_0  = -200;
 const int     AS5600_ERROR_I2C_WRITE_1  = -201;
 
@@ -220,6 +221,7 @@ public:
   int32_t  getCumulativePosition(bool update = true);
   uint16_t getLastReadAngle() const { return _lastReadAngle; }
   uint16_t getLastSensorAngle() const { return _lastSensorAngle; }
+  int32_t  getLastPositionDelta() const { return _lastPositionDelta; }
   //  converts last position to whole revolutions.
   int32_t  getRevolutions();
   //  resets position only (not the i)
@@ -262,6 +264,7 @@ protected:
   //  works only if the sensor is read often enough.
   int32_t  _position        = 0;
   int16_t  _lastPosition    = 0;
+  int32_t  _lastPositionDelta = 0;
 };
 
 /////////////////////////////////////////////////////////////////////////////

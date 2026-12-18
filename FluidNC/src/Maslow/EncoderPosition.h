@@ -4,6 +4,10 @@
 
 namespace MaslowEncoder {
 
+// The main branch already reports jumps larger than this as abnormal.
+// Reject them before changing the accumulated belt position.
+constexpr int32_t maximumSampleDelta = 1536;
+
 // Resolve a 12-bit absolute-angle change into the shortest signed movement.
 // This is reliable only while consecutive samples remain below half a turn;
 // the scheduler is responsible for maintaining that sampling rate.

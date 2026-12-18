@@ -17,12 +17,13 @@ class MotorUnit {
 public:
     void     begin(int forwardPin, int backwardPin, int readbackPin, int encoderAddress, int channel1, int channel2,
                    bool reverseEncoder = false);
-    void     zero();
+    bool     zero();
     void     setTarget(double newTarget);
     double   getTarget();
     double   getPosition();
-    void     setPosition(double position);  // Set encoder position from saved value
-    uint16_t getRawEncoderAngle();          // Get current raw encoder angle (0-4095)
+    bool     setPosition(double position);  // Set encoder position from saved value
+    bool     getRawEncoderAngle(uint16_t& angle);  // Read direction-corrected angle (0-4095)
+    uint16_t getLastEncoderAngle() const { return encoder.getLastReadAngle(); }
     // Set belt geometry used for encoder counts <-> mm conversion.
     void     setEncoderGeometry(double beltToothSpacing, double encoderTeeth);
     // Returns the configured belt movement in mm per full encoder revolution.
@@ -31,6 +32,7 @@ public:
     double   getPositionError();
     void     stop();
     bool     updateEncoderPosition();
+    bool     encoderFeedbackFresh(uint32_t now) const;
     uint32_t getEncoderReadFailures() const { return encoderReadFailures; }
     double   recomputePID();
     void     decompressBelt();
@@ -54,8 +56,7 @@ public:
 
 private:
     uint32_t encoderReadFailures = 0;  // Cumulative since boot, including mux selection failures.
-    bool     encoderDiagnosticInitialized = false;
-    int32_t  encoderDiagnosticLastCounts = 0;
+    bool     encoderReferenceValid = false;
     unsigned long encoderDiagnosticLastTime = 0;
     unsigned long encoderDiagnosticLastPrintTime = 0;
     uint32_t encoderDiagnosticSuppressed = 0;

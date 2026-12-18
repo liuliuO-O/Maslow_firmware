@@ -3,6 +3,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from host_compiler import compiler_command, executable
 
 
 class EncoderPositionTest(unittest.TestCase):
@@ -28,10 +29,10 @@ class EncoderPositionTest(unittest.TestCase):
         ''')
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'test.cpp'
-            exe = Path(tmp) / 'test'
+            exe = executable(tmp)
             src.write_text(source)
-            subprocess.run([
-                'c++', '-std=c++17', '-I', str(root / 'src' / 'Maslow'), str(src), '-o', str(exe)
+            subprocess.run(compiler_command() + [
+                '-std=c++17', '-I', str(root / 'src' / 'Maslow'), str(src), '-o', str(exe)
             ], check=True)
             subprocess.run([str(exe)], check=True)
 

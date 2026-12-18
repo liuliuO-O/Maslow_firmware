@@ -441,7 +441,14 @@ int32_t AS5600::getCumulativePosition(bool update)
     }
   }
   const uint16_t value = _lastReadAngle;
-  _position += MaslowEncoder::unwrapDelta(_lastPosition, value);
+  _lastPositionDelta = MaslowEncoder::unwrapDelta(_lastPosition, value);
+  if (_lastPositionDelta > MaslowEncoder::maximumSampleDelta ||
+      _lastPositionDelta < -MaslowEncoder::maximumSampleDelta)
+  {
+    _error = AS5600_ERROR_POSITION_JUMP;
+    return _position;
+  }
+  _position += _lastPositionDelta;
   _lastPosition = value;
   return _position;
 }
@@ -465,8 +472,14 @@ int32_t AS5600::resetPosition(int32_t position)
 
 int32_t AS5600::resetCumulativePosition(int32_t position)
 {
-  _lastPosition = readAngle() & 0x0FFF;
+  const uint16_t value = readAngle() & 0x0FFF;
   int32_t old   = _position;
+  if (_error != AS5600_OK)
+  {
+    return old;
+  }
+  _lastPosition = value;
+  _lastPositionDelta = 0;
   _position     = position;
   return old;
 }

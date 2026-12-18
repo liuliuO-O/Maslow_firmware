@@ -3,6 +3,7 @@
 // following exception: it may not be used for any reason by MakerMade or anyone with a business or personal connection to MakerMade
 
 #include "MotorUnit.h"
+#include <limits>
 #include "../Report.h"
 #include "Maslow.h"
 #include <cmath>
@@ -22,8 +23,8 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
 
     String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
 
-    Maslow.I2CMux.setPort(_encoderAddress);
-    if (!encoder.begin()) {
+    const bool encoderConnected = Maslow.I2CMux.setPort(_encoderAddress) && encoder.begin();
+    if (!encoderConnected) {
         log_error("Encoder not found on " << encAddrLabel.c_str());
         Maslow.error        = true;
         Maslow.errorMessage = "Encoder not found on " + encAddrLabel;
@@ -35,14 +36,20 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
     if (reverseEncoder) {
         log_info(encAddrLabel.c_str() << " encoder software reversal enabled");
     }
-    zero();
+    encoderReferenceValid = false;
+    if (encoderConnected && !zero()) {
+        Maslow.error = true;
+        Maslow.errorMessage = "Encoder reference could not be read on " + encAddrLabel;
+    }
 
     motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
 
     positionPID.setPID(P, I, D);
     positionPID.setOutputLimits(-1023, 1023);
 
-    if (!motor_test()) {
+    if (Maslow.error || !encoderReferenceValid) {
+        log_warn("Motor self-test skipped on " << encAddrLabel.c_str() << ": invalid startup feedback");
+    } else if (!motor_test()) {
         log_error("Motor not found on " << encAddrLabel.c_str());
         Maslow.error        = true;
         Maslow.errorMessage = "Motor not found on " + encAddrLabel;
@@ -87,10 +94,18 @@ bool MotorUnit::test() {
 }
 
 bool MotorUnit::motor_test() {
+    if (Maslow.error || !encoderFeedbackFresh(millis())) {
+        motor.stop();
+        return false;
+    }
     //run motor for 100ms and check if the current gets above zero
     unsigned long time        = millis();
     unsigned long elapsedTime = millis() - time;
     while (elapsedTime < 100) {
+        if (Maslow.driverFaultActive()) {
+            motor.stop();
+            return false;
+        }
         elapsedTime = millis() - time;
         motor.forward(1023);
         if (motor.readCurrent() > 30) {
@@ -122,7 +137,7 @@ void MotorUnit::update() {
 
 // Reads the encoder value and updates it's position
 bool MotorUnit::updateEncoderPosition() {
-    if (!Maslow.I2CMux.setPort(_encoderAddress)) {
+    if (!encoderReferenceValid || !Maslow.I2CMux.setPort(_encoderAddress)) {
         ++encoderReadFailures;
         return false;
     }
@@ -134,24 +149,18 @@ bool MotorUnit::updateEncoderPosition() {
     // Check the angle transaction directly.  A separate isConnected() probe on
     // every sample doubled I2C traffic and reduced the effective sample rate.
     int error = encoder.lastError();
+    const unsigned long now = millis();
     if (error != 0) {  // AS5600_OK = 0
         ++encoderReadFailures;
         if (millis() - encoderReadFailurePrintTime > 5000) {
             encoderReadFailurePrintTime = millis();
-            log_warn("Encoder I2C error " << error << " on " << encAddrLabel.c_str());
+            log_warn("Encoder read rejected, error " << error << " on " << encAddrLabel.c_str());
         }
-        return false;
-    }
-
-    mostRecentCumulativeEncoderReading = cumulativeCounts;
-    const unsigned long now = millis();
-    if (encoderDiagnosticInitialized) {
-        const int32_t countDelta = cumulativeCounts - encoderDiagnosticLastCounts;
-        if (abs(countDelta) > 1536) {
+        if (error == AS5600_ERROR_POSITION_JUMP) {
+            const int32_t countDelta = encoder.getLastPositionDelta();
             ++encoderDiagnosticSuppressed;
             if (now - encoderDiagnosticLastPrintTime >= 250) {
-                // These extra I2C reads are diagnostic only.  Keep them out of
-                // the normal sampling path so they cannot reduce encoder rate.
+                // Diagnostic reads are limited to rejected angle jumps.
                 const uint8_t magnetStatus = encoder.readStatus();
                 int diagnosticI2CError     = encoder.lastError();
                 int agc                    = -1;
@@ -165,7 +174,7 @@ bool MotorUnit::updateEncoderPosition() {
                     diagnosticI2CError = encoder.lastError();
                 }
 
-                log_warn("CALDIAG encoder_step axis=" << encAddrLabel.c_str()
+                log_warn("CALDIAG encoder_step rejected axis=" << encAddrLabel.c_str()
                          << " sensor_raw=" << encoder.getLastSensorAngle()
                          << " directed=" << encoder.getLastReadAngle()
                          << " direction=" << static_cast<unsigned int>(encoder.getDirection())
@@ -186,11 +195,17 @@ bool MotorUnit::updateEncoderPosition() {
                 encoderDiagnosticSuppressed = 0;
             }
         }
+        return false;
     }
-    encoderDiagnosticInitialized = true;
-    encoderDiagnosticLastCounts  = cumulativeCounts;
+    mostRecentCumulativeEncoderReading = cumulativeCounts;
     encoderDiagnosticLastTime    = now;
     return true;
+}
+
+bool MotorUnit::encoderFeedbackFresh(uint32_t now) const {
+    // Match the original firmware's 100 ms update watchdog. This is an age
+    // limit, not the nominal sampling period; an isolated failed read can recover.
+    return encoderReferenceValid && static_cast<uint32_t>(now - encoderDiagnosticLastTime) <= 100U;
 }
 
 /*!
@@ -256,13 +271,19 @@ bool MotorUnit::retract() {
 
     String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
     log_info(encAddrLabel.c_str() << " pulled tight with offset " << getPosition());
-    zero();
-
+    if (!zero()) {
+        Maslow.eStop("Encoder zero failed after pulling belt tight: " + encAddrLabel);
+        return false;
+    }
     return true;
 }
 
 // Pulls the belt until we hit a current treshold; returns true when done
 bool MotorUnit::pull_tight(int currentThreshold) {
+    if (Maslow.error) {
+        stop();
+        return false;
+    }
     //call at most every 5ms
     if (millis() - lastCallToRetract < 4) {
         return false;
@@ -433,32 +454,53 @@ void MotorUnit::resetPID() {
 }
 
 //sets the encoder position to 0
-void MotorUnit::zero() {
-    Maslow.I2CMux.setPort(_encoderAddress);
-    encoder.resetCumulativePosition();
-    // Update our cached value to match the reset position
-    mostRecentCumulativeEncoderReading = 0;
-    encoderDiagnosticInitialized       = false;
+bool MotorUnit::zero() {
+    return setPosition(0.0);
 }
 
 //sets the encoder position to a specific value (for restoring from NVS)
-void MotorUnit::setPosition(double position) {
+bool MotorUnit::setPosition(double position) {
     // Convert position in mm to encoder counts
     // Formula: encoderCounts = -(position_mm * 4096.0) / _mmPerRevolution
-    int32_t encoderCounts = (int32_t)(-(position * 4096.0) / _mmPerRevolution);
+    const double counts = -(position * 4096.0) / _mmPerRevolution;
+    if (!std::isfinite(counts) || counts < std::numeric_limits<int32_t>::min() || counts > std::numeric_limits<int32_t>::max()) {
+        encoderReferenceValid = false;
+        return false;
+    }
+    const int32_t encoderCounts = static_cast<int32_t>(counts);
 
-    Maslow.I2CMux.setPort(_encoderAddress);
+    if (!Maslow.I2CMux.setPort(_encoderAddress)) {
+        ++encoderReadFailures;
+        encoderReferenceValid = false;
+        return false;
+    }
     encoder.resetCumulativePosition(encoderCounts);
+    if (encoder.lastError() != AS5600_OK) {
+        ++encoderReadFailures;
+        encoderReferenceValid = false;
+        return false;
+    }
 
     // Update our cached value
     mostRecentCumulativeEncoderReading = encoderCounts;
-    encoderDiagnosticInitialized = false;
+    encoderDiagnosticLastTime = millis();
+    encoderReferenceValid = true;
+    return true;
 }
 
 //Gets the current raw encoder angle (0-4095)
-uint16_t MotorUnit::getRawEncoderAngle() {
-    Maslow.I2CMux.setPort(_encoderAddress);
-    return encoder.readAngle();
+bool MotorUnit::getRawEncoderAngle(uint16_t& angle) {
+    if (!Maslow.I2CMux.setPort(_encoderAddress)) {
+        ++encoderReadFailures;
+        return false;
+    }
+    const uint16_t value = encoder.readAngle();
+    if (encoder.lastError() != AS5600_OK) {
+        ++encoderReadFailures;
+        return false;
+    }
+    angle = value;
+    return true;
 }
 
 void MotorUnit::setEncoderGeometry(double beltToothSpacing, double encoderTeeth) {

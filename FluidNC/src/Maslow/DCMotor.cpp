@@ -83,6 +83,10 @@ void DCMotor::halfIn() {
  *  @param speed The speed the motor should spin (-1023 to 1023)
  */
 void DCMotor::runAtPWM(long signed_speed) {
+    if (signed_speed == 0) {
+        stop();
+        return;
+    }
     //Motor driver accepts -maxPWMvalue to maxPWMvalue but doesn't begin moving until motorStartsToMovePWM so we scale
 
     int  motorStartsToMovePWM = 75;
@@ -114,10 +118,9 @@ void DCMotor::runAtSpeed(uint8_t direction, uint16_t speed) {
 }
 
 /*!
- *  @brief  Stop the motors in a braking state
+ *  @brief  Set both control inputs low (DRV8876 PWM mode: high impedance)
  */
 void DCMotor::stop() {
-    //These could be set to 1023 to allow coasting
     ledcWrite(_channel1, 0);  //Stop
     ledcWrite(_channel2, 0);
 }

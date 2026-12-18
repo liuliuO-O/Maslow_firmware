@@ -87,6 +87,7 @@ public:
     void   blinkIPAddress();
     void   print_motor_currents();
     bool   updateEncoderPositions();
+    bool   driverFaultActive() const;
     void   setTargets(float xTarget, float yTarget, float zTarget, bool tl = true, bool tr = true, bool bl = true, bool br = true);
     void   setEncoderGeometry(float beltToothSpacing, float encoderTeeth);
     double getTargetX();
@@ -107,8 +108,8 @@ public:
     void markBeltPositionsStale();
 
     void stopMotors();
-    /** Raises Z axis to Z home + 2mm to prevent workpiece damage after stop */
-    void raiseZ();
+    /** Cancel queued motion and synchronize to the belt feedback after Stop. */
+    void haltMotionAfterStop();
 
     void   stop();
     void   eStop(String message = "Emergency stop triggered.");
