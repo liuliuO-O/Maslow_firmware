@@ -25,13 +25,12 @@ extern const char* VERSION_NUMBER;
 #define BLEncoderLine 3
 #define BREncoderLine 0
 
-// Normal physical mapping: TL/TR motor and encoder plugs are connected to their
-// matching mainboard ports. Toggle an encoder flag below to reverse its readings
-// without changing motor direction. Only BR currently needs software reversal.
+// 四角编码器独立反向设置，当前实机均使用默认方向。
 static constexpr bool tlEncoderReversed = false;
 static constexpr bool trEncoderReversed = false;
 static constexpr bool blEncoderReversed = false;
-static constexpr bool brEncoderReversed = true;
+static constexpr bool brEncoderReversed = false;
+// NVS 带长记录的方向标记。
 static constexpr int32_t beltDirectionMask = (tlEncoderReversed ? 1 : 0) | (trEncoderReversed ? 2 : 0) |
                                              (blEncoderReversed ? 4 : 0) | (brEncoderReversed ? 8 : 0);
 
@@ -73,9 +72,11 @@ static constexpr int32_t beltDirectionMask = (tlEncoderReversed ? 1 : 0) | (trEn
 // Maximum allowed interval between Maslow.update() calls before triggering emergency stop
 #define UPDATE_WATCHDOG_MS 100
 
-// Read all four axes in one batch.  The old round-robin scheduler did one axis
-// per main-loop pass, leaving 7-10ms between samples of the same encoder.
-static constexpr uint32_t ENCODER_READ_FREQUENCY_HZ = 250;
+// 官方 v1.28：逐轴轮询，统计实际读取次数。
+static constexpr uint32_t ENCODER_READ_FREQUENCY_HZ = 1000;
+static constexpr uint32_t ENCODER_TROUBLE_FAILURES = 3;
+static constexpr uint32_t ENCODER_TROUBLE_HOLD_MS = 10000;
+static constexpr uint32_t ENCODER_STOP_MIN_FAILURES = 10;
 
 //------------------------------------------------------
 //------------------------------------------------------ Main Function Loops
@@ -83,21 +84,36 @@ static constexpr uint32_t ENCODER_READ_FREQUENCY_HZ = 250;
 
 // Initialization function
 void Maslow_::begin(void (*sys_rt)()) {
+    startupSelfTestsPassed = false;
+    servoFaultReported = false;
     Wire.begin(5, 4, 200000);
     Wire.setTimeOut(10);
     I2CMux.begin(TCAADDR, Wire);
 
-    // Spider's four DRV8876 nFAULT outputs share a pulled-up GPIO40.
+    // 四路 DRV8876 共用 GPIO40 故障输入，低电平有效。
     pinMode(SERVOFAULT, INPUT);
-    if (driverFaultActive()) {
-        error = true;
-        errorMessage = "DRV8876 fault active at startup";
-    }
+    const bool faultBeforeInit = driverFaultActive();
 
     axis[_TL].begin(tlIn1Pin, tlIn2Pin, tlADCPin, TLEncoderLine, tlIn1Channel, tlIn2Channel, tlEncoderReversed);
     axis[_TR].begin(trIn1Pin, trIn2Pin, trADCPin, TREncoderLine, trIn1Channel, trIn2Channel, trEncoderReversed);
     axis[_BL].begin(blIn1Pin, blIn2Pin, blADCPin, BLEncoderLine, blIn1Channel, blIn2Channel, blEncoderReversed);
     axis[_BR].begin(brIn1Pin, brIn2Pin, brADCPin, BREncoderLine, brIn1Channel, brIn2Channel, brEncoderReversed);
+
+    // 所有电机停止后记录故障信号，再执行原有自检。
+    stopMotors();
+    delay(10);
+    const bool faultAfterInit = driverFaultActive();
+    log_info("DRV8876 nFAULT GPIO40: before_init=" << (faultBeforeInit ? "LOW" : "HIGH")
+             << " after_init=" << (faultAfterInit ? "LOW" : "HIGH"));
+    if (faultBeforeInit && !faultAfterInit) {
+        log_warn("DRV8876 startup fault signal cleared after initialization");
+    }
+    reportDriverFault();
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        axis[arm].startupSelfTest();
+        reportDriverFault();
+    }
+    startupSelfTestsPassed = !error;
 
     calibration.axisHomed[_BL] = false;
     calibration.axisHomed[_BR] = false;
@@ -123,7 +139,7 @@ void Maslow_::begin(void (*sys_rt)()) {
     if (!positionsLoaded) {
         loadZPos();           //Loads the z-axis position from EEPROM
         if (!error) {
-            loadBeltPositions();  //Loads the belt positions from EEPROM
+            loadBeltPositions();  // 从 NVS 恢复已保存带长。
         }
         positionsLoaded = true;
     }
@@ -131,6 +147,9 @@ void Maslow_::begin(void (*sys_rt)()) {
     stopMotors();
 
     if (error) {
+        if (sys.state() != State::ConfigAlarm) {
+            sys.set_state(State::Alarm);
+        }
         log_error(M + " failed to initialize - fix errors and restart");
     } else {
         log_info("Starting " + M + " Version " << VERSION_NUMBER);
@@ -153,6 +172,15 @@ void Maslow_::update() {
         wdt_registered = true;
     }
     esp_task_wdt_reset();
+
+    if (!using_default_config) {
+        reportDriverFault();
+    }
+
+    if ((sys.state() == State::Alarm || sys.state() == State::ConfigAlarm) && calibration.beltOperationActive()) {
+        handleControllerAlarm("FluidNC entered Alarm during belt operation");
+        return;
+    }
 
     static State prevState = sys.state();
 
@@ -182,6 +210,11 @@ void Maslow_::update() {
     // The machine ignores all movement commands while in this state.
     // Recovery: fix the underlying cause (check console log for details), then power-cycle.
     if (error) {
+        // 初始化或运动出错时保留 Alarm，WebUI 仍可访问。
+        if (sys.state() != State::Alarm && sys.state() != State::ConfigAlarm) {
+            stopMotors();
+            sys.set_state(State::Alarm);
+        }
         static unsigned long timer = millis();
         static bool          st    = true;  //This is used to blink the LED
         if (millis() - timer > 300) {
@@ -231,10 +264,6 @@ void Maslow_::update() {
 
     //Make sure we're running maslow config file
     if (!Maslow.using_default_config) {
-        if (driverFaultActive()) {
-            eStop("DRV8876 fault on GPIO40 (active low)");
-            return;
-        }
         unsigned long now = millis();
         //if the update function is not being called enough, stop everything to prevent damage
         // Skip the watchdog check during file/firmware uploads: flash write operations stall
@@ -243,17 +272,27 @@ void Maslow_::update() {
         // trigger immediately after the upload finishes.
         if (!uploadInProgress && now - lastCallToUpdate > UPDATE_WATCHDOG_MS) {
             unsigned int elapsedTime = now - lastCallToUpdate;
-            log_error("Emergency stop. Update function not being called enough. " << elapsedTime << "ms since last call");
+            stopMotors();
             watchdogFired = true;
-            Maslow.panic();
-            calibration.currentState = UNKNOWN;
-            markBeltPositionsStale();
+            Maslow.panic(String("Update watchdog: ") + String(elapsedTime) + " ms since last update");
             return;
         }
         lastCallToUpdate = now;
 
         if (!Maslow.updateEncoderPositions()) {
-            eStop("Belt encoder feedback lost; re-check belt reference before motion");
+            const bool wasKnown = calibration.currentState != UNKNOWN;
+            if (!error && calibration.abortBeltOperation(encoderStopReason)) {
+                // 归零后才能重新放带，停止操作无需重启。
+                resetUpdateWatchdog();
+            } else if (!error && (sys.state() == State::Jog || sys.state() == State::Cycle ||
+                                  sys.state() == State::Hold || sys.state() == State::Homing)) {
+                eStop(encoderStopReason);
+            } else if (!error && wasKnown) {
+                stopMotors();
+                calibration.requestStateChange(UNKNOWN);
+                markBeltPositionsStale();
+                resetUpdateWatchdog();
+            }
             return;
         }
 
@@ -352,57 +391,107 @@ void Maslow_::update() {
 //------------------------------------------------------ Position Control Functions
 //------------------------------------------------------
 
-// Update all four encoder positions as one batch at the per-axis target rate.
+// 逐轴读取，统计每秒实际读数及失败次数。
 bool Maslow_::updateEncoderPositions() {
-    bool            success           = true;
-    static uint32_t lastEncoderReadUs = micros();
+    static uint32_t lastCallToEncoderRead = millis();
+    static uint32_t encoderFailTimer = millis();
+    static uint32_t lastReads[ARM_COUNT] = {}, lastFailures[ARM_COUNT] = {};
+    static uint32_t lastUnrecovered[ARM_COUNT] = {}, lastRecoveries[ARM_COUNT] = {};
+    static int encoderToRead = _TL;
+    static bool wasMoving = false;
 
-    static int           encoderFailCounter[4] = { 0, 0, 0, 0 };
-    static int           encoderAttemptCounter[4] = { 0, 0, 0, 0 };
-    static unsigned long encoderFailTimer      = millis();
-
-    constexpr uint32_t encoderReadPeriodUs   = 1000000UL / ENCODER_READ_FREQUENCY_HZ;
-    constexpr int      encoderLines[ARM_COUNT] = { TLEncoderLine, TREncoderLine, BLEncoderLine, BREncoderLine };
-    const uint32_t     nowUs = micros();
-    if (!readingFromSD && static_cast<uint32_t>(nowUs - lastEncoderReadUs) >= encoderReadPeriodUs) {
-        lastEncoderReadUs = nowUs;
-        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-            ++encoderAttemptCounter[encoderLines[arm]];
-            if (!axis[arm].updateEncoderPosition()) {
-                encoderFailCounter[encoderLines[arm]]++;
-            }
+    if (!readingFromSD && millis() - lastCallToEncoderRead > 1000 / ENCODER_READ_FREQUENCY_HZ) {
+        axis[encoderToRead].updateEncoderPosition();
+        if (++encoderToRead >= ARM_COUNT) {
+            encoderToRead = _TL;
+            lastCallToEncoderRead = millis();
         }
     }
 
-    // Use actual attempted reads, not the nominal target frequency.
-    if (millis() - encoderFailTimer > 1000) {
-        for (int i = 0; i < 4; i++) {
-            //turn i into proper label
-            String label = axis_id_to_label(i);
-            if (encoderAttemptCounter[i] > 0 && encoderFailCounter[i] * 10 > encoderAttemptCounter[i]) {
-                // log error statement with appropriate label
-                log_error("Failure on " << label.c_str() << " encoder, failed to read " << encoderFailCounter[i]
-                                        << " times in the last second");
-                success = false;
-            } else if (encoderFailCounter[i] > 0) {  //0.01*ENCODER_READ_FREQUENCY_HZ){
-                log_warn("Bad connection on " << label.c_str() << " encoder, failed to read " << encoderFailCounter[i]
-                                              << " times in the last second");
-            }
-            encoderFailCounter[i] = 0;
-            encoderAttemptCounter[i] = 0;
-        }
-        encoderFailTimer = millis();
-    }
-
+    // 在输出日志前固定时间，避免日志耗时影响反馈有效期判断。
     const uint32_t now = millis();
+    const bool beltOperation = calibration.currentState == EXTENDING ||
+                               calibration.currentState == TAKING_SLACK ||
+                               calibration.currentState == CALIBRATION_IN_PROGRESS;
+    const bool moving = sys.state() == State::Jog || sys.state() == State::Cycle || sys.state() == State::Hold;
+    bool severe = false;
+    const bool windowElapsed = now - encoderFailTimer > 1000;
+    uint32_t windowReads[ARM_COUNT] = {}, windowFailures[ARM_COUNT] = {};
+    uint32_t windowUnrecovered[ARM_COUNT] = {}, windowRecoveries[ARM_COUNT] = {};
+    if (windowElapsed) {
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            const uint32_t reads = axis[arm].getEncoderReadAttempts() - lastReads[arm];
+            const uint32_t failures = axis[arm].getEncoderReadFailures() - lastFailures[arm];
+            const uint32_t unrecovered = axis[arm].getEncoderUnrecoveredFailures() - lastUnrecovered[arm];
+            const uint32_t recoveries = axis[arm].getEncoderRetryRecoveries() - lastRecoveries[arm];
+            windowReads[arm] = reads;
+            windowFailures[arm] = failures;
+            windowUnrecovered[arm] = unrecovered;
+            windowRecoveries[arm] = recoveries;
+            lastReads[arm] = axis[arm].getEncoderReadAttempts();
+            lastFailures[arm] = axis[arm].getEncoderReadFailures();
+            lastUnrecovered[arm] = axis[arm].getEncoderUnrecoveredFailures();
+            lastRecoveries[arm] = axis[arm].getEncoderRetryRecoveries();
+            // 偶发错误恢复后仅记录，持续高失败率仍按官方标准保护。
+            const bool highFailureRate = failures >= ENCODER_STOP_MIN_FAILURES && failures * 10 > reads;
+            if (unrecovered >= ENCODER_TROUBLE_FAILURES || highFailureRate) {
+                encoderTroubleReads[arm] = reads;
+                encoderTroubleFailures[arm] = failures;
+                encoderTroubleMs[arm] = now;
+            }
+            severe |= highFailureRate;
+        }
+        encoderFailTimer = now;
+    }
+
+    String why;
+    const int failingArm = failingEncoder(why, beltOperation || (moving && (!wasMoving || severe)), now);
+    wasMoving = moving;
+    if (failingArm >= 0) {
+        encoderStopReason = why;
+        // 先停输出，再记录诊断。
+        stopMotors();
+    }
+    if (windowElapsed) {
+        constexpr int encoderLines[ARM_COUNT] = { TLEncoderLine, TREncoderLine, BLEncoderLine, BREncoderLine };
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            if (windowFailures[arm] > 0) {
+                log_warn("Encoder feedback " << axis_id_to_label(encoderLines[arm]).c_str()
+                         << ": " << windowFailures[arm] << " of " << windowReads[arm]
+                         << " reads failed in the last second"
+                         << " unrecovered=" << windowUnrecovered[arm]
+                         << " retry_recovered=" << windowRecoveries[arm]);
+            }
+        }
+    }
+    return failingArm < 0;
+}
+
+// 反馈超过 100 ms 或最近 10 秒内有异常统计窗口。
+int Maslow_::failingEncoder(String& why, bool includeRecent, uint32_t now) {
+    constexpr int encoderLines[ARM_COUNT] = { TLEncoderLine, TREncoderLine, BLEncoderLine, BREncoderLine };
     for (int arm = _TL; arm < ARM_COUNT; ++arm) {
         if (!axis[arm].encoderFeedbackFresh(now)) {
-            log_error("Encoder feedback expired on " << axis_id_to_label(encoderLines[arm]).c_str());
-            success = false;
+            why = "Encoder feedback unavailable on " + axis_id_to_label(encoderLines[arm])
+                  + " (age_ms=" + String(axis[arm].getEncoderFeedbackAge(now)) + ")";
+            return arm;
         }
     }
-
-    return success;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (axis[arm].encoderRetryExhausted()) {
+            why = "Encoder I2C retries exhausted on " + axis_id_to_label(encoderLines[arm]) + " (3 attempts)";
+            return arm;
+        }
+    }
+    for (int arm = _TL; includeRecent && arm < ARM_COUNT; ++arm) {
+        if (encoderTroubleMs[arm] != 0 && now - encoderTroubleMs[arm] < ENCODER_TROUBLE_HOLD_MS) {
+            why = "Encoder " + axis_id_to_label(encoderLines[arm]) + " failed "
+                  + String(encoderTroubleFailures[arm]) + " of " + String(encoderTroubleReads[arm])
+                  + " reads in one second; check feedback before motion";
+            return arm;
+        }
+    }
+    return -1;
 }
 
 // This computes the target lengths of the belts based on the target x and y coordinates and sends that information to each arm.
@@ -466,8 +555,24 @@ void Maslow_::recomputePID() {
 }
 
 bool Maslow_::driverFaultActive() const {
-    // DRV8876 nFAULT is open-drain and active low on the Spider board.
+    // DRV8876 的 nFAULT 为低有效开漏输出。
     return digitalRead(SERVOFAULT) == LOW;
+}
+
+void Maslow_::reportDriverFault() {
+    // 按官方 v1.27 的方式，仅报告故障信号的变化。
+    const bool active = driverFaultActive();
+    if (active && !servoFaultReported) {
+        servoFaultStartMs = millis();
+        log_warn("DRV8876 nFAULT GPIO40 LOW (driver fault indicated; check hardware)");
+    } else if (!active && servoFaultReported) {
+        log_info("DRV8876 nFAULT GPIO40 HIGH, cleared after " << static_cast<uint32_t>(millis() - servoFaultStartMs) << " ms");
+    }
+    servoFaultReported = active;
+}
+
+bool Maslow_::motionFaultActive() const {
+    return !startupSelfTestsPassed || error || watchdogFired;
 }
 
 //------------
@@ -645,7 +750,7 @@ void Maslow_::saveBeltPositions() {
         return;
     }
 
-    // Save position and angle from the same accepted encoder sample.
+    // 保存同一有效样本的带长和角度。
     const char* positionKeys[ARM_COUNT] = { "tlPos", "trPos", "blPos", "brPos" };
     const char* angleKeys[ARM_COUNT] = { "tlAngle", "trAngle", "blAngle", "brAngle" };
     float positions[ARM_COUNT] = {};
@@ -671,7 +776,7 @@ void Maslow_::saveBeltPositions() {
             }
         }
     }
-    // Never publish an incomplete or unverified snapshot as valid.
+    // 仅将完整快照标记为有效。
     if (valid && (nvs_set_i32(nvsHandle, "beltFormat", 2) != ESP_OK ||
                   nvs_set_i32(nvsHandle, "beltDir", beltDirectionMask) != ESP_OK)) {
         valid = false;
@@ -725,9 +830,7 @@ void Maslow_::loadBeltPositions() {
         return;
     }
 
-    // Validate all four saved positions and direction-corrected angles before
-    // publishing any planner positions. Older snapshots missing an angle must
-    // be re-established by the normal retract/extend workflow.
+    // 校验四角保存带长及角度，再同步规划位置。
     const char* positionKeys[ARM_COUNT] = { "tlPos", "trPos", "blPos", "brPos" };
     const char* angleKeys[ARM_COUNT] = { "tlAngle", "trAngle", "blAngle", "brAngle" };
     float positions[ARM_COUNT] = {};
@@ -988,11 +1091,9 @@ void Maslow_::stopMotors() {
     axis[_TL].stop();
 }
 
-// Spider uses a separate tool lift. A Maslow Z move is not a lift command.
+// Spider 独立抬刀，停止时不自动发送 Z 运动命令。
 void Maslow_::haltMotionAfterStop() {
-    // Always stop streaming and clear the planner/stepper immediately, regardless of Z height.
-    // If we only stop the job without clearing, any moves already in the planner buffer
-    // will resume executing after maslow_stop() returns, causing the machine to keep moving.
+    // 停止任务并清除规划队列，防止剩余指令继续执行。
     allChannels.stopJob();
     sys.step_control = {};
     plan_reset();
@@ -1004,15 +1105,7 @@ void Maslow_::haltMotionAfterStop() {
         feedbackValid = feedbackValid && axis[arm].encoderFeedbackFresh(now);
     }
 
-    // Sync belt motor step positions to actual encoder positions only when
-    // the four length references are still usable.
-    // Maslow.update() uses get_axis_motor_steps() as belt PID targets.  If the
-    // commanded step position is ahead of the encoder position when stop is pressed
-    // (i.e. the PID had not finished tracking the last move), the PID would continue
-    // driving the belt motors after the stop to close that error — effectively
-    // completing one last motion segment.  Updating _steps to the encoder-derived
-    // position ensures the PID target equals the current physical position so the
-    // error is immediately zero and no further belt motion occurs.
+    // 反馈有效时同步实际带长，防止停止后 PID 继续追赶旧目标。
     for (int arm = _TL; arm < ARM_COUNT; arm++) {
         if (feedbackValid) {
             set_motor_steps(arm, mpos_to_steps((float)axis[arm].getPosition(), arm));
@@ -1027,9 +1120,7 @@ void Maslow_::haltMotionAfterStop() {
         markBeltPositionsStale();
     }
 
-    // Clear any pending suspend bits (e.g. holdComplete from a prior feed hold) before
-    // transitioning to Idle.  If left set, protocol_exec_rt_suspend() would loop indefinitely
-    // after maslow_stop() returns, preventing any further commands from being processed.
+    // 清除暂停状态，避免停止后协议循环无法退出。
     auto suspend  = sys.suspend();
     suspend.value = 0;
     sys.set_suspend(suspend);
@@ -1044,11 +1135,35 @@ static void stopEverything() {
     protocol_disable_steppers();
 }
 
+// 停止输出后统一处理报警并保存最近原因，供状态查询。
+void Maslow_::handleControllerAlarm(const String& reason) {
+    if (startupSelfTestsPassed || calibration.beltOperationActive()) stopMotors();
+    lastAlarmReason = reason;
+    lastAlarmReport = millis();
+    if (!calibration.abortBeltOperation(reason)) {
+        log_error("Controller alarm: " << lastAlarmReason.c_str());
+    }
+    resetUpdateWatchdog();
+}
+
+void Maslow_::reportLastAlarm() {
+    if ((sys.state() == State::Alarm || sys.state() == State::ConfigAlarm) &&
+        lastAlarmReason.length() && millis() - lastAlarmReport >= 5000) {
+        lastAlarmReport = millis();
+        log_error("Last controller alarm: " << lastAlarmReason.c_str());
+    }
+}
+
 // Panic function, stops all motors and sets state to alarm
-void Maslow_::panic() {
+void Maslow_::panic(const String& reason) {
+    stopMotors();
     panicCount++;
-    stop();
     stopEverything();
+    handleControllerAlarm(reason);
+    stop();
+    if (calibration.currentState != UNKNOWN) calibration.requestStateChange(UNKNOWN);
+    markBeltPositionsStale();
+    resetUpdateWatchdog();
 }
 
 // Reset the update watchdog timer to prevent false emergency stops during
@@ -1071,8 +1186,8 @@ bool Maslow_::clearError() {
         return false;
     }
 
-    if (driverFaultActive()) {
-        log_error("Cannot clear error while the DRV8876 fault line is low");
+    if (!startupSelfTestsPassed) {
+        log_error("Startup self-test did not pass; resolve hardware fault and restart");
         return false;
     }
 
@@ -1100,14 +1215,15 @@ bool Maslow_::clearError() {
 
 //Emergency Stop
 void Maslow_::eStop(String message) {
-    log_error("Emergency stop! Stopping all motors");
-    log_warn("The machine will not respond until turned off and back on again");
-    stop();
+    stopMotors();
     error        = true;
     errorMessage = message;
     stopEverything();
-    calibration.currentState = UNKNOWN;
+    handleControllerAlarm(message);
+    stop();
+    if (calibration.currentState != UNKNOWN) calibration.requestStateChange(UNKNOWN);
     markBeltPositionsStale();
+    log_error("Emergency stop! Stopping all motors");
 }
 
 //This is the function that should prevent machine from damaging itself
@@ -1153,7 +1269,7 @@ void Maslow_::safety_control() {
                 // log_info("Pull on " << axis_id_to_label(i).c_str() << " and restart!");
                 tick[i]             = true;
                 axisSlackCounter[i] = 0;
-                Maslow.panic();
+                Maslow.panic(String("Belt slack protection on arm ") + String(i));
             }
         } else
             axisSlackCounter[i] = 0;
@@ -1195,6 +1311,8 @@ void Maslow_::safety_control() {
 
 // Prints out state
 void Maslow_::getInfo() {
+    log_info("DRV8876 nFAULT GPIO40=" << (driverFaultActive() ? "LOW" : "HIGH")
+             << " startup_self_test=" << (startupSelfTestsPassed ? "passed" : "not_passed"));
     char* buffer = getLogBuffer();
     snprintf(buffer,
              1400,

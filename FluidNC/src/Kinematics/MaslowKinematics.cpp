@@ -13,6 +13,7 @@
 #include "../MotionControl.h"
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include "../Maslow/Maslow.h"
 
 /*
@@ -350,9 +351,15 @@ namespace Kinematics {
                         (anchor_location[_TL][Coord_Y] - anchor_location[_TR][Coord_Y]) *
                             (anchor_location[_TL][Coord_Y] - anchor_location[_TR][Coord_Y]));
         if (d > tlLength + trLength || d < abs(tlLength - trLength)) {
-            // Don't spam the console when belts are at zero length - this is expected behavior
-            if (!(tlLength == 0.0f || trLength == 0.0f)) {
-                log_info("Unable to determine machine position from belt lengths");
+            // 找锚点时尚未得到可靠坐标，状态轮询中的求解失败属于预期情况。
+            if (Maslow.calibration.currentState == READY_TO_CUT && tlLength != 0.0f && trLength != 0.0f) {
+                const uint32_t now = millis();
+                static std::atomic<uint32_t> lastWarning{now - 5000U};
+                uint32_t previous = lastWarning.load(std::memory_order_relaxed);
+                if (now - previous >= 5000U &&
+                    lastWarning.compare_exchange_strong(previous, now, std::memory_order_relaxed)) {
+                    log_warn("Unable to determine machine position from belt lengths");
+                }
             }
             return false;
         }

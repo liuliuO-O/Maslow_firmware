@@ -17,12 +17,13 @@ class MotorUnit {
 public:
     void     begin(int forwardPin, int backwardPin, int readbackPin, int encoderAddress, int channel1, int channel2,
                    bool reverseEncoder = false);
+    void     startupSelfTest();  // 驱动就绪后执行启动自检。
     bool     zero();
     void     setTarget(double newTarget);
     double   getTarget();
     double   getPosition();
-    bool     setPosition(double position);  // Set encoder position from saved value
-    bool     getRawEncoderAngle(uint16_t& angle);  // Read direction-corrected angle (0-4095)
+    bool     setPosition(double position);  // 按保存值建立位置参考。
+    bool     getRawEncoderAngle(uint16_t& angle);  // 读取方向修正后的角度（0–4095）。
     uint16_t getLastEncoderAngle() const { return encoder.getLastReadAngle(); }
     // Set belt geometry used for encoder counts <-> mm conversion.
     void     setEncoderGeometry(double beltToothSpacing, double encoderTeeth);
@@ -33,7 +34,13 @@ public:
     void     stop();
     bool     updateEncoderPosition();
     bool     encoderFeedbackFresh(uint32_t now) const;
+    uint32_t getEncoderReadAttempts() const { return encoderReadAttempts; }
+    uint32_t getEncoderFeedbackAge(uint32_t now) const { return now - encoderDiagnosticLastTime; }
+    const String& retractRefusal() const { return _retractRefusal; }
     uint32_t getEncoderReadFailures() const { return encoderReadFailures; }
+    uint32_t getEncoderUnrecoveredFailures() const { return encoderUnrecoveredFailures; }
+    uint32_t getEncoderRetryRecoveries() const { return encoderRetryRecoveries; }
+    bool encoderRetryExhausted() const { return consecutiveI2CFailures >= 3; }
     double   recomputePID();
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
@@ -55,7 +62,11 @@ public:
     bool   onTarget(double precision);
 
 private:
-    uint32_t encoderReadFailures = 0;  // Cumulative since boot, including mux selection failures.
+    uint32_t encoderReadAttempts = 0;
+    uint32_t encoderReadFailures = 0;  // 实际读取失败次数，包含复用器错误。
+    uint32_t encoderUnrecoveredFailures = 0, encoderRetryRecoveries = 0;
+    uint8_t consecutiveI2CFailures = 0;
+    void recordEncoderI2CFailure();
     bool     encoderReferenceValid = false;
     unsigned long encoderDiagnosticLastTime = 0;
     unsigned long encoderDiagnosticLastPrintTime = 0;
@@ -83,6 +94,12 @@ private:
     double        motorCurrentBuffer[10];
     unsigned long motorCurrentTimer = millis();
 
+    // 收带判紧后的归零复核状态。
+    bool retractCounting = false, retractPendingZero = false, zeroSet = false;
+    uint32_t retractStartFailures = 0, retractStartReads = 0;
+    int zeroAttempts = 0, zeroCheckReads = 0, zeroGoodReads = 0;
+    String _retractRefusal;
+
     //These are used when retracting the belts for storage
     int      absoluteCurrentThreshold = 1300;
     int      incrementalThreshold     = 125;
@@ -94,6 +111,7 @@ private:
     //comply variables
     unsigned long lastCallToComply  = millis();
     unsigned long lastCallToRetract = millis();
+    uint32_t      lastRetractTraceMs = 0;  // 收带诊断限频。
     double        lastPosition      = getPosition();
     double        amtToMove         = 0.1;
 

@@ -1,4 +1,4 @@
-"""Host-side logging-only tests using the diagnostic methods extracted from production C++."""
+"""测试实际校准诊断方法是否只记录信息。"""
 from pathlib import Path
 from host_compiler import compiler_command, executable
 import subprocess
@@ -26,7 +26,7 @@ constexpr int ARM_COUNT = 4, CALIBRATION_IN_PROGRESS = 7;
 unsigned long clockMs = 0;
 unsigned long millis() { return clockMs; }
 struct Axis {};
-// Deliberately no stop/panic/error API: diagnostic methods must only read axes.
+// 模拟对象不提供停止或报警接口，仅允许诊断读取。
 struct Machine { Axis axis[4]; } Maslow;
 class Calibration {
 public:
@@ -48,7 +48,7 @@ int main() {
         assert(c.calibrationInProgress);
         assert(c.currentState == CALIBRATION_IN_PROGRESS);
         assert(c.waypoint == 0);
-        assert(c.diagnosticPhaseStart == 0); // Same phase keeps elapsed time, never aborts.
+        assert(c.diagnosticPhaseStart == 0); // 同阶段保持计时起点。
     }
     c.waypoint = 1;
     c.diagnosticUpdate();

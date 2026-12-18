@@ -83,6 +83,7 @@ void DCMotor::halfIn() {
  *  @param speed The speed the motor should spin (-1023 to 1023)
  */
 void DCMotor::runAtPWM(long signed_speed) {
+    // 零命令直接停止，避免映射产生最小驱动量。
     if (signed_speed == 0) {
         stop();
         return;
@@ -118,7 +119,7 @@ void DCMotor::runAtSpeed(uint8_t direction, uint16_t speed) {
 }
 
 /*!
- *  @brief  Set both control inputs low (DRV8876 PWM mode: high impedance)
+ *  @brief 两路控制输入置低（DRV8876 PWM 模式下为高阻滑行）
  */
 void DCMotor::stop() {
     ledcWrite(_channel1, 0);  //Stop

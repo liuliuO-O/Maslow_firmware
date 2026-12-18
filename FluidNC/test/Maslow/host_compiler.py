@@ -1,4 +1,4 @@
-"""Locate a C++ compiler for the extracted production-code host tests."""
+"""查找主机测试使用的 C++ 编译器。"""
 import os
 from pathlib import Path
 import shutil

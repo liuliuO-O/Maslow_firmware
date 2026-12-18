@@ -16,13 +16,13 @@ class EncoderPositionTest(unittest.TestCase):
             int main() {
                 using MaslowEncoder::unwrapDelta;
 
-                // Normal wrap-around while stationary/manual movement.
+                // 测试正常跨零及小幅移动。
                 assert(unwrapDelta(4000, 100) == 196);
                 assert(unwrapDelta(100, 4000) == -196);
                 assert(unwrapDelta(1000, 990) == -10);
                 assert(unwrapDelta(1000, 1010) == 10);
 
-                // Never invent a nearly complete revolution from one sample.
+                // 避免单次读数产生接近整圈的虚假位移。
                 assert(unwrapDelta(500, 4032) == -564);
                 assert(unwrapDelta(4032, 500) == 564);
             }

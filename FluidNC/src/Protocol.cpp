@@ -465,6 +465,8 @@ static void protocol_do_alarm() {
         spindle->stop();
     }
     sys.set_state(State::Alarm);  // Set system alarm state
+    // 先停止四带并同步校准状态，再输出报警及等待串口。
+    Maslow.handleControllerAlarm(String("FluidNC ALARM:") + String(static_cast<int>(rtAlarm)));
     alarm_msg(rtAlarm);
     if (rtAlarm == ExecAlarm::HardLimit || rtAlarm == ExecAlarm::SoftLimit) {
         report_error_message(Message::CriticalEvent);

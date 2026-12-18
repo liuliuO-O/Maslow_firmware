@@ -44,7 +44,7 @@ const int     AS5600_ERROR_I2C_READ_0   = -100;
 const int     AS5600_ERROR_I2C_READ_1   = -101;
 const int     AS5600_ERROR_I2C_READ_2   = -102;
 const int     AS5600_ERROR_I2C_READ_3   = -103;
-const int     AS5600_ERROR_POSITION_JUMP = -104;
+const int     AS5600_ERROR_POSITION_JUMP = -104;  // 角度异常跳变
 const int     AS5600_ERROR_I2C_WRITE_0  = -200;
 const int     AS5600_ERROR_I2C_WRITE_1  = -201;
 
@@ -220,6 +220,8 @@ public:
   //  reads sensor and updates cumulative position
   int32_t  getCumulativePosition(bool update = true);
   uint16_t getLastReadAngle() const { return _lastReadAngle; }
+  uint8_t getLastWireError() const { return _lastWireError; }
+  uint8_t getLastWireReadCount() const { return _lastWireReadCount; }
   uint16_t getLastSensorAngle() const { return _lastSensorAngle; }
   int32_t  getLastPositionDelta() const { return _lastPositionDelta; }
   //  converts last position to whole revolutions.
@@ -265,6 +267,7 @@ protected:
   int32_t  _position        = 0;
   int16_t  _lastPosition    = 0;
   int32_t  _lastPositionDelta = 0;
+  uint8_t _lastWireError = 0, _lastWireReadCount = 0;
 };
 
 /////////////////////////////////////////////////////////////////////////////

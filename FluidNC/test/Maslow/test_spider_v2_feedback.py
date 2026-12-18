@@ -1,4 +1,4 @@
-"""Regression tests for the v2 encoder reference and driver commands."""
+"""测试 v2 编码器基准及电机驱动指令。"""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -153,7 +153,9 @@ public:
     bool encoderFeedbackFresh(uint32_t) const;
     double getPosition();
     bool encoderReferenceValid=false;
-    uint32_t encoderReadFailures=0, encoderDiagnosticLastTime=0;
+    uint32_t encoderReadAttempts=0, encoderReadFailures=0, encoderDiagnosticLastTime=0;
+    uint32_t encoderUnrecoveredFailures=0;
+    uint8_t consecutiveI2CFailures=0;
     double mostRecentCumulativeEncoderReading=0, _mmPerRevolution=43.9736;
     int _encoderAddress=0;
     Encoder encoder;
@@ -185,6 +187,169 @@ int main(){
     assert(!axis.encoderFeedbackFresh(80));
 }
 '''.replace('METHODS', methods))
+
+    def test_startup_self_test_requires_valid_feedback_and_no_fault(self):
+        method = production_methods('MotorUnit.cpp', ('void MotorUnit::startupSelfTest(',))
+        self.compile_and_run(r'''
+#include <cassert>
+#include <string>
+using String = std::string;
+#define log_warn(...) ((void)0)
+#define log_info(...) ((void)0)
+#define log_error(...) ((void)0)
+struct Machine {
+    bool error=false;
+    String errorMessage;
+    String axis_id_to_label(int){return "axis";}
+} Maslow;
+class MotorUnit {
+public:
+    bool encoderReferenceValid=true, feedback=true, motorResult=true;
+    int _encoderAddress=0, reads=0, motorCalls=0;
+    bool updateEncoderPosition(){++reads; return feedback;}
+    bool motor_test(){++motorCalls; return motorResult;}
+    void startupSelfTest();
+};
+METHOD
+int main(){
+    MotorUnit axis;
+    Maslow.error=true;
+    axis.startupSelfTest(); assert(axis.motorCalls==0);
+    Maslow.error=false; axis.encoderReferenceValid=false;
+    axis.startupSelfTest(); assert(axis.motorCalls==0 && Maslow.error);
+    Maslow.error=false; axis.encoderReferenceValid=true; axis.feedback=false;
+    axis.startupSelfTest(); assert(axis.motorCalls==0 && Maslow.error);
+    Maslow.error=false; axis.feedback=true;
+    axis.startupSelfTest(); assert(axis.motorCalls==1 && !Maslow.error);
+    axis.motorResult=false;
+    axis.startupSelfTest(); assert(axis.motorCalls==2 && Maslow.error);
+}
+'''.replace('METHOD', method))
+
+    def test_startup_self_test_failure_keeps_alarm_and_rejects_motion(self):
+        methods = production_methods('Maslow.cpp', ('bool Maslow_::motionFaultActive(',))
+        handlers = production_methods('../ProcessSettings.cpp', (
+            'static Error checkMaslowMotion(', 'static Error disable_alarm_lock(',
+        ))
+        self.compile_and_run(r'''
+#include <cassert>
+#define log_error(...) ((void)0)
+enum class Error {Ok, ConfigurationInvalid, SystemGcLock};
+enum class State {Idle, Alarm, ConfigAlarm};
+enum class Message {AlarmUnlock};
+namespace WebUI {enum class AuthenticationLevel {Guest};}
+struct Channel {};
+struct {State current=State::Alarm; State state(){return current;} void set_state(State s){current=s;}} sys;
+void report_feedback_message(Message){}
+Error isStuck(){return Error::Ok;}
+class Maslow_ {
+public:
+    bool startupSelfTestsPassed=false, error=true, watchdogFired=false, fault=true, using_default_config=false;
+    bool driverFaultActive() const{return fault;}
+    bool motionFaultActive() const;
+    bool clearError(){if(!startupSelfTestsPassed)return false; error=false; watchdogFired=false;return true;}
+} Maslow;
+METHODS
+HANDLERS
+int main(){
+    Channel out;
+    auto auth=WebUI::AuthenticationLevel::Guest;
+    assert(checkMaslowMotion()==Error::SystemGcLock);
+    assert(disable_alarm_lock(nullptr, auth, out)==Error::SystemGcLock);
+    assert(sys.state()==State::Alarm);
+    Maslow.fault=false; // 故障线恢复后仍须完成启动自检。
+    assert(disable_alarm_lock(nullptr, auth, out)==Error::SystemGcLock);
+    assert(sys.state()==State::Alarm);
+    Maslow.startupSelfTestsPassed=true;
+    assert(disable_alarm_lock(nullptr, auth, out)==Error::Ok);
+    assert(sys.state()==State::Idle && checkMaslowMotion()==Error::Ok);
+    Maslow.fault=true;
+    assert(checkMaslowMotion()==Error::Ok); // GPIO40 只报告告警。
+    Maslow.error=true;
+    assert(checkMaslowMotion()==Error::SystemGcLock);
+}
+'''.replace('METHODS', methods).replace('HANDLERS', handlers))
+
+    def test_driver_fault_signal_reports_transitions_without_changing_motion_state(self):
+        method = production_methods('Maslow.cpp', ('void Maslow_::reportDriverFault(',))
+        self.compile_and_run(r'''
+#include <cassert>
+#include <cstdint>
+uint32_t now=100;
+int warnings=0, clears=0;
+uint32_t millis(){return now;}
+#define log_warn(...) (++warnings)
+#define log_info(...) (++clears)
+class Maslow_ {
+public:
+    bool fault=false, servoFaultReported=false, error=false;
+    uint32_t servoFaultStartMs=0;
+    bool driverFaultActive() const{return fault;}
+    void reportDriverFault();
+};
+METHOD
+int main(){
+    Maslow_ machine;
+    machine.reportDriverFault(); assert(warnings==0 && clears==0);
+    machine.fault=true; machine.reportDriverFault();
+    assert(warnings==1 && machine.servoFaultStartMs==100 && !machine.error);
+    now+=300; machine.reportDriverFault(); assert(warnings==1);
+    machine.fault=false; machine.reportDriverFault();
+    assert(clears==1 && !machine.error);
+    machine.reportDriverFault(); assert(clears==1);
+}
+'''.replace('METHOD', method))
+
+    def test_retract_trace_preserves_original_tightening_criteria(self):
+        method = production_methods('MotorUnit.cpp', ('bool MotorUnit::pull_tight(',))
+        self.compile_and_run(r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <string>
+using std::min;
+uint32_t now=1000;
+uint32_t millis(){return now;}
+int random(int,int){return 0;}
+int messages=0;
+#define log_info(...) (++messages)
+enum { RETRACTING, EXTENDING };
+struct Machine {
+    bool error=false;
+    struct {int currentState=RETRACTING;} calibration;
+    std::string axis_id_to_label(int){return "TR";}
+} Maslow;
+struct Motor {
+    int speed=0, adc=600, reads=0;
+    void backward(int pwm){speed=pwm;}
+    int readCurrent(){++reads;return adc;}
+};
+class MotorUnit {
+public:
+    bool pull_tight(int);
+    Motor motor;
+    uint32_t lastCallToRetract=0, lastRetractTraceMs=0;
+    uint16_t retract_speed=20;
+    float retract_baseline=700, alpha=.2f;
+    int incrementalThresholdHits=0, incrementalThreshold=125, _encoderAddress=1;
+    double _commandPWM=0;
+    double getPosition(){return 50;}
+    void stop(){motor.speed=0;_commandPWM=0;}
+};
+METHOD
+int main(){
+    MotorUnit axis;
+    assert(!axis.pull_tight(900));
+    assert(messages==1 && axis.motor.reads==1 && axis.motor.speed==20);
+    now+=500; assert(!axis.pull_tight(900));
+    assert(messages==1 && axis.motor.reads==2);
+    now+=500; assert(!axis.pull_tight(900));
+    assert(messages==2 && axis.motor.reads==3);
+    now+=4; axis.motor.adc=901;
+    assert(axis.pull_tight(900));
+    assert(messages==3 && axis.motor.reads==4 && axis.motor.speed==0);
+}
+'''.replace('METHOD', method))
 
 
 if __name__ == '__main__':

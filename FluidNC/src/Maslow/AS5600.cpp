@@ -441,6 +441,7 @@ int32_t AS5600::getCumulativePosition(bool update)
     }
   }
   const uint16_t value = _lastReadAngle;
+  // 先计算增量，拒绝异常值后才更新累计位置。
   _lastPositionDelta = MaslowEncoder::unwrapDelta(_lastPosition, value);
   if (_lastPositionDelta > MaslowEncoder::maximumSampleDelta ||
       _lastPositionDelta < -MaslowEncoder::maximumSampleDelta)
@@ -472,6 +473,7 @@ int32_t AS5600::resetPosition(int32_t position)
 
 int32_t AS5600::resetCumulativePosition(int32_t position)
 {
+  // 读取成功后才重建累计位置基准。
   const uint16_t value = readAngle() & 0x0FFF;
   int32_t old   = _position;
   if (_error != AS5600_OK)
@@ -523,12 +525,15 @@ uint16_t AS5600::readReg2(uint8_t reg)
   _error = AS5600_OK;
   _wire->beginTransmission(_address);
   _wire->write(reg);
-  if (_wire->endTransmission() != 0)
+  _lastWireReadCount = 0;
+  _lastWireError = _wire->endTransmission();
+  if (_lastWireError != 0)
   {
     _error = AS5600_ERROR_I2C_READ_2;
     return 0;
   }
   uint8_t n = _wire->requestFrom(_address, (uint8_t)2);
+  _lastWireReadCount = n;
   if (n != 2)
   {
     _error = AS5600_ERROR_I2C_READ_3;

@@ -9,6 +9,8 @@ public:
 
     // Public method
     void home();
+    bool beltOperationActive() const;
+    bool abortBeltOperation(const String& why);
     void updateCenterXY();
 
     bool all_axis_homed();
@@ -91,7 +93,7 @@ public:
     int currentState = UNKNOWN;
 
 private:
-    // Diagnostic firmware: logging only; never changes motion or error state.
+    // 校准诊断，仅记录信息。
     void diagnosticStage(const char* stage);
     void diagnosticSnapshot();
     void diagnosticUpdate();
@@ -107,6 +109,14 @@ private:
     bool horizontalInitialTensionComplete = false;
     bool horizontalMeasurementFault = false;
     unsigned long horizontalHoldConflictStart = 0;
+    int horizontalSampleWaypoint = -1;
+    int measurementRun = 0;
+    int measurementCriticalCounter = 0;
+    uint32_t horizontalSampleStarted = 0, horizontalStableSince = 0, horizontalStableLast = 0;
+    bool horizontalStableActive = false;
+    float horizontalStableMin[ARM_COUNT] = {}, horizontalStableMax[ARM_COUNT] = {};
+    bool horizontalHoldConflict();
+    bool horizontalSampleStable();
     //Variables used for retracting state
     bool axis_homed[4]         = { false, false, false, false };
     bool retracting[ARM_COUNT] = { false, false, false, false };
@@ -119,6 +129,16 @@ private:
 
     //Variables used by take slack
     bool takeSlack = false;
+    int takeSlackState = 0;
+    unsigned long takeSlackHoldTimer = 0;
+    bool retractionMonitorInitialized = false;
+    float startBeltPosition[ARM_COUNT] = {};
+    bool verticalBLTight = false, verticalBRTight = false;
+    bool pull1Tight = false, pull2Tight = false;
+    bool orientationSettlingCompleted = false;
+    unsigned long orientationSettlingStarted = 0;
+    bool moveDecompress = true;
+    unsigned long moveStabilizeTimer = 0;
 
     //Variables used by calibration
     float** calibration_data      = nullptr;

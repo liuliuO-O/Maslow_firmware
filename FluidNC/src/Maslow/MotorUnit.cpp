@@ -8,7 +8,7 @@
 #include "Maslow.h"
 #include <cmath>
 
-// PID controller tuning
+// 位置环比例增益沿用官方 v1.26.0 默认值。
 #define P 300
 #define I 0
 #define D 0
@@ -23,6 +23,9 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
 
     String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
 
+    // 先将电机输出置为安全停止状态。
+    motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
+
     const bool encoderConnected = Maslow.I2CMux.setPort(_encoderAddress) && encoder.begin();
     if (!encoderConnected) {
         log_error("Encoder not found on " << encAddrLabel.c_str());
@@ -31,7 +34,7 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
     } else {
         log_info("Encoder connected on " << encAddrLabel.c_str());
     }
-    // Apply software direction before zeroing so cumulative counts use the same angle convention.
+    // 归零前设置编码器方向。
     encoder.setDirection(reverseEncoder ? AS5600_COUNTERCLOCK_WISE : AS5600_CLOCK_WISE);
     if (reverseEncoder) {
         log_info(encAddrLabel.c_str() << " encoder software reversal enabled");
@@ -42,13 +45,18 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
         Maslow.errorMessage = "Encoder reference could not be read on " + encAddrLabel;
     }
 
-    motor.begin(forwardPin, backwardPin, readbackPin, channel1, channel2);
-
     positionPID.setPID(P, I, D);
     positionPID.setOutputLimits(-1023, 1023);
+    log_info("Belt PID axis=" << encAddrLabel.c_str() << " P=" << P << " I=" << I << " D=" << D);
+}
 
-    if (Maslow.error || !encoderReferenceValid) {
-        log_warn("Motor self-test skipped on " << encAddrLabel.c_str() << ": invalid startup feedback");
+void MotorUnit::startupSelfTest() {
+    String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
+    if (Maslow.error) {
+        log_warn("Motor self-test skipped on " << encAddrLabel.c_str() << ": startup fault or invalid feedback");
+    } else if (!encoderReferenceValid || !updateEncoderPosition()) {
+        Maslow.error = true;
+        Maslow.errorMessage = "Encoder feedback unavailable before motor self-test on " + encAddrLabel;
     } else if (!motor_test()) {
         log_error("Motor not found on " << encAddrLabel.c_str());
         Maslow.error        = true;
@@ -102,10 +110,6 @@ bool MotorUnit::motor_test() {
     unsigned long time        = millis();
     unsigned long elapsedTime = millis() - time;
     while (elapsedTime < 100) {
-        if (Maslow.driverFaultActive()) {
-            motor.stop();
-            return false;
-        }
         elapsedTime = millis() - time;
         motor.forward(1023);
         if (motor.readCurrent() > 30) {
@@ -135,32 +139,67 @@ void MotorUnit::update() {
     }
 }
 
+// 每轮仅尝试一次，连续三次通信失败才判定重试耗尽。
+void MotorUnit::recordEncoderI2CFailure() {
+    ++encoderReadFailures;
+    if (consecutiveI2CFailures < 3) {
+        ++consecutiveI2CFailures;
+        if (encoderRetryExhausted()) ++encoderUnrecoveredFailures;
+    }
+}
+
 // Reads the encoder value and updates it's position
 bool MotorUnit::updateEncoderPosition() {
-    if (!encoderReferenceValid || !Maslow.I2CMux.setPort(_encoderAddress)) {
+    ++encoderReadAttempts;
+    if (!encoderReferenceValid) {
         ++encoderReadFailures;
+        ++encoderUnrecoveredFailures;
         return false;
     }
 
     String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
+    if (!Maslow.I2CMux.setPort(_encoderAddress)) {
+        const bool previouslyExhausted = encoderRetryExhausted();
+        recordEncoderI2CFailure();
+        if (!previouslyExhausted && encoderRetryExhausted()) {
+            log_warn("Encoder mux retries exhausted on " << encAddrLabel.c_str()
+                     << " mux_expected=" << _encoderAddress);
+        }
+        return false;
+    }
 
     const int32_t cumulativeCounts = encoder.getCumulativePosition();
 
-    // Check the angle transaction directly.  A separate isConnected() probe on
-    // every sample doubled I2C traffic and reduced the effective sample rate.
+    // 根据实际角度读取结果判断通信，减少重复 I2C 探测。
     int error = encoder.lastError();
     const unsigned long now = millis();
     if (error != 0) {  // AS5600_OK = 0
-        ++encoderReadFailures;
-        if (millis() - encoderReadFailurePrintTime > 5000) {
+        const bool previouslyExhausted = encoderRetryExhausted();
+        const bool retryable = error == AS5600_ERROR_I2C_READ_0 || error == AS5600_ERROR_I2C_READ_1 ||
+                               error == AS5600_ERROR_I2C_READ_2 || error == AS5600_ERROR_I2C_READ_3;
+        if (retryable) {
+            recordEncoderI2CFailure();
+        } else {
+            // 角度跳变或其他非通信错误不计为可恢复的通信重试。
+            ++encoderReadFailures;
+            ++encoderUnrecoveredFailures;
+            if (!previouslyExhausted) consecutiveI2CFailures = 0;
+        }
+        if (encoderReadFailures == 1 || (!previouslyExhausted && encoderRetryExhausted()) ||
+            millis() - encoderReadFailurePrintTime > 5000) {
             encoderReadFailurePrintTime = millis();
-            log_warn("Encoder read rejected, error " << error << " on " << encAddrLabel.c_str());
+            log_warn("Encoder read rejected, error " << error << " on " << encAddrLabel.c_str()
+                     << " wire_status=" << static_cast<int>(encoder.getLastWireError())
+                     << " read_bytes=" << static_cast<int>(encoder.getLastWireReadCount())
+                     << " retry_attempt=" << static_cast<int>(consecutiveI2CFailures)
+                     << " retry_exhausted=" << encoderRetryExhausted()
+                     << " age_ms=" << getEncoderFeedbackAge(now));
         }
         if (error == AS5600_ERROR_POSITION_JUMP) {
             const int32_t countDelta = encoder.getLastPositionDelta();
             ++encoderDiagnosticSuppressed;
             if (now - encoderDiagnosticLastPrintTime >= 250) {
-                // Diagnostic reads are limited to rejected angle jumps.
+                // 仅在拒绝异常跳变时读取磁场诊断信息。
                 const uint8_t magnetStatus = encoder.readStatus();
                 int diagnosticI2CError     = encoder.lastError();
                 int agc                    = -1;
@@ -197,14 +236,16 @@ bool MotorUnit::updateEncoderPosition() {
         }
         return false;
     }
+    // 仅接受有效角度后刷新带长及反馈时间。
+    if (consecutiveI2CFailures > 0) ++encoderRetryRecoveries;
+    consecutiveI2CFailures = 0;
     mostRecentCumulativeEncoderReading = cumulativeCounts;
     encoderDiagnosticLastTime    = now;
     return true;
 }
 
 bool MotorUnit::encoderFeedbackFresh(uint32_t now) const {
-    // Match the original firmware's 100 ms update watchdog. This is an age
-    // limit, not the nominal sampling period; an isolated failed read can recover.
+    // 反馈有效期为 100 ms，允许单次读取失败后恢复。
     return encoderReferenceValid && static_cast<uint32_t>(now - encoderDiagnosticLastTime) <= 100U;
 }
 
@@ -266,15 +307,60 @@ bool MotorUnit::comply() {
 
 // Pulls_tight and zeros axis; returns true when done
 bool MotorUnit::retract() {
-    if (!pull_tight(Maslow.calibration.retractCurrentThreshold))
-        return false;
+    constexpr uint32_t RETRACT_MAX_READ_FAILURES = 3;
+    constexpr int ZERO_MAX_ATTEMPTS = 3, ZERO_CHECK_READS = 5, ZERO_CHECK_MAX_READS = 20;
+    constexpr double ZERO_TOLERANCE_MM = 0.5;
+    if (_retractRefusal.length()) return false;
 
-    String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
-    log_info(encAddrLabel.c_str() << " pulled tight with offset " << getPosition());
-    if (!zero()) {
-        Maslow.eStop("Encoder zero failed after pulling belt tight: " + encAddrLabel);
+    if (!retractPendingZero) {
+        if (!retractCounting) {
+            retractCounting = true;
+            retractStartFailures = encoderReadFailures;
+            retractStartReads = encoderReadAttempts;
+        }
+        if (!pull_tight(Maslow.calibration.retractCurrentThreshold)) return false;
+        retractPendingZero = true;
+        const uint32_t failed = encoderReadFailures - retractStartFailures;
+        if (failed >= RETRACT_MAX_READ_FAILURES) {
+            stop();
+            _retractRefusal = "encoder failed " + String(failed) + " of " +
+                              String(encoderReadAttempts - retractStartReads) + " reads during retract";
+            return false;
+        }
+    }
+
+    // 官方 v1.28：判紧后停止输出，复核零位。
+    stop();
+    if (!zeroSet) {
+        if (++zeroAttempts > ZERO_MAX_ATTEMPTS) {
+            _retractRefusal = "encoder zero could not be verified after 3 attempts";
+            return false;
+        }
+        if (!updateEncoderPosition()) return false;
+        const double offset = getPosition();
+        if (!zero()) {
+            // Spider 的无效参考不能继续运动。
+            _retractRefusal = "encoder zero read failed";
+            return false;
+        }
+        log_info(Maslow.axis_id_to_label(_encoderAddress).c_str() << " pulled tight with offset " << offset);
+        zeroSet = true;
+        zeroCheckReads = zeroGoodReads = 0;
         return false;
     }
+    if (++zeroCheckReads > ZERO_CHECK_MAX_READS) {
+        _retractRefusal = "encoder failed too many zero verification reads";
+        return false;
+    }
+    if (!updateEncoderPosition()) return false;
+    if (std::abs(getPosition()) > ZERO_TOLERANCE_MM) {
+        log_warn(Maslow.axis_id_to_label(_encoderAddress).c_str() << " zero verification failed: " << getPosition());
+        zeroSet = false;
+        return false;
+    }
+    if (++zeroGoodReads < ZERO_CHECK_READS) return false;
+    retractPendingZero = retractCounting = false;
+    log_info(Maslow.axis_id_to_label(_encoderAddress).c_str() << " encoder zero verified");
     return true;
 }
 
@@ -309,10 +395,23 @@ bool MotorUnit::pull_tight(int currentThreshold) {
         incrementalThresholdHits = 0;
     }
 
+    // 仅记录收带判据使用的反馈，不改变输出或判紧条件。
+    const uint32_t now = millis();
+    if (Maslow.calibration.currentState == RETRACTING &&
+        static_cast<uint32_t>(now - lastRetractTraceMs) >= 1000U) {
+        lastRetractTraceMs = now;
+        log_info("RETRACT_TRACE axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
+                 << " pos_mm=" << getPosition() << " speed_mm_s=" << getBeltSpeed()
+                 << " cmd_pwm=" << _commandPWM << " adc=" << currentMeasurement
+                 << " threshold=" << currentThreshold << " baseline=" << retract_baseline
+                 << " delta=" << (currentMeasurement - retract_baseline) << " hits=" << incrementalThresholdHits
+                 << " adc_avg=" << getMotorCurrent() << " enc_fail=" << encoderReadFailures
+                 << " feedback_fresh=" << encoderFeedbackFresh(now));
+    }
+
     if (retract_speed > 15) {  //20 is not the actual speed, it is the amount of time so we don't trigger immediately
         if (currentMeasurement > currentThreshold || incrementalThresholdHits > 2) {
-            // Capture the values used by the original decision before stop/reset.
-            // Report only after stopping; do not add ADC reads or change the condition.
+            // 停止前记录判紧数据，不改变判定或额外读取 ADC。
             const double diagnosticPWM = _commandPWM;
             const float diagnosticBaseline = retract_baseline;
             const int diagnosticHits = incrementalThresholdHits;
@@ -439,12 +538,16 @@ void MotorUnit::fullIn() {
 
 // Reset all the axis variables
 void MotorUnit::reset() {
+    retractCounting = retractPendingZero = zeroSet = false;
+    zeroAttempts = zeroCheckReads = zeroGoodReads = 0;
+    _retractRefusal = "";
     retract_speed            = 0;
     retract_baseline         = 700;
     incrementalThresholdHits = 0;
     amtToMove                = 0;
     lastPosition             = getPosition();
     beltSpeedTimer           = millis();
+    lastRetractTraceMs       = static_cast<uint32_t>(millis()) - 1000U;
 }
 
 // Resets PID state to clear any accumulated integral term.
@@ -453,50 +556,56 @@ void MotorUnit::resetPID() {
     positionPID.reset();
 }
 
-//sets the encoder position to 0
+// 重新建立编码器零位。
 bool MotorUnit::zero() {
     return setPosition(0.0);
 }
 
-//sets the encoder position to a specific value (for restoring from NVS)
+// 按保存带长重新建立编码器参考。
 bool MotorUnit::setPosition(double position) {
-    // Convert position in mm to encoder counts
-    // Formula: encoderCounts = -(position_mm * 4096.0) / _mmPerRevolution
+    // 将毫米带长转换为累计编码器计数。
     const double counts = -(position * 4096.0) / _mmPerRevolution;
     if (!std::isfinite(counts) || counts < std::numeric_limits<int32_t>::min() || counts > std::numeric_limits<int32_t>::max()) {
         encoderReferenceValid = false;
         return false;
     }
     const int32_t encoderCounts = static_cast<int32_t>(counts);
+    ++encoderReadAttempts;
 
     if (!Maslow.I2CMux.setPort(_encoderAddress)) {
         ++encoderReadFailures;
+        ++encoderUnrecoveredFailures;
         encoderReferenceValid = false;
         return false;
     }
     encoder.resetCumulativePosition(encoderCounts);
     if (encoder.lastError() != AS5600_OK) {
         ++encoderReadFailures;
+        ++encoderUnrecoveredFailures;
         encoderReferenceValid = false;
         return false;
     }
 
-    // Update our cached value
+    // 参考建立成功后更新位置缓存。
     mostRecentCumulativeEncoderReading = encoderCounts;
     encoderDiagnosticLastTime = millis();
     encoderReferenceValid = true;
+    consecutiveI2CFailures = 0;
     return true;
 }
 
-//Gets the current raw encoder angle (0-4095)
+// 读取经过方向修正的单圈角度。
 bool MotorUnit::getRawEncoderAngle(uint16_t& angle) {
+    ++encoderReadAttempts;
     if (!Maslow.I2CMux.setPort(_encoderAddress)) {
         ++encoderReadFailures;
+        ++encoderUnrecoveredFailures;
         return false;
     }
     const uint16_t value = encoder.readAngle();
     if (encoder.lastError() != AS5600_OK) {
         ++encoderReadFailures;
+        ++encoderUnrecoveredFailures;
         return false;
     }
     angle = value;

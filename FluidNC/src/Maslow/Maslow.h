@@ -87,7 +87,9 @@ public:
     void   blinkIPAddress();
     void   print_motor_currents();
     bool   updateEncoderPositions();
-    bool   driverFaultActive() const;
+    int    failingEncoder(String& why, bool includeRecent, uint32_t now);
+    bool   driverFaultActive() const;  // 检测共用故障输入。
+    bool   motionFaultActive() const;  // 检测阻止运动的故障。
     void   setTargets(float xTarget, float yTarget, float zTarget, bool tl = true, bool tr = true, bool bl = true, bool br = true);
     void   setEncoderGeometry(float beltToothSpacing, float encoderTeeth);
     double getTargetX();
@@ -108,12 +110,14 @@ public:
     void markBeltPositionsStale();
 
     void stopMotors();
-    /** Cancel queued motion and synchronize to the belt feedback after Stop. */
+    /** 停止后清除运动队列并同步有效带长。 */
     void haltMotionAfterStop();
 
     void   stop();
     void   eStop(String message = "Emergency stop triggered.");
-    void   panic();
+    void   panic(const String& reason = "Maslow panic");
+    void   handleControllerAlarm(const String& reason);
+    void   reportLastAlarm();
     void   resetUpdateWatchdog();
 
     /** Clears a latched error or watchdog condition and turns the red LED off.
@@ -186,6 +190,13 @@ public:
     bool debugEnabled = false;
 
 private:
+    // 官方 v1.28：记录最近一次异常统计窗口。
+    uint32_t encoderTroubleReads[ARM_COUNT] = {}, encoderTroubleFailures[ARM_COUNT] = {};
+    uint32_t encoderTroubleMs[ARM_COUNT] = {};
+    String encoderStopReason;
+    String lastAlarmReason;
+    uint32_t lastAlarmReport = 0;
+
     //Used to keep track of how often the PID controller is updated
     unsigned long lastCallToPID    = millis();
     unsigned long lastMiss         = millis();
@@ -194,6 +205,10 @@ private:
     unsigned long complyCallTimer  = millis();
     unsigned int  panicCount       = 0;
     bool          watchdogFired    = false;
+    bool          startupSelfTestsPassed = false;
+    bool          servoFaultReported = false;
+    uint32_t      servoFaultStartMs = 0;
+    void          reportDriverFault();
 
     //Stores a reference to the global system runtime function to be called when blocking operations are needed
     void (*_sys_rt)() = nullptr;

@@ -288,17 +288,23 @@ static Error disable_alarm_lock(const char* value, WebUI::AuthenticationLevel au
         if (err != Error::Ok) {
             return err;
         }
-        report_feedback_message(Message::AlarmUnlock);
-        sys.set_state(State::Idle);
-
-        // Don't run startup script. Prevents stored moves in startup from causing accidents.
-    }  // Otherwise, no effect.
+    }
 
     // Clear any latched Maslow error or update-watchdog condition and turn the red LED off.
     // Those latches outlive the alarm state that raised them, so this runs regardless of the
     // state above; it is deliberately after the isStuck() check, so a genuinely stuck control
     // pin still refuses to unlock.
     Maslow.clearError();
+
+    // 故障未解除时保留 Alarm，避免误显示为可运动状态。
+    if (!Maslow.using_default_config && Maslow.motionFaultActive()) {
+        sys.set_state(State::Alarm);
+        return Error::SystemGcLock;
+    }
+    if (sys.state() == State::Alarm) {
+        report_feedback_message(Message::AlarmUnlock);
+        sys.set_state(State::Idle);
+    }
 
     return Error::Ok;
 }
@@ -826,42 +832,52 @@ static Error showHeap(const char* value, WebUI::AuthenticationLevel auth_level, 
               //////////  Maslow-specific user cmd functions  //////////////
 */
 
-static Error maslow_retract_ALL(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+static Error checkMaslowMotion() {
     if (Maslow.using_default_config) {
         return Error::ConfigurationInvalid;
     }
-    sys.set_state(State::Homing);
+    if (Maslow.motionFaultActive()) {
+        log_error("Maslow motion blocked by startup self-test failure or latched error");
+        return Error::SystemGcLock;
+    }
+    return Error::Ok;
+}
+
+static Error maslow_retract_ALL(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
+    }
     log_info("Retracting all belts");
-    Maslow.calibration.requestStateChange(RETRACTING);
+    if (!Maslow.calibration.requestStateChange(RETRACTING)) return Error::SystemGcLock;
+    sys.set_state(State::Homing);
     return Error::Ok;
 }
 static Error maslow_extend_ALL(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
-    sys.set_state(State::Homing);
     log_info("Extending all belts");
-    Maslow.calibration.requestStateChange(EXTENDING);
+    if (!Maslow.calibration.requestStateChange(EXTENDING)) return Error::SystemGcLock;
+    sys.set_state(State::Homing);
     return Error::Ok;
 }
 static Error maslow_stop(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     if (Maslow.using_default_config) {
         return Error::ConfigurationInvalid;
     }
-    // Reset the update watchdog before each operation that can block on the
-    // AllChannels mutex (stopJob, Maslow.stop).  The polling task on Core 0
-    // may hold that mutex while flushing the WebSocket TX buffer; without
-    // these resets the 100 ms watchdog can fire and set State::Alarm.
+    // 重置看门狗，避免停止任务时等待通信锁导致误报。
     Maslow.resetUpdateWatchdog();
-    Maslow.stopMotors();  // Stop XY belt motors immediately
-    Maslow.haltMotionAfterStop();  // Stop the planner without commanding the Spider knife axis
+    Maslow.stopMotors();  // 立即停止 XY 四带电机。
+    Maslow.haltMotionAfterStop();  // 清除运动队列，不自动驱动刀向轴。
     Maslow.resetUpdateWatchdog();
     if (!Maslow.error && sys.state() != State::Alarm) {
-        // Stop transitions to Idle here, before the periodic update sees it.
+        // 进入 Idle 后保存有效位置。
         Maslow.saveZPos();
         Maslow.saveBeltPositions();
     }
-    Maslow.stop();  // Complete cleanup (calibration state, arm reset, etc.)
+    Maslow.stop();  // 清理校准和电机状态。
     return Error::Ok;
 }
 static Error maslow_telemetry_dump(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
@@ -886,13 +902,15 @@ static Error maslow_telemetry_set(const char* value, WebUI::AuthenticationLevel 
 //Get the machine's current state
 static Error maslow_get_state(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     Maslow.calibration.printCurrentState();
+    Maslow.reportLastAlarm();
     return Error::Ok;
 }
 
 //This is used for release tension
 static Error maslow_set_comply(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     if (Maslow.calibration.requestStateChange(RELEASE_TENSION)) {
         sys.set_state(State::Homing);
@@ -900,15 +918,16 @@ static Error maslow_set_comply(const char* value, WebUI::AuthenticationLevel aut
     return Error::Ok;
 }
 static Error maslow_start_calibration(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
-    sys.set_state(State::Homing);
     // requestStateChange(CALIBRATION_IN_PROGRESS) performs significant initialization work
     // (memory allocation, grid generation, position computation). Reset the update watchdog
     // before calling it to prevent a false emergency stop.
     Maslow.resetUpdateWatchdog();
-    Maslow.calibration.requestStateChange(CALIBRATION_IN_PROGRESS);
+    if (!Maslow.calibration.requestStateChange(CALIBRATION_IN_PROGRESS)) return Error::SystemGcLock;
+    sys.set_state(State::Homing);
     return Error::Ok;
 }
 
@@ -925,64 +944,72 @@ static Error overwrite_config(const char* value, WebUI::AuthenticationLevel auth
 }
 
 static Error maslow_TLO(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.TLO();
     return Error::Ok;
 }
 static Error maslow_TRO(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.TRO();
     return Error::Ok;
 }
 static Error maslow_BLO(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.BLO();
     return Error::Ok;
 }
 static Error maslow_BRO(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.BRO();
     return Error::Ok;
 }
 static Error maslow_TLI(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.TLI();
     return Error::Ok;
 }
 static Error maslow_TRI(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.TRI();
     return Error::Ok;
 }
 static Error maslow_BLI(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.BLI();
     return Error::Ok;
 }
 static Error maslow_BRI(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     sys.set_state(State::Homing);
     Maslow.calibration.BRI();
@@ -1006,24 +1033,27 @@ static Error maslow_safety_on(const char* value, WebUI::AuthenticationLevel auth
 }
 
 static Error maslow_test(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     Maslow.test_();
     return Error::Ok;
 }
 static Error maslow_takeSlack(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
+    if (!Maslow.calibration.requestStateChange(TAKING_SLACK)) return Error::SystemGcLock;
     sys.set_state(State::Homing);
-    Maslow.calibration.requestStateChange(TAKING_SLACK);
     return Error::Ok;
 }
 
 static Error maslow_reset_calibration(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
-    if (Maslow.using_default_config) {
-        return Error::ConfigurationInvalid;
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
     }
     Maslow.calibration.resetCalibrationState();
     Maslow.calibration.requestStateChange(EXTENDEDOUT);
@@ -1038,6 +1068,10 @@ static Error maslow_estop(const char* value, WebUI::AuthenticationLevel auth_lev
 
 /** Sets the 'bottom' Z position, this is a 'stop' beyond which travel cannot continue */
 static Error maslow_set_zStop(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    const Error guard = checkMaslowMotion();
+    if (guard != Error::Ok) {
+        return guard;
+    }
     sys.set_state(State::Homing);
     Maslow.setZStop();
     sys.set_state(State::Idle);
