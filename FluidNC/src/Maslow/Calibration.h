@@ -109,14 +109,9 @@ private:
     bool horizontalInitialTensionComplete = false;
     bool horizontalMeasurementFault = false;
     unsigned long horizontalHoldConflictStart = 0;
-    int horizontalSampleWaypoint = -1;
     int measurementRun = 0;
     int measurementCriticalCounter = 0;
-    uint32_t horizontalSampleStarted = 0, horizontalStableSince = 0, horizontalStableLast = 0;
-    bool horizontalStableActive = false;
-    float horizontalStableMin[ARM_COUNT] = {}, horizontalStableMax[ARM_COUNT] = {};
     bool horizontalHoldConflict();
-    bool horizontalSampleStable();
     //Variables used for retracting state
     bool axis_homed[4]         = { false, false, false, false };
     bool retracting[ARM_COUNT] = { false, false, false, false };
