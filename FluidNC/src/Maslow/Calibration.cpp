@@ -456,9 +456,10 @@ bool Calibration::requestStateChange(int newState) {
                     diagnosticPhaseStart = diagnosticLastLog = millis();
                     for (int arm = 0; arm < ARM_COUNT; ++arm)
                         diagnosticEncoderBaseline[arm] = Maslow.axis[arm].getEncoderReadFailures();
-                    log_info("CALDIAG v1.26 control baseline: snapshots 500ms; main top-hold protection");
+                    log_info("CALDIAG v1.26 + ready-jog loaded stable horizontal calibration; damped sampling hold");
                     measurementRun = 0;
                     measurementCriticalCounter = 0;
+                    stableMeasurementPoint = -1;
                     waypoint            = 0;
                     recomputeCountIndex = 0;
                     previousFitnessRms  = -1.0;
@@ -1620,10 +1621,164 @@ bool Calibration::horizontalHoldConflict() {
  * @param waypoint The waypoint number being measured (0 = first waypoint).
  * @return True when the measurement is done, false otherwise.
  */
+// 移植 ready-jog 的水平保力采样：前六点先四轴预紧，后续点沿用转点方向选轴。
+bool Calibration::takeStableHorizontalMeasurement(float result[4], int dir, int run, int current, int waypoint) {
+    const uint32_t now = millis();
+    const bool initial = waypoint <= 5;
+    int pull1 = Maslow.x < 0 ? _BL : _BR;
+    int pull2 = pull1 == _BL ? _BR : _BL;
+    if (!initial) {
+        switch (dir) {
+            case UP: pull1 = _BL; pull2 = _BR; break;
+            case DOWN: pull1 = _TL; pull2 = _TR; break;
+            case LEFT: pull1 = _TR; pull2 = _BR; break;
+            case RIGHT: pull1 = _TL; pull2 = _BL; break;
+        }
+    }
+
+    if (stableMeasurementPoint != waypoint) {
+        stableMeasurementPoint = waypoint;
+        stablePointStarted = stablePhaseStarted = now;
+        stableSampling = false;
+        stableWindow.reset();
+        horizontalInitialTensionComplete = !initial;
+        horizontalHoldConflictStart = 0;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            horizontalTight[arm] = false;
+            auto& axis = Maslow.axis[arm];
+            axis.reset();
+            axis.resetPID();
+            if (initial || arm == pull1 || arm == pull2) axis.stop();
+        }
+    }
+
+    auto fail = [&](const char* reason) {
+        Maslow.stopMotors();
+        horizontalMeasurementFault = true;
+        log_error("Horizontal calibration stopped: " << reason << " wp=" << waypoint << " run=" << run);
+        return false;
+    };
+    // 防止反复张紧或长时间保持输出导致电机发热。
+    if (now - stablePointStarted >= 60000U) return fail("waypoint timeout");
+    if (!stableSampling && now - stablePhaseStarted >= 20000U) return fail("tension timeout");
+    if (stableSampling && now - stableSampleStarted >= 8000U) return fail("no stable sampling window");
+
+    if (!horizontalInitialTensionComplete) {
+        diagnosticStage("horizontal_initial_tighten");
+        bool allTight = true;
+        diagnosticTightMask = 0;
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            horizontalTight[arm] = Maslow.axis[arm].pull_tight(current, true);
+            allTight &= horizontalTight[arm];
+            if (horizontalTight[arm]) diagnosticTightMask |= 1U << arm;
+        }
+        if (allTight) {
+            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                auto& axis = Maslow.axis[arm];
+                axis.reset();
+                axis.resetPID();
+                axis.setTarget(axis.getPosition());
+                if (arm == pull1 || arm == pull2) {
+                    axis.stop();
+                    horizontalTight[arm] = false;
+                }
+            }
+            horizontalInitialTensionComplete = true;
+            stablePhaseStarted = now;
+        }
+        return false;
+    }
+
+    diagnosticStage(stableSampling ? "horizontal_settle_fixed_reference" : "horizontal_measure_bottom");
+    bool conflict = false;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (arm == pull1 || arm == pull2) continue;
+        if (initial && stableSampling) continue;
+        auto& axis = Maslow.axis[arm];
+        axis.recomputePID();
+        conflict |= std::abs(axis.getTarget() - axis.getPosition()) > 25.0 && std::abs(axis.getMotorPower()) >= 1000.0;
+    }
+    if (!initial || !stableSampling) {
+        if (conflict) {
+            if (horizontalHoldConflictStart == 0) horizontalHoldConflictStart = now;
+            if (now - horizontalHoldConflictStart >= 1500U) return fail("hold conflict");
+        } else {
+            horizontalHoldConflictStart = 0;
+        }
+    }
+
+    // 判紧轴保持本次负载，前六点顺序拉紧两根下带，后续点同时拉紧运动方向上的两带。
+    if (!stableSampling || !initial) {
+        horizontalTight[pull1] = Maslow.axis[pull1].pull_tight(current, true);
+        if (!initial || horizontalTight[pull1]) horizontalTight[pull2] = Maslow.axis[pull2].pull_tight(current, true);
+    }
+    diagnosticTightMask = 0;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (horizontalTight[arm]) diagnosticTightMask |= 1U << arm;
+    }
+    if (!horizontalTight[pull1] || !horizontalTight[pull2]) return false;
+    if (!stableSampling) {
+        stableSampling = true;
+        stableSampleStarted = now;
+        stableWindow.reset();
+        if (initial) {
+            // 下带都判紧后一次性锁定实测参考，避免上带始终追赶张紧前的位置。
+            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                auto& axis = Maslow.axis[arm];
+                axis.setTarget(axis.getPosition());
+                axis.resetPID();
+                axis.reset();
+            }
+        }
+    }
+
+    float positions[ARM_COUNT];
+    bool held = true;
+    bool samplingConflict = false;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        auto& axis = Maslow.axis[arm];
+        if (initial && !axis.recomputeCalibrationSamplingHold()) return fail("invalid sampling feedback");
+        positions[arm] = axis.getPosition();
+        held &= axis.encoderFeedbackFresh(now) && std::abs(axis.getMotorPower()) < 1000.0;
+        if (initial) {
+            const double error = std::abs(positions[arm] - axis.getTarget());
+            const double power = std::abs(axis.getMotorPower());
+            held &= error <= 2.5 && power < MaslowCalibrationSamplingHold::maxDrivePWM;
+            samplingConflict |= error > 25.0 && power >= MaslowCalibrationSamplingHold::maxDrivePWM - 1.0;
+        }
+    }
+    if (initial) {
+        if (samplingConflict) {
+            if (horizontalHoldConflictStart == 0) horizontalHoldConflictStart = now;
+            if (now - horizontalHoldConflictStart >= 1500U) return fail("sampling hold conflict");
+        } else {
+            horizontalHoldConflictStart = 0;
+        }
+    }
+    if (!stableWindow.update(now, positions, held)) return false;
+
+    auto kinematics = getKinematics();
+    if (!kinematics) return fail("kinematics unavailable");
+    const float stackZ = get_mpos()[2] + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness();
+    const float anchorZ[ARM_COUNT] = { kinematics->getTlZ(), kinematics->getTrZ(), kinematics->getBlZ(), kinematics->getBrZ() };
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        result[arm] = measurementToXYPlane(positions[arm], stackZ + anchorZ[arm]);
+        if (!std::isfinite(result[arm]) || result[arm] <= 0.0f) return fail("invalid measurement");
+    }
+    log_info("CALDIAG measurement wp=" << waypoint << " run=" << run << " TL=" << result[_TL]
+             << " TR=" << result[_TR] << " BL=" << result[_BL] << " BR=" << result[_BR]);
+    stableWindow.reset();
+    stableSampleStarted = now;
+    return true;
+}
+
 bool Calibration::take_measurement(float result[4], int dir, int run, int current, int waypoint) {
     serviceCalibrationWatchdogs(false);
     diagnosticRun = run;
     diagnosticCurrentThreshold = current;
+    if (currentState == CALIBRATION_IN_PROGRESS && orientation == HORIZONTAL) {
+        return takeStableHorizontalMeasurement(result, dir, run, current, waypoint);
+    }
     if (orientation == VERTICAL || waypoint > 5) diagnosticStage("measure");
 
     //Shouldn't this be handled with the same code as below but with the direction set to UP?
@@ -1973,6 +2128,7 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
         requestStateChange(EXTENDEDOUT);
         return false;
     }
+    const bool stableHorizontal = currentState == CALIBRATION_IN_PROGRESS && orientation == HORIZONTAL;
     if (measurementTaken) {  // 待丢弃的测量值暂存于 [0]。
         if (run < 2) {
             run++;
@@ -1988,6 +2144,16 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
             float maxDeviation[4] = { 0 };
             float maxDeviationAbs = 0;
             for (int i = 0; i < 4; i++) {
+                if (stableHorizontal) {
+                    float minimum = measurements[0][i];
+                    float maximum = minimum;
+                    for (int j = 1; j < 4; ++j) {
+                        minimum = std::min(minimum, measurements[j][i]);
+                        maximum = std::max(maximum, measurements[j][i]);
+                    }
+                    maxDeviation[i] = maximum - minimum;
+                    continue;
+                }
                 for (int j = 0; j < 3; j++) {
                     //find max deviation between measurements
                     maxDeviation[i] = max(maxDeviation[i], abs(measurements[j][i] - measurements[j + 1][i]));
@@ -2010,11 +2176,19 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
                 }
                 //reset the run counter to run the measurements again
                 if (criticalCounter++ > 8) {  //This updates the counter and checks
-                    log_error("Critical error, measurements are not within 1.5mm of each other 8 times in a row, stopping Find Anchors");
+                    log_error("Critical error, measurements exceed 2.5 mm repeatability limit, stopping Find Anchors");
                     resetCalibrationState();
                     criticalCounter = 0;
                     freeMeasurements();
                     requestStateChange(EXTENDEDOUT);
+                    return false;
+                }
+                if (stableHorizontal) {
+                    // 保留三个完整四带快照，只替换最早的一组。
+                    for (int sample = 0; sample < 3; ++sample) {
+                        for (int arm = _TL; arm < ARM_COUNT; ++arm) measurements[sample][arm] = measurements[sample + 1][arm];
+                    }
+                    run = 5;
                     return false;
                 }
                 freeMeasurements();
@@ -2050,6 +2224,12 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
                 calibration_data[waypoint][i] = avg;  //This is the only time we should be writing to the calibration data array
                 sum                           = 0;
                 criticalCounter               = 0;
+            }
+            if (stableHorizontal) {
+                log_info("CALDIAG repeatability_ok wp=" << waypoint << " span_mm=" << maxDeviationAbs);
+                Maslow.stopMotors();
+                stableMeasurementPoint = -1;
+                stableSampling = false;
             }
             log_info("Measured waypoint " << waypoint);
 
@@ -2104,15 +2284,26 @@ bool Calibration::take_measurement_avg_with_check(int waypoint, int dir) {
                 calibrationGrid[0][0] =
                     x;  //This first point is never really used because we've already measured here, but it shouldn't be left undefined
                 calibrationGrid[0][1] = y;
-                calibrationGrid[1][0] = x + 150;
+                float coarseStepX = 150.0f, coarseStepY = 150.0f;
+                if (stableHorizontal) {
+                    // 参考 ready-jog 小机架网格，限制初六点步距为当前网格半幅。
+                    float halfWidth = 0.0f, halfHeight = 0.0f;
+                    for (int point = 6; point <= pointCount; ++point) {
+                        halfWidth = std::max(halfWidth, std::abs(calibrationGrid[point][0]));
+                        halfHeight = std::max(halfHeight, std::abs(calibrationGrid[point][1]));
+                    }
+                    coarseStepX = std::min(coarseStepX, halfWidth);
+                    coarseStepY = std::min(coarseStepY, halfHeight);
+                }
+                calibrationGrid[1][0] = x + coarseStepX;
                 calibrationGrid[1][1] = y;
-                calibrationGrid[2][0] = x + 150;
-                calibrationGrid[2][1] = y + 150;
+                calibrationGrid[2][0] = x + coarseStepX;
+                calibrationGrid[2][1] = y + coarseStepY;
                 calibrationGrid[3][0] = x;
-                calibrationGrid[3][1] = y + 150;
-                calibrationGrid[4][0] = x - 150;
-                calibrationGrid[4][1] = y + 150;
-                calibrationGrid[5][0] = x - 150;
+                calibrationGrid[3][1] = y + coarseStepY;
+                calibrationGrid[4][0] = x - coarseStepX;
+                calibrationGrid[4][1] = y + coarseStepY;
+                calibrationGrid[5][0] = x - coarseStepX;
                 calibrationGrid[5][1] = y;
             }
 
@@ -2649,6 +2840,10 @@ void Calibration::deallocateCalibrationMemory() {
 
 // Function to reset all calibration state variables to initial values
 void Calibration::resetCalibrationState() {
+    if (stableMeasurementPoint >= 0) Maslow.stopMotors();
+    stableMeasurementPoint = -1;
+    stableSampling = false;
+    stableWindow.reset();
     takeSlack = false;
     takeSlackState = 0;
     retractionMonitorInitialized = false;

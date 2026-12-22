@@ -258,11 +258,25 @@ double MotorUnit::getPositionError() {
 
 // Recomputes the PID and drives the output
 double MotorUnit::recomputePID() {
+    samplingHold.reset();
     _commandPWM = positionPID.getOutput(getPosition(), setpoint);
 
     motor.runAtPWM(_commandPWM);
 
     return _commandPWM;
+}
+
+// 固定参考采样专用保持环，仅使用成功的编码器样本时间更新速度和输出。
+bool MotorUnit::recomputeCalibrationSamplingHold() {
+    if (!encoderFeedbackFresh(millis()) ||
+        !samplingHold.update(encoderDiagnosticLastTime, getPosition(), setpoint, _commandPWM)) {
+        stop();
+        return false;
+    }
+    _commandPWM = std::lround(samplingHold.output());
+    // 直接使用已补偿的占空比，避免 runAtPWM 再次叠加最小驱动。
+    motor.runAtSpeed(_commandPWM < 0 ? BACKWARD : FORWARD, static_cast<uint16_t>(std::abs(_commandPWM)));
+    return true;
 }
 
 //------------------------------------------------------
@@ -365,10 +379,16 @@ bool MotorUnit::retract() {
 }
 
 // Pulls the belt until we hit a current treshold; returns true when done
-bool MotorUnit::pull_tight(int currentThreshold) {
+bool MotorUnit::pull_tight(int currentThreshold, bool retainLoad) {
     if (Maslow.error) {
         stop();
         return false;
+    }
+    // 校准已判紧的轴继续保力，避免等待其他轴时卸载并再次爬坡。
+    if (retainLoad && calibrationHoldPwm != 0) {
+        motor.backward(calibrationHoldPwm);
+        _commandPWM = -calibrationHoldPwm;
+        return true;
     }
     //call at most every 5ms
     if (millis() - lastCallToRetract < 4) {
@@ -417,8 +437,14 @@ bool MotorUnit::pull_tight(int currentThreshold) {
             const int diagnosticHits = incrementalThresholdHits;
             const bool diagnosticAbsolute = currentMeasurement > currentThreshold;
             const bool diagnosticIncrement = incrementalThresholdHits > 2;
-            //stop motor, reset variables
-            stop();
+            // 保留判紧时的输出，采用历史分支的保力上限；普通收带仍停止。
+            if (retainLoad) {
+                calibrationHoldPwm = min(retract_speed, uint16_t(700));
+                motor.backward(calibrationHoldPwm);
+                _commandPWM = -calibrationHoldPwm;
+            } else {
+                stop();
+            }
             retract_speed    = 0;
             retract_baseline = 700;
             log_info("CALDIAG tight_success axis=" << Maslow.axis_id_to_label(_encoderAddress).c_str()
@@ -427,7 +453,8 @@ bool MotorUnit::pull_tight(int currentThreshold) {
                      << " baseline=" << diagnosticBaseline
                      << " delta=" << (currentMeasurement - diagnosticBaseline)
                      << " delta_threshold=" << incrementalThreshold << " hits=" << diagnosticHits
-                     << " pwm_before_stop=" << diagnosticPWM << " pos=" << getPosition());
+                     << " pwm_before_stop=" << diagnosticPWM << " pos=" << getPosition()
+                     << " tension_hold=" << retainLoad << " hold_pwm=" << calibrationHoldPwm);
             return true;
         } else {
             return false;
@@ -482,6 +509,8 @@ double MotorUnit::getCurrent() {
 void MotorUnit::stop() {
     motor.stop();
     _commandPWM = 0;
+    calibrationHoldPwm = 0;
+    samplingHold.reset();
 }
 
 // Returns the PWM values set to the motor
@@ -542,6 +571,8 @@ void MotorUnit::reset() {
     zeroAttempts = zeroCheckReads = zeroGoodReads = 0;
     _retractRefusal = "";
     retract_speed            = 0;
+    calibrationHoldPwm       = 0;
+    samplingHold.reset();
     retract_baseline         = 700;
     incrementalThresholdHits = 0;
     amtToMove                = 0;

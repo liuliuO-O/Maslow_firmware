@@ -1081,6 +1081,25 @@ static Error maslow_set_zStop(const char* value, WebUI::AuthenticationLevel auth
 static Error maslow_get_info(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     Maslow.getInfo();
     Maslow.logLoadZPosDebug();
+    // 仅在 $MINFO=1 时查询已有反馈统计，避免常规界面轮询增加日志开销。
+    if (value && strcmp(value, "1") == 0) {
+        const char* const labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
+        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+            MotorUnit& axis = Maslow.axis[arm];
+            const uint32_t now = millis();
+            log_info("V0.1 feedback axis=" << labels[arm]
+                     << " time_ms=" << now << " pos_mm=" << axis.getPosition()
+                     << " reads=" << axis.getEncoderReadAttempts()
+                     << " failures=" << axis.getEncoderReadFailures()
+                     << " unrecovered=" << axis.getEncoderUnrecoveredFailures()
+                     << " retry_recovered=" << axis.getEncoderRetryRecoveries()
+                     << " age_ms=" << axis.getEncoderFeedbackAge(now)
+                     << " fresh=" << axis.encoderFeedbackFresh(now)
+                     << " retry_exhausted=" << axis.encoderRetryExhausted()
+                     << " cmd_pwm=" << axis.getMotorPower()
+                     << " adc_avg=" << axis.getMotorCurrent());
+        }
+    }
     return Error::Ok;
 }
 

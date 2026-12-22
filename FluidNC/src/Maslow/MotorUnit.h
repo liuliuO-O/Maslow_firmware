@@ -12,6 +12,7 @@
 #include "DCMotor.h"
 #include "memory"
 #include "SparkFun_I2C_Mux_Arduino_Library.h"
+#include "CalibrationSamplingHold.h"
 
 class MotorUnit {
 public:
@@ -42,12 +43,13 @@ public:
     uint32_t getEncoderRetryRecoveries() const { return encoderRetryRecoveries; }
     bool encoderRetryExhausted() const { return consecutiveI2CFailures >= 3; }
     double   recomputePID();
+    bool     recomputeCalibrationSamplingHold();
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
     bool     comply();
     bool     retract();
     bool     extend(double targetLength);
-    bool     pull_tight(int currentThreshold);
+    bool     pull_tight(int currentThreshold, bool retainLoad = false);
     bool     motor_test();
     void     fullOut();
     void     fullIn();
@@ -106,6 +108,8 @@ private:
     int      incrementalThresholdHits = 0;
     float    alpha                    = .2;
     uint16_t retract_speed            = 0;
+    uint16_t calibrationHoldPwm       = 0;
+    MaslowCalibrationSamplingHold::Controller samplingHold;
     float    retract_baseline         = 700;
 
     //comply variables

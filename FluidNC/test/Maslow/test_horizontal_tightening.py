@@ -11,6 +11,7 @@ class HorizontalTighteningTest(unittest.TestCase):
     def test_official_tightening_order_and_repeated_measurements(self):
         methods = production_methods('Calibration.cpp', (
             'bool Calibration::horizontalHoldConflict(',
+            'bool Calibration::takeStableHorizontalMeasurement(',
             'bool Calibration::take_measurement(',
         ))
         harness = r'''
@@ -19,33 +20,42 @@ class HorizontalTighteningTest(unittest.TestCase):
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include "CalibrationStabilityWindow.h"
+#include "CalibrationSamplingHold.h"
 using std::abs;
 #define log_info(...) ((void)0)
 #define log_error(...) ((void)0)
 enum { _TL, _TR, _BL, _BR, ARM_COUNT };
 enum { HORIZONTAL, VERTICAL };
 enum { UP, DOWN, LEFT, RIGHT };
+enum { TAKING_SLACK, CALIBRATION_IN_PROGRESS };
 int tick;
 uint32_t clockMs;
 uint32_t millis() { return clockMs; }
 void serviceCalibrationWatchdogs(bool) {}
 struct MotorUnit {
-    int finish = 0, calls = 0, stops = 0, pwm = 0, pidCalls = 0;
+    int finish = 0, calls = 0, stops = 0, pwm = 0, pidCalls = 0, samplingCalls = 0;
     float target = -1, position = 42;
-    bool pull_tight(int) {
+    bool loaded = false, feedbackFresh = true;
+    bool pull_tight(int, bool retainLoad=false) {
         ++calls;
         pwm = -500;
-        if (tick >= finish) { stop(); return true; }
+        if (loaded && retainLoad) return true;
+        if (tick >= finish) { if (retainLoad) loaded=true; else stop(); return true; }
         return false;
     }
-    void stop() { ++stops; pwm = 0; }
+    void stop() { ++stops; pwm = 0; loaded = false; }
+    void reset() { loaded = false; }
+    void resetPID() {}
+    bool encoderFeedbackFresh(uint32_t) { return feedbackFresh; }
     void recomputePID() { ++pidCalls; }
+    bool recomputeCalibrationSamplingHold() { ++samplingCalls; return feedbackFresh; }
     float getPosition() { return position; }
     float getTarget() { return target; }
     int getMotorPower() { return pwm; }
     void setTarget(float p) { target = p; }
 };
-struct { MotorUnit axis[4]; int x = 1, y = 1; } Maslow;
+struct { MotorUnit axis[4]; int x = 1, y = 1; void stopMotors(){for(auto& a:axis)a.stop();} } Maslow;
 struct Kinematics {
     float getTlZ() { return 0; }
     float getTrZ() { return 0; }
@@ -58,15 +68,21 @@ float* get_mpos() { static float p[3] = {}; return p; }
 class Calibration {
 public:
     int orientation = HORIZONTAL, diagnosticRun = -1, diagnosticCurrentThreshold = 0;
+    int currentState = TAKING_SLACK;
     unsigned diagnosticTightMask = 0;
     bool horizontalTight[ARM_COUNT] = {};
     bool horizontalInitialTensionComplete = false, horizontalMeasurementFault = false;
     unsigned long horizontalHoldConflictStart = 0;
+    int stableMeasurementPoint = -1;
+    uint32_t stablePointStarted = 0, stablePhaseStarted = 0, stableSampleStarted = 0;
+    bool stableSampling = false;
+    MaslowCalibrationStability::Window stableWindow;
     bool verticalBLTight = false, verticalBRTight = false, pull1Tight = false, pull2Tight = false;
     void diagnosticStage(const char*) {}
     Kinematics* getKinematics() { return &kin; }
     float measurementToXYPlane(float v, float) { return v; }
     bool horizontalHoldConflict();
+    bool takeStableHorizontalMeasurement(float result[4], int dir, int run, int current, int waypoint);
     bool take_measurement(float result[4], int dir, int run, int current, int waypoint);
 };
 METHODS
@@ -146,18 +162,98 @@ void testProtection() {
     assert(c.horizontalMeasurementFault);
     for (auto& axis : Maslow.axis) assert(axis.pwm == 0);
 }
+void testStableSampling(bool initial) {
+    resetAxes();
+    Calibration c;
+    c.currentState = CALIBRATION_IN_PROGRESS;
+    float result[4] = {};
+    int wp = initial ? 0 : 8;
+    Maslow.x = -1;
+    Maslow.y = 1;
+    if (initial) assert(!c.take_measurement(result, UP, 0, 900, wp));
+    // 后续测量点的保持轴已在转点结束时捕获参考。
+    for (auto& axis : Maslow.axis) axis.setTarget(axis.position);
+    assert(!c.take_measurement(result, UP, 0, 900, wp));
+    assert(c.stableSampling);
+    const int upperCalls = Maslow.axis[_TL].calls;
+    int samples = 0;
+    for (int i=0; i<100 && samples<6; ++i) {
+        clockMs+=50;
+        if (c.take_measurement(result, UP, samples, 900, wp)) ++samples;
+    }
+    assert(samples==6 && !c.horizontalMeasurementFault);
+    assert(Maslow.axis[_TL].calls == upperCalls);
+    if (initial) for (auto& axis : Maslow.axis) assert(axis.samplingCalls>0);
+    else for (auto& axis : Maslow.axis) assert(axis.samplingCalls==0);
+    for (float value : result) assert(value==42);
+    if (!initial) assert(Maslow.axis[_BL].loaded && Maslow.axis[_BR].loaded);
+    // 缺少有效反馈时稳定窗口失败，超时后全轴停止。
+    Maslow.axis[_TL].feedbackFresh=false;
+    clockMs+=8000;
+    assert(!c.take_measurement(result, UP, 5, 900, wp));
+    assert(c.horizontalMeasurementFault);
+    for (auto& axis : Maslow.axis) assert(axis.pwm==0);
+}
+void testDampedSamplingHold() {
+    using MaslowCalibrationSamplingHold::Controller;
+    Controller hold;
+    assert(hold.update(100, 50.0, 50.0, -600.0));
+    assert(hold.output()==-600.0);
+    assert(hold.update(100, 50.0, 50.0, 0.0));
+    assert(hold.output()==-600.0); // repeated calls must not ramp within the same sample
+    assert(hold.update(110, 50.0, 50.0, 0.0));
+    assert(hold.output()==-575.0);
+    assert(!hold.update(211, 50.0, 50.0, 0.0));
+    hold.reset();
+    assert(hold.update(300, 50.0, 50.0, 0.0));
+    assert(hold.update(310, 50.01, 50.0, 0.0));
+    // Tiny positive measurement movement produces a small negative duty, without a 75 PWM step.
+    assert(hold.output()<0 && hold.output()>-25.0);
+    const double last = hold.output();
+    assert(hold.update(320, 52.0, 50.0, 0.0));
+    assert(std::abs(hold.output()-last)<=25.0+1e-8);
+    assert(hold.update(330, 50.0, 50.0, 0.0));
+    assert(std::abs(hold.output())<=800.0);
+    hold.reset();
+    assert(hold.update(400, 50.0, 50.0, 1023.0));
+    assert(hold.output()==800.0);
+}
+void testSamplingHoldConflict() {
+    resetAxes();
+    Calibration c;
+    c.currentState = CALIBRATION_IN_PROGRESS;
+    float result[4] = {};
+    assert(!c.take_measurement(result, UP, 0, 900, 0));
+    assert(!c.take_measurement(result, UP, 0, 900, 0));
+    assert(c.stableSampling);
+    auto& axis = Maslow.axis[_TR];
+    axis.position = 75;
+    axis.pwm = 800;
+    clockMs += 50;
+    assert(!c.take_measurement(result, UP, 0, 900, 0));
+    assert(!c.horizontalMeasurementFault);
+    clockMs += 1500;
+    assert(!c.take_measurement(result, UP, 0, 900, 0));
+    assert(c.horizontalMeasurementFault);
+    for (auto& motor : Maslow.axis) assert(motor.pwm==0);
+}
 int main() {
     testOrder();
     testSequential(-1);
     testSequential(1);
     testProtection();
+    testStableSampling(true);
+    testStableSampling(false);
+    testDampedSamplingHold();
+    testSamplingHoldConflict();
 }
 '''.replace('METHODS', methods)
         with tempfile.TemporaryDirectory() as directory:
             cpp = Path(directory) / 'test.cpp'
             binary = executable(directory)
             cpp.write_text(harness, encoding='utf-8')
-            subprocess.run(compiler_command() + ['-std=c++17', str(cpp), '-o', str(binary)], check=True)
+            header_dir = Path(__file__).resolve().parents[2] / 'src' / 'Maslow'
+            subprocess.run(compiler_command() + ['-std=c++17', '-I', str(header_dir), str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
 

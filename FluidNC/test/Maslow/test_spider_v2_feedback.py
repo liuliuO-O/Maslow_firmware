@@ -326,15 +326,16 @@ struct Motor {
 };
 class MotorUnit {
 public:
-    bool pull_tight(int);
+    bool pull_tight(int, bool retainLoad=false);
     Motor motor;
     uint32_t lastCallToRetract=0, lastRetractTraceMs=0;
     uint16_t retract_speed=20;
+    uint16_t calibrationHoldPwm=0;
     float retract_baseline=700, alpha=.2f;
     int incrementalThresholdHits=0, incrementalThreshold=125, _encoderAddress=1;
     double _commandPWM=0;
     double getPosition(){return 50;}
-    void stop(){motor.speed=0;_commandPWM=0;}
+    void stop(){motor.speed=0;_commandPWM=0;calibrationHoldPwm=0;}
 };
 METHOD
 int main(){
@@ -348,6 +349,16 @@ int main(){
     now+=4; axis.motor.adc=901;
     assert(axis.pull_tight(900));
     assert(messages==3 && axis.motor.reads==4 && axis.motor.speed==0);
+    MotorUnit held;
+    held.retract_speed=900;
+    held.motor.adc=1000;
+    assert(held.pull_tight(900, true));
+    assert(held.motor.speed==700 && held.calibrationHoldPwm==700 && held._commandPWM==-700);
+    now+=4;
+    assert(held.pull_tight(900, true));
+    assert(held.motor.reads==1 && held.motor.speed==700);
+    held.stop();
+    assert(held.motor.speed==0 && held.calibrationHoldPwm==0);
 }
 '''.replace('METHOD', method))
 
