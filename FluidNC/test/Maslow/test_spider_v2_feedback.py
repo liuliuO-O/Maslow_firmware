@@ -301,7 +301,7 @@ int main(){
 '''.replace('METHOD', method))
 
     def test_retract_trace_preserves_original_tightening_criteria(self):
-        method = production_methods('MotorUnit.cpp', ('bool MotorUnit::pull_tight(',))
+        method = production_methods('MotorUnit.cpp', ('bool MotorUnit::pull_tight(', 'void MotorUnit::stop('))
         self.compile_and_run(r'''
 #include <algorithm>
 #include <cassert>
@@ -310,7 +310,8 @@ int main(){
 using std::min;
 uint32_t now=1000;
 uint32_t millis(){return now;}
-int random(int,int){return 0;}
+int randomValue=0;
+int random(int,int){return randomValue;}
 int messages=0;
 #define log_info(...) (++messages)
 enum { RETRACTING, EXTENDING };
@@ -322,6 +323,7 @@ struct Machine {
 struct Motor {
     int speed=0, adc=600, reads=0;
     void backward(int pwm){speed=pwm;}
+    void stop(){speed=0;}
     int readCurrent(){++reads;return adc;}
 };
 class MotorUnit {
@@ -330,12 +332,13 @@ public:
     Motor motor;
     uint32_t lastCallToRetract=0, lastRetractTraceMs=0;
     uint16_t retract_speed=20;
-    uint16_t calibrationHoldPwm=0;
+    bool calibrationRampActive=false;
+    uint16_t calibrationRampRemainder=0;
     float retract_baseline=700, alpha=.2f;
     int incrementalThresholdHits=0, incrementalThreshold=125, _encoderAddress=1;
     double _commandPWM=0;
     double getPosition(){return 50;}
-    void stop(){motor.speed=0;_commandPWM=0;calibrationHoldPwm=0;}
+    void stop();
 };
 METHOD
 int main(){
@@ -349,16 +352,76 @@ int main(){
     now+=4; axis.motor.adc=901;
     assert(axis.pull_tight(900));
     assert(messages==3 && axis.motor.reads==4 && axis.motor.speed==0);
+
     MotorUnit held;
     held.retract_speed=900;
     held.motor.adc=1000;
-    assert(held.pull_tight(900, true));
-    assert(held.motor.speed==700 && held.calibrationHoldPwm==700 && held._commandPWM==-700);
-    now+=4;
-    assert(held.pull_tight(900, true));
-    assert(held.motor.reads==1 && held.motor.speed==700);
+    assert(held.pull_tight(900,true));
+    assert(held.motor.speed==700 && held._commandPWM==-700 && held.retract_speed==0);
     held.stop();
-    assert(held.motor.speed==0 && held.calibrationHoldPwm==0);
+    assert(held.motor.speed==0);
+    held.retract_speed=250;
+    now+=4;
+    assert(held.pull_tight(900,true));
+    assert(held.motor.speed==250 && held._commandPWM==-250 && held.retract_speed==0);
+    held.stop();
+    assert(held.motor.speed==0);
+
+    // The original ordinary-retract ramp still increases by one per successful random step.
+    MotorUnit ordinary;
+    ordinary.retract_speed=0;
+    randomValue=1;
+    now+=1000;
+    assert(!ordinary.pull_tight(900));
+    assert(ordinary.retract_speed==1);
+    randomValue=0;
+
+    // The Find Anchors ramp is 180 PWM/s, independent of irregular valid sampling intervals.
+    Maslow.calibration.currentState=EXTENDING;
+    MotorUnit ramp;
+    ramp.retract_speed=0;
+    now+=5000;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.retract_speed==0);
+    for (int i=0; i<25; ++i) {
+        for (unsigned dt : {4U, 7U, 13U, 16U}) {
+            now+=dt;
+            assert(!ramp.pull_tight(1000,true));
+        }
+    }
+    assert(ramp.retract_speed==180 && ramp.motor.speed==180);
+    now+=3;
+    int reads=ramp.motor.reads;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.motor.reads==reads);
+    now+=7;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.retract_speed==181);
+    for (int i=0;i<500;++i) {
+        now+=10;
+        assert(!ramp.pull_tight(1000,true));
+    }
+    assert(ramp.retract_speed==1023);
+
+    // Successful tension resets the ramp and retains the previous hold limit.
+    ramp.motor.adc=1100;
+    now+=4;
+    assert(ramp.pull_tight(1000,true));
+    assert(ramp.motor.speed==700 && ramp.retract_speed==0 && !ramp.calibrationRampActive);
+    ramp.stop();
+    ramp.motor.adc=600;
+    now+=10000;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.retract_speed==0);
+    now+=100;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.retract_speed==18);
+    // Long gaps cap one update, and stopping invalidates the ramp clock.
+    now+=5000;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.retract_speed==36);
+    ramp.stop();
+    assert(!ramp.calibrationRampActive && ramp.motor.speed==0);
 }
 '''.replace('METHOD', method))
 

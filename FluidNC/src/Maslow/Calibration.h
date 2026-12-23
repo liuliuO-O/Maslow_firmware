@@ -1,7 +1,6 @@
 #pragma once
 #include <Arduino.h>
 #include "MaslowEnums.h"
-#include "CalibrationStabilityWindow.h"
 
 class Calibration {
 public:
@@ -113,6 +112,12 @@ private:
     int measurementRun = 0;
     int measurementCriticalCounter = 0;
     bool horizontalHoldConflict();
+    struct TighteningStallMonitor {
+        bool active = false;
+        uint32_t since = 0, last = 0;
+        double minimum = 0, maximum = 0;
+    };
+    TighteningStallMonitor tighteningStall[ARM_COUNT] = {};
     //Variables used for retracting state
     bool axis_homed[4]         = { false, false, false, false };
     bool retracting[ARM_COUNT] = { false, false, false, false };
@@ -131,11 +136,6 @@ private:
     float startBeltPosition[ARM_COUNT] = {};
     bool verticalBLTight = false, verticalBRTight = false;
     bool pull1Tight = false, pull2Tight = false;
-    bool takeStableHorizontalMeasurement(float result[4], int dir, int run, int current, int waypoint);
-    int stableMeasurementPoint = -1;
-    uint32_t stablePointStarted = 0, stablePhaseStarted = 0, stableSampleStarted = 0;
-    bool stableSampling = false;
-    MaslowCalibrationStability::Window stableWindow;
     bool orientationSettlingCompleted = false;
     unsigned long orientationSettlingStarted = 0;
     bool moveDecompress = true;
