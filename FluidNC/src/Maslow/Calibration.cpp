@@ -456,7 +456,8 @@ bool Calibration::requestStateChange(int newState) {
                     diagnosticPhaseStart = diagnosticLastLog = millis();
                     for (int arm = 0; arm < ARM_COUNT; ++arm)
                         diagnosticEncoderBaseline[arm] = Maslow.axis[arm].getEncoderReadFailures();
-                    log_info("CALDIAG v1.26 control baseline: snapshots 500ms; main top-hold protection");
+                    log_info("CALDIAG v1.26 control baseline: snapshots 500ms; main top-hold protection; "
+                             "snap fields: pos/tgt=mm pwm=output adc=10-sample avg enc=encoder read failures");
                     measurementRun = 0;
                     measurementCriticalCounter = 0;
                     for (auto& monitor : tighteningStall) monitor = {};
@@ -641,30 +642,35 @@ bool Calibration::requestStateChange(int newState) {
     return success;
 }
 
-// 记录校准阶段和最近一次 PWM 输出。
+// 阶段切换时仅输出一行摘要，不改变控制状态。
 void Calibration::diagnosticStage(const char* stage) {
     if (!calibrationInProgress || currentState != CALIBRATION_IN_PROGRESS) return;
     if (diagnosticPhase && strcmp(diagnosticPhase, stage) == 0) return;
     diagnosticPhase = stage;
-    diagnosticPhaseStart = millis();
-    diagnosticSnapshot();
+    diagnosticPhaseStart = diagnosticLastLog = millis();
+    // 阶段切换仅输出一行短摘要，不再附带四轴快照，避免连续切换时占满日志队列
+    log_info("CALDIAG stage=" << stage << " wp=" << waypoint << " run=" << diagnosticRun);
 }
 
+// 每 500 ms 输出一行四轴合并快照，仅读取现有状态，不改变控制。
 void Calibration::diagnosticSnapshot() {
     diagnosticLastLog = millis();
-    log_info("CALDIAG stage=" << (diagnosticPhase ? diagnosticPhase : "start")
-             << " wp=" << waypoint << " run=" << diagnosticRun
-             << " elapsed_ms=" << static_cast<uint32_t>(diagnosticLastLog - diagnosticPhaseStart)
-             << " tight_mask=" << diagnosticTightMask
-             << " threshold_adc=" << diagnosticCurrentThreshold);
-    const char* labels[] = { "TL", "TR", "BL", "BR" };
-    for (int arm = 0; arm < ARM_COUNT; ++arm) {
-        auto& axis = Maslow.axis[arm];
-        log_info("CALDIAG " << labels[arm] << " pos=" << axis.getPosition()
-                 << " target=" << axis.getTarget() << " pwm=" << axis.getMotorPower()
-                 << " current_adc=" << axis.getMotorCurrent()
-                 << " enc_fail_run=" << (axis.getEncoderReadFailures() - diagnosticEncoderBaseline[arm]));
-    }
+    // 轴序固定为 TL/TR/BL/BR（0..3），与日志标签一致
+    auto& tl = Maslow.axis[0];
+    auto& tr = Maslow.axis[1];
+    auto& bl = Maslow.axis[2];
+    auto& br = Maslow.axis[3];
+    log_info("CALDIAG snap stage=" << (diagnosticPhase ? diagnosticPhase : "start") << " wp=" << waypoint
+             << " run=" << diagnosticRun << " t=" << static_cast<uint32_t>(diagnosticLastLog - diagnosticPhaseStart)
+             << " tight=" << diagnosticTightMask << " thr=" << diagnosticCurrentThreshold
+             << " | TL pos=" << tl.getPosition() << " tgt=" << tl.getTarget() << " pwm=" << tl.getMotorPower()
+             << " adc=" << tl.getMotorCurrent() << " enc=" << (tl.getEncoderReadFailures() - diagnosticEncoderBaseline[0])
+             << " | TR pos=" << tr.getPosition() << " tgt=" << tr.getTarget() << " pwm=" << tr.getMotorPower()
+             << " adc=" << tr.getMotorCurrent() << " enc=" << (tr.getEncoderReadFailures() - diagnosticEncoderBaseline[1])
+             << " | BL pos=" << bl.getPosition() << " tgt=" << bl.getTarget() << " pwm=" << bl.getMotorPower()
+             << " adc=" << bl.getMotorCurrent() << " enc=" << (bl.getEncoderReadFailures() - diagnosticEncoderBaseline[2])
+             << " | BR pos=" << br.getPosition() << " tgt=" << br.getTarget() << " pwm=" << br.getMotorPower()
+             << " adc=" << br.getMotorCurrent() << " enc=" << (br.getEncoderReadFailures() - diagnosticEncoderBaseline[3]));
 }
 
 // 仅记录诊断信息，不改变控制状态。
