@@ -380,17 +380,25 @@ bool MotorUnit::pull_tight(int currentThreshold, bool retainLoad) {
     lastCallToRetract = callTime;
 
     if (retainLoad) {
-        // Find Anchors: deterministic 180 PWM/s. Do not count idle time before a new pull.
-        constexpr uint32_t calibrationRampPWMPerSecond = 180;
+        // Find Anchors starts each pull without counting the preceding idle time.
         if (!calibrationRampActive) {
             calibrationRampActive = true;
-            calibrationRampRemainder = 0;
+            calibrationRampRemainderTicks = 0;
         } else {
-            // Avoid an output jump after a long gap in control updates.
+            // At 99 ticks/ms, each PWM step takes 330, 450 or 550 ticks
+            // for 300, 220 or 180 PWM/s. Carry elapsed time across segment boundaries.
+            constexpr uint32_t ticksPerMillisecond = 99;
             const uint32_t rampElapsed = std::min<uint32_t>(elapsed, 100U);
-            const uint32_t increase = calibrationRampPWMPerSecond * rampElapsed + calibrationRampRemainder;
-            retract_speed = std::min<uint32_t>(retract_speed + increase / 1000U, 1023U);
-            calibrationRampRemainder = increase % 1000U;
+            uint32_t availableTicks = ticksPerMillisecond * rampElapsed + calibrationRampRemainderTicks;
+            const uint32_t pwmLimit = std::min<uint32_t>(retract_speed + 18U, 1023U);
+            while (retract_speed < pwmLimit) {
+                const uint32_t ticksPerStep = retract_speed < 200U ? 330U : (retract_speed < 350U ? 450U : 550U);
+                if (availableTicks < ticksPerStep) break;
+                availableTicks -= ticksPerStep;
+                ++retract_speed;
+            }
+            // Discard excess time at the cap so the next update cannot catch up in a jump.
+            calibrationRampRemainderTicks = retract_speed == pwmLimit ? 0U : availableTicks;
         }
     } else {
         calibrationRampActive = false;

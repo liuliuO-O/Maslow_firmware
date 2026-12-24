@@ -107,7 +107,7 @@ private:
     float    alpha                    = .2;
     uint16_t retract_speed            = 0;
     bool calibrationRampActive = false;
-    uint16_t calibrationRampRemainder = 0;
+    uint16_t calibrationRampRemainderTicks = 0;
     float    retract_baseline         = 700;
 
     //comply variables

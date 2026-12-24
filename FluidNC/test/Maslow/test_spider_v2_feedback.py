@@ -333,7 +333,7 @@ public:
     uint32_t lastCallToRetract=0, lastRetractTraceMs=0;
     uint16_t retract_speed=20;
     bool calibrationRampActive=false;
-    uint16_t calibrationRampRemainder=0;
+    uint16_t calibrationRampRemainderTicks=0;
     float retract_baseline=700, alpha=.2f;
     int incrementalThresholdHits=0, incrementalThreshold=125, _encoderAddress=1;
     double _commandPWM=0;
@@ -376,31 +376,35 @@ int main(){
     assert(ordinary.retract_speed==1);
     randomValue=0;
 
-    // The Find Anchors ramp is 180 PWM/s, independent of irregular valid sampling intervals.
+    // Find Anchors carries elapsed time through both slope changes with irregular updates.
     Maslow.calibration.currentState=EXTENDING;
     MotorUnit ramp;
     ramp.retract_speed=0;
     now+=5000;
     assert(!ramp.pull_tight(1000,true));
     assert(ramp.retract_speed==0);
-    for (int i=0; i<25; ++i) {
-        for (unsigned dt : {4U, 7U, 13U, 16U}) {
-            now+=dt;
-            assert(!ramp.pull_tight(1000,true));
+    const auto advance = [&](int batches) {
+        for (int i=0; i<batches; ++i) {
+            for (unsigned dt : {4U, 7U, 13U, 16U}) {
+                now+=dt;
+                assert(!ramp.pull_tight(1000,true));
+            }
         }
-    }
-    assert(ramp.retract_speed==180 && ramp.motor.speed==180);
+    };
+    advance(16);  // 640 ms at 300 PWM/s
+    assert(ramp.retract_speed==192);
+    advance(9);   // 1000 ms, past PWM 200
+    assert(ramp.retract_speed==273 && ramp.motor.speed==273);
+    advance(10);  // 1400 ms, past PWM 350
+    assert(ramp.retract_speed==359);
     now+=3;
     int reads=ramp.motor.reads;
     assert(!ramp.pull_tight(1000,true));
     assert(ramp.motor.reads==reads);
     now+=7;
     assert(!ramp.pull_tight(1000,true));
-    assert(ramp.retract_speed==181);
-    for (int i=0;i<500;++i) {
-        now+=10;
-        assert(!ramp.pull_tight(1000,true));
-    }
+    assert(ramp.retract_speed==361);
+    advance(100);
     assert(ramp.retract_speed==1023);
 
     // Successful tension resets the ramp and retains the previous hold limit.
@@ -420,6 +424,9 @@ int main(){
     now+=5000;
     assert(!ramp.pull_tight(1000,true));
     assert(ramp.retract_speed==36);
+    now+=10;
+    assert(!ramp.pull_tight(1000,true));
+    assert(ramp.retract_speed==39);
     ramp.stop();
     assert(!ramp.calibrationRampActive && ramp.motor.speed==0);
 }
