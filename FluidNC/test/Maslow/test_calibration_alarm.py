@@ -16,6 +16,76 @@ class CalibrationAlarmTest(unittest.TestCase):
             subprocess.run(compiler_command() + ['-std=c++11', str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_extend_restarts_decompression_on_each_accepted_request(self):
+        source = (Path(__file__).resolve().parents[2] / 'src/Maslow/Calibration.cpp').read_text(encoding='utf-8-sig')
+        entry = source.index('case EXTENDING:', source.index('bool Calibration::requestStateChange('))
+        update = source.index('case EXTENDING:', source.index('void Calibration::home()'))
+        self.compile_and_run(r'''
+#include <cassert>
+#include <cstdint>
+#include <initializer_list>
+enum { _TL, _TR, _BL, _BR, ARM_COUNT };
+enum { RETRACTED, EXTENDING, EXTENDEDOUT };
+enum class State { Homing };
+uint32_t now = 100;
+uint32_t millis() { return now; }
+#define log_info(...) ((void)0)
+struct { void set_state(State) {} } sys;
+struct Axis {
+    bool decompressing = false;
+    int extensions = 0;
+    void decompressBelt() { decompressing = true; }
+    bool extend(float) { ++extensions; return true; }
+};
+struct {
+    Axis axis[ARM_COUNT];
+    void stop() { for (auto& a : axis) a.decompressing = false; }
+} Maslow;
+struct Calibration {
+    int currentState = RETRACTED;
+    bool extended[ARM_COUNT] = {};
+    float extendDist = 650;
+    uint32_t extendCallTimer = millis();
+    void updateCenterXY() {}
+    bool requestStateChange(int state) {
+        bool success = false;
+        switch (state) {
+            ENTRY_CASE
+            case EXTENDEDOUT: currentState = state; break;
+        }
+        return success;
+    }
+    void home() {
+        switch (currentState) {
+            UPDATE_CASE
+        }
+    }
+};
+int main() {
+    Calibration c;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        now += 10000;
+        assert(c.requestStateChange(EXTENDING));
+        const uint32_t start = now;
+        for (uint32_t elapsed : {1U, 150U, 151U, 250U, 251U, 350U, 351U, 699U}) {
+            now = start + elapsed;
+            if (elapsed == 250) assert(!c.requestStateChange(EXTENDING));
+            c.home();
+            assert(Maslow.axis[_BR].decompressing);
+            assert(Maslow.axis[_BL].decompressing == (elapsed > 150));
+            assert(Maslow.axis[_TR].decompressing == (elapsed > 250));
+            assert(Maslow.axis[_TL].decompressing == (elapsed > 350));
+            for (auto& a : Maslow.axis) assert(a.extensions == attempt - 1);
+        }
+        now = start + 700;
+        c.home();
+        for (auto& a : Maslow.axis) assert(a.extensions == attempt);
+        assert(c.currentState == EXTENDEDOUT);
+    }
+}
+'''.replace('ENTRY_CASE', source[entry:source.index('case EXTENDEDOUT:', entry)])
+   .replace('UPDATE_CASE', source[update:source.index('case TAKING_SLACK:', update)]))
+
     def test_invalid_position_during_calibration_does_not_emit_warning(self):
         path = Path(__file__).resolve().parents[2] / 'src/Kinematics/MaslowKinematics.cpp'
         source = path.read_text(encoding='utf-8-sig')

@@ -386,6 +386,8 @@ bool Calibration::requestStateChange(int newState) {
                 extended[_BR] = false;
 
                 updateCenterXY();  //Why is this needed here?
+                // Start the decompression window on each accepted Extend All request.
+                extendCallTimer = millis();
                 success = true;
                 break;
             } else {
@@ -768,7 +770,7 @@ void Calibration::home() {
 
             break;
         case EXTENDING:
-            //decompress belts for the first half second
+            // Decompress the belts in sequence during the first 700 ms.
             if (millis() - extendCallTimer < 700) {
                 if (millis() - extendCallTimer > 0)
                     Maslow.axis[_BR].decompressBelt();
