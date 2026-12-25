@@ -1341,6 +1341,7 @@ void Calibration::calibration_loop() {
     //Taking measurment once we've reached the point
     if (measurementInProgress) {
         if (take_measurement_avg_with_check(waypoint, calibrationDirection)) {  //Takes a measurement and returns true if it's done
+            Maslow.finishMotion();
             measurementInProgress = false;
 
             waypoint++;  //Increment the waypoint counter
@@ -1375,6 +1376,7 @@ void Calibration::calibration_loop() {
                             calibrationGrid[waypoint - 1][1],
                             calibrationGrid[waypoint][0],
                             calibrationGrid[waypoint][1])) {
+            Maslow.finishMotion();
             measurementInProgress = true;
             calibrationDirection  = get_direction(
                 calibrationGrid[waypoint - 1][0],
@@ -1384,6 +1386,9 @@ void Calibration::calibration_loop() {
             Maslow.x = calibrationGrid[waypoint][0];  //Are these ever used anywhere?
             Maslow.y = calibrationGrid[waypoint][1];
             hold(150);  // Reduced from 250ms to 150ms for faster calibration
+        } else if (moveStabilizeTimer == 0) {
+            // Exclude the arrival step that replaces all targets with measured lengths.
+            Maslow.recordMotion(MotionDiagnostics::Mode::Move, waypoint, 0x0f);
         }
     }
 }
@@ -1949,6 +1954,10 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
             }
             holdAxis1->recomputePID();
             holdAxis2->recomputePID();
+            if (currentState == CALIBRATION_IN_PROGRESS) {
+                const unsigned mask = (1U << (holdAxis1 - Maslow.axis)) | (1U << (holdAxis2 - Maslow.axis));
+                Maslow.recordMotion(MotionDiagnostics::Mode::Hold, waypoint, mask);
+            }
 
             pullWaitingAxis(*pullAxis1, pull1_tight);
             pullWaitingAxis(*pullAxis2, pull2_tight);
@@ -2718,6 +2727,7 @@ void Calibration::deallocateCalibrationMemory() {
 
 // Function to reset all calibration state variables to initial values
 void Calibration::resetCalibrationState() {
+    Maslow.finishMotion();
     takeSlack = false;
     takeSlackState = 0;
     retractionMonitorInitialized = false;

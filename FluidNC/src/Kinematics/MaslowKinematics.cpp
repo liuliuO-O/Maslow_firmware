@@ -119,6 +119,10 @@ namespace Kinematics {
             target[Y_AXIS] = maxY;
         }
 
+        if (pl_data->is_jog && !_isSegmenting) {
+            Maslow.recordJogCommand(position, target, pl_data->feed_rate);
+        }
+
         // Calculate cartesian distance of the move (X,Y,Z only)
         float cartesian_distance = vector_distance(target, position, 3);  // Only X,Y,Z for cartesian
 

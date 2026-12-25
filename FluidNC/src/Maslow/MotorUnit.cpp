@@ -47,6 +47,9 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
     }
 
     positionPID.setPID(P, I, D);
+    if (this == &Maslow.axis[_TL]) {
+        log_info("CONFIG ms=" << static_cast<uint32_t>(millis()) << " pid=" << P << "/" << I << "/" << D);
+    }
     positionPID.setOutputLimits(-1023, 1023);
     log_info("Belt PID axis=" << encAddrLabel.c_str() << " P=" << P << " I=" << I << " D=" << D);
 }

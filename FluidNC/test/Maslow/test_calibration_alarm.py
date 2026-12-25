@@ -146,6 +146,7 @@ uint32_t clockMs=100;
 uint32_t millis(){return clockMs;}
 int errors=0;
 #define log_error(...) (++errors)
+#define log_info(...) ((void)0)
 struct {State current=State::Alarm; State state(){return current;} void set_state(State x){current=x;}} sys;
 struct Axis {int resets=0,pids=0; void reset(){++resets;} void resetPID(){++pids;}};
 class Calibration {
@@ -162,6 +163,13 @@ public:
 class Maslow_ {
 public:
     bool startupSelfTestsPassed=true;
+    struct MotionDiagnostics {
+        enum class Mode { Jog };
+        Mode mode = Mode::Jog;
+        unsigned samples = 0;
+    } motionDiagnostics;
+    struct { unsigned id, count; } pendingJog;
+    void finishMotion(bool) {}
     Calibration calibration;
     Axis axis[ARM_COUNT];
     int stops=0, stale=0, watchdog=0;

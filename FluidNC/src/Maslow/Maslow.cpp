@@ -12,6 +12,9 @@
 #include "../FileStream.h"
 #include "../Kinematics/MaslowKinematics.h"
 #include "../GCode.h"
+#include "../Machine/MachineConfig.h"
+#include "../Machine/Axes.h"
+#include "../Machine/Axis.h"
 #include <cmath>
 #include <cstring>
 #include "esp_task_wdt.h"
@@ -154,6 +157,22 @@ void Maslow_::begin(void (*sys_rt)()) {
     } else {
         log_info("Starting " + M + " Version " << VERSION_NUMBER);
         log_info("Maslow_Retract_Current_Threshold: " << calibration.retractCurrentThreshold);
+        log_info("CONFIG ms=" << static_cast<uint32_t>(millis()) << " version=" << VERSION_NUMBER
+                 << " area=" << workAreaX << "/" << workAreaY
+                 << " offset=" << workAreaCenterOffsetX << "/" << workAreaCenterOffsetY
+                 << " extend=" << calibration.extendDist << " threshold=" << calibration.retractCurrentThreshold);
+        auto* kin = Kinematics::getMaslowKinematics();
+        if (kin) {
+            const char* labels[] = {"TL", "TR", "BL", "BR"};
+            for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                const auto* settings = config->_axes->_axis[arm];
+                if (!settings) continue;
+                log_info("CONFIG ms=" << static_cast<uint32_t>(millis()) << " axis=" << labels[arm]
+                         << " anchor=" << kin->getAnchorCoord(arm, Coord_X) << "/"
+                         << kin->getAnchorCoord(arm, Coord_Y) << "/" << kin->getAnchorCoord(arm, Coord_Z)
+                         << " rate=" << settings->_maxRate << " accel=" << settings->_acceleration);
+            }
+        }
     }
 }
 
@@ -356,6 +375,11 @@ void Maslow_::update() {
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
             if (calibration.currentState == READY_TO_CUT) {
                 Maslow.recomputePID();
+                if (sys.state() == State::Jog) {
+                    recordMotion(MotionDiagnostics::Mode::Jog, -1, 0x0f);
+                } else if (motionDiagnostics.mode == MotionDiagnostics::Mode::Jog) {
+                    finishMotion();
+                }
             }
         }
         //--------Homing routines
@@ -365,6 +389,8 @@ void Maslow_::update() {
             // Clear any motor override flags to ensure motors stop
             calibration.clearMotorOverrides();
             Maslow.stopMotors();
+            finishMotion(true);
+            if (sys.state() == State::Idle) printJogFrame();
         }
 
         //If we are in any state other than idle or alarm turn the cooling fan on
@@ -541,6 +567,167 @@ double Maslow_::getTargetY() {
 //Get's the most recently set target position in Z
 double Maslow_::getTargetZ() {
     return targetZ;
+}
+
+void Maslow_::recordJogCommand(const float* start, const float* target, float feed) {
+    const uint32_t id = ++jogCommandId;
+    log_info("JOGCMD id=" << id << " time_ms=" << static_cast<uint32_t>(millis())
+             << " from=" << start[X_AXIS] << "/" << start[Y_AXIS]
+             << " requested=" << jogRequestedX << "/" << jogRequestedY
+             << " limited=" << target[X_AXIS] << "/" << target[Y_AXIS]
+             << " clipped=" << (jogRequestedX != target[X_AXIS] || jogRequestedY != target[Y_AXIS])
+             << " feed=" << feed << " area=" << workAreaX << "/" << workAreaY
+             << " offset=" << workAreaCenterOffsetX << "/" << workAreaCenterOffsetY);
+}
+
+JogHistory::Frame Maslow_::jogFrame(uint32_t elapsed) {
+    JogHistory::Frame frame{};
+    frame.elapsed = elapsed;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        frame.target[arm] = axis[arm].getTarget();
+        frame.position[arm] = axis[arm].getPosition();
+        frame.pwm[arm] = axis[arm].getMotorPower();
+    }
+    return frame;
+}
+
+void Maslow_::recordJogEvent(uint32_t now) {
+    auto& event = jogHistory.event;
+    if (!event.wantsFrame(jogHistory.last)) return;
+    auto& frame = event.frames[event.count++ % JogHistory::Event::size];
+    frame.motion = jogHistory.last;
+    frame.fresh = 0;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        frame.speed[arm] = axis[arm].getBeltSpeed();
+        frame.adc[arm] = axis[arm].getMotorCurrent();
+        frame.failures[arm] = axis[arm].getEncoderReadFailures();
+        if (axis[arm].encoderFeedbackFresh(now)) frame.fresh |= 1U << arm;
+    }
+}
+
+void Maslow_::recordMotion(MotionDiagnostics::Mode mode, int waypoint, unsigned mask) {
+    auto& trace = motionDiagnostics;
+    if (trace.samples && (trace.mode != mode || trace.waypoint != waypoint || trace.mask != mask)) {
+        finishMotion();
+    }
+    const uint32_t now = millis();
+    if (mode == MotionDiagnostics::Mode::Jog) {
+        if (!trace.samples) {
+            jogHistory.count = 0;
+            jogHistory.id = jogCommandId;
+            jogHistory.started = now;
+            jogHistory.hasSettled = false;
+            jogHistory.event.count = jogHistory.event.next = 0;
+            jogHistory.event.reason = nullptr;
+            for (auto& active : jogHistory.event.saturated) active = false;
+            jogCancelled = false;
+        }
+        jogHistory.lastId = jogCommandId;
+        jogHistory.capture(jogFrame(trace.samples ? now - trace.start : 0));
+        recordJogEvent(now);
+    }
+    if (!trace.beginSample(now)) return;
+    trace.mode = mode;
+    trace.waypoint = waypoint;
+    trace.mask = mask;
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (!(mask & (1U << arm))) continue;
+        trace.axes[arm].sample(axis[arm].getPosition(), axis[arm].getTarget(), axis[arm].getMotorPower(),
+                               now - trace.start, now - trace.last);
+    }
+    trace.last = now;
+}
+
+void Maslow_::finishMotion(bool stopped) {
+    auto& trace = motionDiagnostics;
+    if (!trace.samples) return;
+    if (trace.mode == MotionDiagnostics::Mode::Jog) {
+        const uint32_t now = millis();
+        if (stopped) jogHistory.stopped = jogFrame(now - trace.start);
+        jogHistory.hasStop = jogHistory.stopPending = stopped;
+        jogHistory.stoppedAt = now;
+        jogHistory.reason = jogCancelled ? "cancel" : stopped ? "idle" : "state_change";
+        auto& event = jogHistory.event;
+        if (event.count > JogHistory::Event::size) event.next = event.count - JogHistory::Event::size;
+        if (pendingJog.count) {
+            const auto& oldEvent = pendingJog.event;
+            const unsigned skipped = oldEvent.reason ? oldEvent.count - oldEvent.next : 0U;
+            log_info("JOGTRACE id=" << pendingJog.id << " incomplete=1 time_ms=" << now
+                     << " event_frames_lost=" << skipped);
+        }
+        pendingJog = jogHistory;
+        pendingJog.lastPrint = now - 20U;
+    }
+    const char* labels[] = {"TL", "TR", "BL", "BR"};
+    const char* mode = trace.mode == MotionDiagnostics::Mode::Jog ? "jog" :
+                       trace.mode == MotionDiagnostics::Mode::Move ? "move" : "hold";
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        if (!(trace.mask & (1U << arm))) continue;
+        const auto& a = trace.axes[arm];
+        log_info("MOTIONDIAG mode=" << mode << " wp=" << trace.waypoint << " axis=" << labels[arm]
+                 << " ms=" << trace.last - trace.start << " n=" << trace.samples
+                 << " pos=" << a.startPosition << "->" << a.position
+                 << " tgt=" << a.startTarget << "->" << a.target
+                 << " peak_err=" << a.peakError << " at_ms=" << a.peakErrorMs
+                 << " step=" << a.peakStep << " pwm=" << a.pwm << " peak_pwm=" << a.peakPWM
+                 << " sat_ms=" << a.saturatedMs << " flips=" << a.reversals
+                 << " id=" << (trace.mode == MotionDiagnostics::Mode::Jog ? jogHistory.id : 0U)
+                 << " time_ms=" << trace.start);
+    }
+    trace = {};
+}
+
+void Maslow_::printJogFrame() {
+    // Drain one frame per idle interval to avoid filling the serial log queue.
+    const uint32_t now = millis();
+    if (!pendingJog.count) return;
+    if (pendingJog.hasStop && !pendingJog.hasSettled && now - pendingJog.stoppedAt >= 200U) {
+        pendingJog.settled = jogFrame(now - pendingJog.started);
+        pendingJog.hasSettled = true;
+    }
+    if (now - pendingJog.lastPrint < 20U) return;
+    pendingJog.lastPrint = now;
+    auto& event = pendingJog.event;
+    if (event.reason && event.next < event.count) {
+        const auto& f = event.frames[event.next++ % JogHistory::Event::size];
+        const auto& m = f.motion;
+        const char* labels[] = {"TL", "TR", "BL", "BR"};
+        log_info("JOGEVENT id=" << pendingJog.id << " ms=" << m.elapsed
+                 << " trigger_ms=" << event.trigger << " axis=" << labels[event.axis] << " reason=" << event.reason
+                 << " TL=" << m.target[0] << "/" << m.position[0] << "/" << m.pwm[0] << "/" << f.speed[0] << "/" << f.adc[0] << "/" << f.failures[0]
+                 << " TR=" << m.target[1] << "/" << m.position[1] << "/" << m.pwm[1] << "/" << f.speed[1] << "/" << f.adc[1] << "/" << f.failures[1]
+                 << " BL=" << m.target[2] << "/" << m.position[2] << "/" << m.pwm[2] << "/" << f.speed[2] << "/" << f.adc[2] << "/" << f.failures[2]
+                 << " BR=" << m.target[3] << "/" << m.position[3] << "/" << m.pwm[3] << "/" << f.speed[3] << "/" << f.adc[3] << "/" << f.failures[3]
+                 << " fresh=" << f.fresh);
+        return;
+    }
+    const char* phase = nullptr;
+    const auto* frame = pendingJog.pop(phase);
+    if (!frame) {
+        if (pendingJog.hasStop && !pendingJog.hasSettled) return;
+        const auto& last = pendingJog.last;
+        const auto& stop = pendingJog.hasStop ? pendingJog.stopped : last;
+        const auto& end = pendingJog.hasSettled ? pendingJog.settled : last;
+        log_info("JOGEND id=" << pendingJog.id << " last_id=" << pendingJog.lastId
+                 << " time_ms=" << pendingJog.stoppedAt << " reason=" << pendingJog.reason
+                 << " target=" << last.target[0] << "/" << last.target[1] << "/" << last.target[2] << "/" << last.target[3]
+                 << " error=" << last.target[0]-stop.position[0] << "/" << last.target[1]-stop.position[1]
+                 << "/" << last.target[2]-stop.position[2] << "/" << last.target[3]-stop.position[3]
+                 << " settled=" << pendingJog.hasSettled << " settled_ms=" << end.elapsed
+                 << " drift=" << end.position[0]-stop.position[0] << "/" << end.position[1]-stop.position[1]
+                 << "/" << end.position[2]-stop.position[2] << "/" << end.position[3]-stop.position[3]
+                 << " pos=" << end.position[0] << "/" << end.position[1] << "/" << end.position[2] << "/" << end.position[3]);
+        pendingJog.count = 0;
+        return;
+    }
+    const auto& t = frame->target;
+    const auto& p = frame->position;
+    const auto& w = frame->pwm;
+    log_info("JOGTRACE phase=" << phase << " ms=" << frame->elapsed << " id=" << pendingJog.id
+             << " TL=" << t[_TL] << "/" << p[_TL] << "/" << w[_TL]
+             << " TR=" << t[_TR] << "/" << p[_TR] << "/" << w[_TR]
+             << " BL=" << t[_BL] << "/" << p[_BL] << "/" << w[_BL]
+             << " BR=" << t[_BR] << "/" << p[_BR] << "/" << w[_BR]);
 }
 
 //updates motor powers for all axis, based on targets set by setTargets()
@@ -1138,6 +1325,12 @@ static void stopEverything() {
 // 停止输出后统一处理报警并保存最近原因，供状态查询。
 void Maslow_::handleControllerAlarm(const String& reason) {
     if (startupSelfTestsPassed || calibration.beltOperationActive()) stopMotors();
+    if (motionDiagnostics.samples && motionDiagnostics.mode == MotionDiagnostics::Mode::Jog) {
+        finishMotion(true);
+        log_info("JOGEND id=" << pendingJog.id << " time_ms=" << static_cast<uint32_t>(millis()) << " reason=alarm"
+                 << " trace_interrupted=1");
+        pendingJog.count = 0;
+    }
     lastAlarmReason = reason;
     lastAlarmReport = millis();
     if (!calibration.abortBeltOperation(reason)) {

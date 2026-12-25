@@ -8,6 +8,7 @@ release/
 # Local editor and OS files
 .vscode/
 .vs/
+.workbuddy/
 .DS_Store
 ._*
 *.swp

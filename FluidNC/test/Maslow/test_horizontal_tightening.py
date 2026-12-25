@@ -53,7 +53,14 @@ struct MotorUnit {
     bool encoderFeedbackFresh(uint32_t) { return feedbackFresh; }
     void setTarget(float p) { target = p; }
 };
-struct { MotorUnit axis[4]; int x = 1, y = 1; void stopMotors() { for (auto& a : axis) a.stop(); } } Maslow;
+struct MotionDiagnostics { enum class Mode { Hold }; };
+struct {
+    MotorUnit axis[4];
+    int x = 1, y = 1;
+    unsigned holdMask = 0;
+    void recordMotion(MotionDiagnostics::Mode, int, unsigned mask) { holdMask = mask; }
+    void stopMotors() { for (auto& a : axis) a.stop(); }
+} Maslow;
 struct Kinematics {
     float getTlZ() { return 0; }
     float getTrZ() { return 0; }
@@ -163,6 +170,9 @@ void testSimultaneous(int orientation, int dir, int first, int second) {
     assert(c.take_measurement(result, dir, 0, 900, 8));
     assert(Maslow.axis[first].calls == 1 && Maslow.axis[second].calls == 4);
     assert(Maslow.axis[first].pwm == 0 && Maslow.axis[second].pwm == 0);
+    if (orientation == HORIZONTAL) {
+        assert(Maslow.holdMask == (15U ^ (1U << first) ^ (1U << second)));
+    }
     for (int arm=0; arm<4; ++arm) {
         assert(result[arm] == 42);
         if (arm != first && arm != second) assert(Maslow.axis[arm].calls == 0);

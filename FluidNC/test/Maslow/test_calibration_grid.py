@@ -34,9 +34,12 @@ struct Kinematics {
     float getBrX() const { return brX; }
     float getBrY() const { return 0; }
 } kin;
+struct MotionDiagnostics { enum class Mode { Move }; };
 struct {
     float workAreaX = 500, workAreaY = 300, workAreaCenterOffsetX = 0, workAreaCenterOffsetY = 0;
     float x = 0, y = 0;
+    void finishMotion() {}
+    void recordMotion(MotionDiagnostics::Mode, int, unsigned) {}
 } Maslow;
 constexpr int READY_TO_CUT = 7, EXTENDEDOUT = 4;
 enum class Error { Ok };
@@ -52,6 +55,7 @@ struct Calibration {
     int calibrationGridSize = 9, pointCount = 0, recomputePoints[10] = {}, recomputeCount = 0;
     int waypoint = 0, recomputeCountIndex = 0, calibrationDirection = 0;
     int gridCalls = 0, resetCalls = 0, state = 0;
+    unsigned long moveStabilizeTimer = 0;
     bool lastRecomputePassed = false, measurementInProgress = true, fitPass = true;
     void allocateCalibrationMemory() { ++gridCalls; }
     Kinematics* getKinematics() { return &kin; }

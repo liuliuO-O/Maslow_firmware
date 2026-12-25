@@ -846,6 +846,7 @@ void protocol_do_cycle_stop() {
             // Motion complete. Includes CYCLE/JOG/HOMING states and jog cancel/motion cancel/soft limit events.
             // NOTE: Motion and jog cancel both immediately return to idle after the hold completes.
             if (sys.suspend().bit.jogCancel) {  // For jog cancel, flush buffers and sync positions.
+                Maslow.jogCancelled = true;
                 sys.step_control = {};
                 plan_reset();
                 Stepper::reset();

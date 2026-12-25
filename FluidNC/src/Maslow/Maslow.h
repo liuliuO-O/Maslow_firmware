@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include "MaslowEnums.h"
 #include "MotorUnit.h"
+#include "MotionDiagnostics.h"
 #include "Calibration.h"
 #include "../System.h"  // sys.*
 #include "../Planner.h"
@@ -96,6 +97,15 @@ public:
     double getTargetY();
     double getTargetZ();
     void   recomputePID();
+    void recordMotion(MotionDiagnostics::Mode mode, int waypoint, unsigned mask);
+    void finishMotion(bool stopped = false);
+    JogHistory::Frame jogFrame(uint32_t elapsed);
+    void printJogFrame();
+    void recordJogCommand(const float* start, const float* target, float feed);
+    void recordJogEvent(uint32_t now);
+    float jogRequestedX = 0, jogRequestedY = 0;
+    uint32_t jogCommandId = 0;
+    bool jogCancelled = false;
 
     //Save and load z-axis position, set z-stop
     void saveZPos();
@@ -159,6 +169,8 @@ public:
     double targetZ = 0;
 
     MotorUnit axis[ARM_COUNT];
+    MotionDiagnostics motionDiagnostics;
+    JogHistory jogHistory, pendingJog;
 
     bool readingFromSD = false;  //Used to turn off reading from the encoders when reading from the - i dont think we need this anymore TODO
     bool using_default_config = false;

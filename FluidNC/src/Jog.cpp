@@ -3,6 +3,7 @@
 // Use of this source code is governed by a GPLv3 license that can be found in the LICENSE file.
 
 #include "Jog.h"
+#include "Maslow/Maslow.h"
 
 #include "Machine/MachineConfig.h"
 #include "MotionControl.h"  // mc_linear
@@ -19,6 +20,8 @@ Error jog_execute(plan_line_data_t* pl_data, parser_block_t* gc_block, bool* can
     pl_data->is_jog                = true;
     pl_data->line_number           = gc_block->values.n;
 
+    Maslow.jogRequestedX = gc_block->values.xyz[X_AXIS];
+    Maslow.jogRequestedY = gc_block->values.xyz[Y_AXIS];
     constrainToSoftLimits(gc_block->values.xyz);
 
     if (!mc_linear(gc_block->values.xyz, pl_data, gc_state.position)) {
