@@ -10,6 +10,7 @@
 #include "AS5600.h"
 #include "MiniPID.h"  //https://github.com/tekdemo/MiniPID
 #include "DCMotor.h"
+#include "CalibrationSamplingHold.h"
 #include "memory"
 #include "SparkFun_I2C_Mux_Arduino_Library.h"
 
@@ -42,6 +43,10 @@ public:
     uint32_t getEncoderRetryRecoveries() const { return encoderRetryRecoveries; }
     bool encoderRetryExhausted() const { return consecutiveI2CFailures >= 3; }
     double   recomputePID();
+    // 校准锁定参考采样时的阻尼位置保持（使用上一拍输出作为初值）。
+    bool     recomputeCalibrationSamplingHold();
+    // pull_tight(..., true) 判紧后保持输出非零时返回该值。
+    uint16_t getCalibrationHoldPwm() const { return calibrationHoldPwm; }
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
     bool     comply();
@@ -109,6 +114,10 @@ private:
     bool calibrationRampActive = false;
     uint16_t calibrationRampRemainderTicks = 0;
     float    retract_baseline         = 700;
+    // pull_tight(..., true) 判紧后持续施加的收带 PWM（0 表示无保力）。
+    // 由 stop()/reset()/普通 pull_tight() 清除；重复调用 pull_tight(..., true) 幂等。
+    uint16_t calibrationHoldPwm       = 0;
+    MaslowCalibrationSamplingHold::Controller samplingHold;
 
     //comply variables
     unsigned long lastCallToComply  = millis();

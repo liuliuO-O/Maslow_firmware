@@ -22,7 +22,7 @@ class CalibrationDiagnosticsTest(unittest.TestCase):
 #include <string>
 #define log_info(...) ((void)0)
 #define log_error(...) ((void)0)
-constexpr int ARM_COUNT = 4, CALIBRATION_IN_PROGRESS = 7;
+constexpr int ARM_COUNT = 4, CALIBRATION_IN_PROGRESS = 7, TAKING_SLACK = 8, UNKNOWN = 0;
 unsigned long clockMs = 0;
 unsigned long millis() { return clockMs; }
 struct Axis {};
@@ -63,10 +63,19 @@ int main() {
     assert(c.diagnosticLastLog == clockMs);
     Calibration idle;
     idle.calibrationInProgress = false;
+    idle.currentState = UNKNOWN;
     idle.diagnosticUpdate();
     idle.diagnosticStage("unused");
     assert(idle.diagnosticPhase == nullptr);
     assert(idle.diagnosticLastLog == 0);
+    // Apply Tension 也启用诊断快照，便于核对锁定参考采样阶段的四轴状态。
+    Calibration slack;
+    slack.calibrationInProgress = false;
+    slack.currentState = TAKING_SLACK;
+    clockMs = 200000;
+    slack.diagnosticUpdate();
+    slack.diagnosticStage("horizontal_settle_fixed_reference");
+    assert(slack.diagnosticPhase != nullptr);
 }
 
 '''.replace('FIELDS', fields).replace('METHODS', methods)

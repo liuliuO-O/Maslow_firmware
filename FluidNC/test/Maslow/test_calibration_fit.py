@@ -1,4 +1,4 @@
-"""用串口 48、54 的 CLBM 记录回放生产 LM 求解器。"""
+"""用串口 48、54 的 CLBM 记录回放生产 LM 求解器，验证首轮放宽与最终门槛。"""
 
 from pathlib import Path
 import subprocess
@@ -10,7 +10,7 @@ from test_spider_v2_feedback import FIRMWARE, production_methods
 
 
 class CalibrationFitTest(unittest.TestCase):
-    def test_six_point_fit_acceptance_and_diagnostics(self):
+    def test_early_fit_deferred_gate_and_final_gate(self):
         source = (FIRMWARE / 'Calibration.cpp').read_text(encoding='utf-8-sig')
         helpers = source[source.index('namespace {'):source.index('}  // namespace') + len('}  // namespace')]
         method = production_methods('Calibration.cpp', ('bool Calibration::recomputeAnchorsWithLevenbergMarquardt(',))
@@ -43,7 +43,7 @@ struct Kinematics {
 } kin;
 Kinematics* getKinematics() { return &kin; }
 struct Calibration {
-    float* calibration_data[6] = {};
+    float* calibration_data[20] = {};
     double previousFitnessRms = -1.0;
     bool lastRecomputePassed = false;
     bool recomputeAnchorsWithLevenbergMarquardt(int);
@@ -64,10 +64,13 @@ int main() {
     kin.frameSize = 1008.156;
     for (int i = 0; i < 6; ++i) pass.calibration_data[i] = accepted[i];
     assert(pass.recomputeAnchorsWithLevenbergMarquardt(6));
-    assert(pass.lastRecomputePassed && kin.writes == 1);
+    assert(kin.writes == 1);
+    // 首轮只是粗估计，即使达标也不标记最终通过。
+    assert(!pass.lastRecomputePassed);
     assert(std::abs(pass.previousFitnessRms - 3.041) < 0.02);
     assert(logStream.str().find("CALDIAG fit_start points=6") != std::string::npos);
     assert(logStream.str().find("CALDIAG fit_rejected") == std::string::npos);
+    assert(logStream.str().find("Find Anchors fit: rms=") != std::string::npos);
     std::cout << "Serial 48:\n" << logStream.str();
     logStream.str("");
     // 串口54第2122行；原始起始锚点未记录，回放采用1000 mm方形作为初始估计。
@@ -79,18 +82,31 @@ int main() {
         {338.066f, 920.026f, 733.662f, 1087.49f},
         {769.452f, 1007.4f, 412.016f, 764.911f},
     };
-    Calibration fail;
+    Calibration early;
     kin.frameSize = 1000.0;
-    for (int i = 0; i < 6; ++i) fail.calibration_data[i] = rejected[i];
-    assert(!fail.recomputeAnchorsWithLevenbergMarquardt(6));
-    assert(!fail.lastRecomputePassed && kin.writes == 1);
-    const std::string diagnostics = logStream.str();
-    std::cout << "Serial 54 (1000 mm initial square):\n" << diagnostics;
-    assert(diagnostics.find("CALDIAG fit_rejected points=6") != std::string::npos);
-    assert(diagnostics.find("Find Anchors fit failed: rms=") != std::string::npos);
+    for (int i = 0; i < 6; ++i) early.calibration_data[i] = rejected[i];
+    // 首轮 6 点 rms≈5.658 > 5.0 但 max≈9.47 < 15：放宽通过，继续测 3x3 网格。
+    assert(early.recomputeAnchorsWithLevenbergMarquardt(6));
+    assert(kin.writes == 2);
+    assert(!early.lastRecomputePassed);
+    const std::string earlyLog = logStream.str();
+    std::cout << "Serial 54 (6-point early fit):\n" << earlyLog;
+    assert(earlyLog.find("CALDIAG fit_early_pass points=6") != std::string::npos);
+    assert(earlyLog.find("CALDIAG fit_rejected points=6") == std::string::npos);
     for (int i = 0; i < 6; ++i) {
-        assert(diagnostics.find("CALDIAG fit_residual wp=" + std::to_string(i)) != std::string::npos);
+        assert(earlyLog.find("CALDIAG fit_residual wp=" + std::to_string(i)) != std::string::npos);
     }
+    logStream.str("");
+    // 同样的数据扩展到 15 点（3x3 网格后的第二次拟合），最终 5.0mm 门槛仍拒绝。
+    Calibration finalFail;
+    for (int i = 0; i < 15; ++i) finalFail.calibration_data[i] = rejected[i % 6];
+    assert(!finalFail.recomputeAnchorsWithLevenbergMarquardt(15));
+    assert(!finalFail.lastRecomputePassed && kin.writes == 2);
+    const std::string finalLog = logStream.str();
+    std::cout << "Serial 54 (15-point final fit):\n" << finalLog;
+    assert(finalLog.find("CALDIAG fit_rejected points=15") != std::string::npos);
+    assert(finalLog.find("Find Anchors fit failed: rms=") != std::string::npos);
+    assert(finalLog.find("exceeds limit 5mm") != std::string::npos);
 }
 '''.replace('PRODUCTION_HELPERS', helpers).replace('PRODUCTION_METHOD', method)
         with tempfile.TemporaryDirectory() as directory:
@@ -99,3 +115,7 @@ int main() {
             cpp.write_text(harness, encoding='utf-8')
             subprocess.run(compiler_command() + ['-std=c++17', str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "MaslowEnums.h"
+#include "CalibrationStabilityWindow.h"
 
 class Calibration {
 public:
@@ -183,6 +184,15 @@ private:
     unsigned long overideTimer = millis();
 
     bool safetyOn         = true;
+
+    // 水平校准 wp0-5：每点只拉紧一次并锁住参考，之后各轮只等待稳定窗并取样
+    // （四带预紧→松开下带→顺序拉紧下带→锁定实测位置→阻尼保持→稳定窗→快照）。
+    bool takeStableHorizontalMeasurement(float result[4], int dir, int run, int current, int waypoint);
+    void clearHorizontalSampleState();
+    int      stableMeasurementPoint = -1;
+    uint32_t stablePointStarted = 0, stablePhaseStarted = 0, stableSampleStarted = 0;
+    bool     stableSampling = false;
+    MaslowCalibrationStability::Window stableWindow;
 
     bool recomputeAnchorsWithLevenbergMarquardt(int measurementCount);
     void logClbmMeasurements(int measurementCount) const;

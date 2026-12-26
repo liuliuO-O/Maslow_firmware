@@ -335,6 +335,8 @@ public:
     bool calibrationRampActive=false;
     uint16_t calibrationRampRemainderTicks=0;
     float retract_baseline=700, alpha=.2f;
+    uint16_t calibrationHoldPwm=0;
+    struct { void reset() {} } samplingHold;
     int incrementalThresholdHits=0, incrementalThreshold=125, _encoderAddress=1;
     double _commandPWM=0;
     double getPosition(){return 50;}
