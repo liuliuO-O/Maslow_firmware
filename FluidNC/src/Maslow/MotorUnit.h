@@ -58,6 +58,8 @@ public:
     double getMotorCurrent();  //averaged value of the last 10 measurements
     double getBeltSpeed();
     double getMotorPower();
+    int16_t getDrivePWM() const { return motor.drivePWM(); }
+    uint16_t getCachedADC() const { return motor.cachedADC(); }
     void   update();
     bool   onTarget(double precision);
 

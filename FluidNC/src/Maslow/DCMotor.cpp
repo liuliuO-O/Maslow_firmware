@@ -108,6 +108,7 @@ void DCMotor::runAtPWM(long signed_speed) {
  *  @param speed The pwm frequency sent to the motor (0-1023)
  */
 void DCMotor::runAtSpeed(uint8_t direction, uint16_t speed) {
+    lastDrivePWM = direction == BACKWARD ? -int(speed) : int(speed);
     if (direction == 0) {
         ledcWrite(_channel1, _maxSpeed);
         ledcWrite(_channel2, _maxSpeed - speed);
@@ -122,6 +123,7 @@ void DCMotor::runAtSpeed(uint8_t direction, uint16_t speed) {
  *  @brief 两路控制输入置低（DRV8876 PWM 模式下为高阻滑行）
  */
 void DCMotor::stop() {
+    lastDrivePWM = 0;
     ledcWrite(_channel1, 0);  //Stop
     ledcWrite(_channel2, 0);
 }
@@ -130,6 +132,7 @@ void DCMotor::stop() {
  *  @brief  Stop the motors in a high-z state
  */
 void DCMotor::highZ() {
+    lastDrivePWM = 0;
     ledcWrite(_channel1, 0);  //Stop
     ledcWrite(_channel2, 0);
 }
@@ -143,5 +146,6 @@ void DCMotor::highZ() {
  *
  */
 double DCMotor::readCurrent() {
-    return analogRead(_readback);
+    lastADC = analogRead(_readback);
+    return lastADC;
 }

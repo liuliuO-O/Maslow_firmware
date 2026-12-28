@@ -36,8 +36,12 @@ public:
     void   stop();
     void   highZ();
     double readCurrent();
+    int16_t drivePWM() const { return lastDrivePWM; }
+    uint16_t cachedADC() const { return lastADC; }
 
 private:
+    int16_t lastDrivePWM = 0;
+    uint16_t lastADC = 0;
     int     multisamples = 1;
     uint8_t _forward, _back;
     int     _readback;

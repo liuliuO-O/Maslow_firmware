@@ -1,4 +1,4 @@
-"""验证官方 v1.26 转点使用理论带长、解带方向及到点交接。"""
+"""验证转点理论带长、水平跳过定时放带、垂直放带及到点交接。"""
 from test_spider_v2_feedback import production_methods
 from pathlib import Path
 from host_compiler import compiler_command, executable
@@ -65,10 +65,12 @@ struct Machine {
 class Calibration {
 public:
     int orientation = HORIZONTAL;
-    int waypoint = 0;
+    int waypoint = 1;
     int recomputePoints[10] = { 5, 10 };
     bool moveDecompress = true;
     unsigned long moveStabilizeTimer = 0;
+    int arrivals = 0;
+    void diagnosticBeltChange(const char*) { ++arrivals; }
     bool move_with_slack(double fromX, double fromY, double toX, double toY);
     int get_direction(double x, double y, double targetX, double targetY);
 };
@@ -81,25 +83,21 @@ int main() {
     Maslow.axis[_BL].position = 380;
     Maslow.axis[_BR].position = 290;
     clockMs = 1000;
-    assert(!c.move_with_slack(0, 0, 100, 0));  // 进入解带阶段
+    assert(!c.move_with_slack(0, 0, 100, 0));  // 进入 50 ms 停机阶段
     // 官方起点使用理论带长，即使当前实测带长与其不同。
     assert(std::fabs(Maslow.axis[_TL].getTarget() - 500) < 1e-6);
     assert(std::fabs(Maslow.axis[_TR].getTarget() - 300) < 1e-6);
     assert(std::fabs(Maslow.axis[_BL].getTarget() - 400) < 1e-6);
     assert(std::fabs(Maslow.axis[_BR].getTarget() - 350) < 1e-6);
-    // 规划方向 0→100：TL/BL 需变长、TR/BR 需变短。
-    assert(Maslow.axis[_TL].decompress == 1 && Maslow.axis[_BL].decompress == 1);
-    assert(Maslow.axis[_TR].decompress == 0 && Maslow.axis[_BR].decompress == 0);
-
-    // 解带期间目标保持不动。
-    clockMs = 1500;
+    // 前六个水平点不执行 750 ms 主动放带，仍保留 50 ms 停机。
+    assert(Maslow.stopMotorCalls == 1);
+    for (auto& axis : Maslow.axis) assert(axis.decompress == 0 && axis.complyCalls == 0);
+    clockMs = 1049;
     assert(!c.move_with_slack(0, 0, 100, 0));
-    assert(std::fabs(Maslow.axis[_TL].getTarget() - 500) < 1e-6);
-    assert(std::fabs(Maslow.axis[_TR].getTarget() - 300) < 1e-6);
-
-    // 解带结束后，按官方0.09 mm步长推进理论目标。
-    clockMs = 1800;
+    assert(Maslow.stopMotorCalls == 2 && Maslow.tx == 0);
+    clockMs = 1050;
     assert(!c.move_with_slack(0, 0, 100, 0));
+    assert(Maslow.stopMotorCalls == 2);
     assert(Maslow.axis[_TL].getTarget() > 500 && Maslow.axis[_TL].getTarget() < 500.2);
     assert(Maslow.axis[_TR].getTarget() < 300 && Maslow.axis[_TR].getTarget() > 299.8);
     assert(Maslow.axis[_BL].getTarget() > 400 && Maslow.axis[_BL].getTarget() < 400.1);
@@ -125,7 +123,8 @@ int main() {
         }
     }
     // 到达后经过 30ms 稳定返回 true，并把目标设为当前位置。
-    assert(finished);
+    assert(finished && c.arrivals == 1);
+    for (auto& axis : Maslow.axis) assert(axis.decompress == 0);
     for (int arm = 0; arm < ARM_COUNT; ++arm) {
         assert(std::fabs(Maslow.axis[arm].getTarget() - Maslow.axis[arm].position) < 1e-6);
     }
@@ -138,15 +137,48 @@ int main() {
     for (int arm = 0; arm < ARM_COUNT; ++arm) {
         Maslow.axis[arm].decompress = Maslow.axis[arm].complyCalls = Maslow.axis[arm].pid = 0;
     }
+    c.waypoint = 5;
     clockMs = 5000;
     assert(!c.move_with_slack(100, 0, 0, 0));
     assert(std::fabs(Maslow.axis[_TL].getTarget() - 600) < 1e-6);
     assert(std::fabs(Maslow.axis[_TR].getTarget() - 200) < 1e-6);
     assert(std::fabs(Maslow.axis[_BL].getTarget() - 450) < 1e-6);
     assert(std::fabs(Maslow.axis[_BR].getTarget() - 300) < 1e-6);
-    // 反向移动 100→0：TL/BL 变短、TR/BR 变长，解带轴应反过来。
-    assert(Maslow.axis[_TL].decompress == 0 && Maslow.axis[_BL].decompress == 0);
-    assert(Maslow.axis[_TR].decompress == 1 && Maslow.axis[_BR].decompress == 1);
+    clockMs += 50;
+    assert(!c.move_with_slack(100, 0, 0, 0));
+    for (auto& axis : Maslow.axis) assert(axis.decompress == 0);
+    assert(Maslow.axis[_TR].complyCalls == 1 && Maslow.axis[_BR].complyCalls == 1);
+    assert(Maslow.axis[_TL].pid == 1 && Maslow.axis[_BL].pid == 1);
+
+    // 第七点起保持原有 800 ms 等待和四轴位置控制。
+    Maslow = Machine{};
+    Calibration later;
+    later.waypoint = 6;
+    clockMs = 7000;
+    assert(!later.move_with_slack(0, 0, 100, 0));
+    clockMs += 799;
+    assert(!later.move_with_slack(0, 0, 100, 0));
+    assert(Maslow.tx == 0);
+    ++clockMs;
+    assert(!later.move_with_slack(0, 0, 100, 0));
+    for (auto& axis : Maslow.axis) assert(axis.decompress == 0 && axis.complyCalls == 0 && axis.pid == 1);
+
+    // 垂直校准仍使用原来的 750 ms 放带与 50 ms 停机。
+    Maslow = Machine{};
+    Calibration vertical;
+    vertical.orientation = VERTICAL;
+    clockMs = 9000;
+    assert(!vertical.move_with_slack(0, 0, 100, 0));
+    clockMs += 749;
+    assert(!vertical.move_with_slack(0, 0, 100, 0));
+    assert(Maslow.axis[_BL].decompress == 2 && Maslow.axis[_BR].decompress == 2);
+    assert(Maslow.axis[_TL].pid == 2 && Maslow.axis[_TR].pid == 2);
+    ++clockMs;
+    assert(!vertical.move_with_slack(0, 0, 100, 0));
+    assert(Maslow.stopMotorCalls == 1 && Maslow.tx == 0);
+    clockMs += 50;
+    assert(!vertical.move_with_slack(0, 0, 100, 0));
+    assert(Maslow.tx > 0 && Maslow.axis[_BL].complyCalls == 1);
 }
 '''.replace('METHODS', methods)
         with tempfile.TemporaryDirectory() as directory:

@@ -182,18 +182,28 @@ int main() {
 #include <cstdint>
 #include <cstring>
 #include <string>
-#define log_info(...) ((void)0)
+#include <sstream>
+std::string lastLog;
+#define log_info(...) do { std::ostringstream line; line << __VA_ARGS__; lastLog = line.str(); } while (0)
 #define log_error(...) ((void)0)
-constexpr int ARM_COUNT = 4, CALIBRATION_IN_PROGRESS = 7;
+constexpr int ARM_COUNT = 4, CALIBRATION_IN_PROGRESS = 7, HORIZONTAL = 0;
+enum { _TL, _TR, _BL, _BR };
 unsigned long clockMs = 0;
 unsigned long millis() { return clockMs; }
-struct Axis {};
+struct Axis {
+    double position = 0;
+    double getPosition() { return position; }
+    double getTarget() { return 0; }
+    double getMotorPower() { return 0; }
+    double getMotorCurrent() { return 123; }
+    unsigned getEncoderReadFailures() { return 0; }
+};
 // 模拟对象不提供停止或报警接口，仅允许诊断读取。
 struct Machine { Axis axis[4]; } Maslow;
 class Calibration {
 public:
     bool calibrationInProgress = true;
-    int currentState = CALIBRATION_IN_PROGRESS, waypoint = 0;
+    int currentState = CALIBRATION_IN_PROGRESS, waypoint = 0, orientation = HORIZONTAL;
     bool overridesCleared = false;
     void clearMotorOverrides() { overridesCleared = true; }
 FIELDS
@@ -216,13 +226,27 @@ int main() {
     c.diagnosticUpdate();
     c.diagnosticStage("return");
     assert(c.diagnosticPhaseStart == clockMs);
-    auto lastLog = c.diagnosticLastLog;
+    auto lastLogTime = c.diagnosticLastLog;
     clockMs += 499;
     c.diagnosticUpdate();
-    assert(c.diagnosticLastLog == lastLog);
+    assert(c.diagnosticLastLog == lastLogTime);
     clockMs += 1;
     c.diagnosticUpdate();
     assert(c.diagnosticLastLog == clockMs);
+    c.diagnosticStage("move");
+    assert(lastLog.find("event=start") != std::string::npos);
+    Maslow.axis[_BL].position = 12.5;
+    clockMs += 500;
+    c.diagnosticUpdate();
+    assert(lastLog.find("BL=12.5,123") != std::string::npos);
+    c.diagnosticBeltChange("arrival");
+    assert(lastLog.find("event=arrival") != std::string::npos);
+    c.diagnosticStage("horizontal_initial_tighten");
+    assert(lastLog.find("BL=0,123") != std::string::npos);
+    Maslow.axis[_BL].position = 10;
+    c.diagnosticBeltChange("periodic");
+    assert(lastLog.find("BL=-2.5,123") != std::string::npos);
+    c.diagnosticStage("horizontal_hold");
     Calibration idle;
     idle.calibrationInProgress = false;
     idle.diagnosticUpdate();

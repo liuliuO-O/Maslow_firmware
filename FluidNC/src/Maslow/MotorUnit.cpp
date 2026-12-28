@@ -405,7 +405,7 @@ bool MotorUnit::pull_tight(int currentThreshold, bool retainLoad) {
         }
     } else {
         calibrationRampActive = false;
-        // Keep the original ramp for ordinary retract and Apply Tension.
+        // Use the original random ramp for horizontal Find Anchors, retract and Apply Tension.
         if (random(0, 2) == 1) {
             retract_speed = min(retract_speed + 1, 1023);
         }

@@ -408,6 +408,7 @@ void Maslow_::update() {
         //------------------------ End of Maslow State Machine
 
         print_motor_currents();
+        calibration.serviceTightTrace();
     }
 
     prevState = sys.state();  //Store for next time

@@ -106,14 +106,19 @@ public:
     void stop();
 private:
     int _channel1=0, _channel2=1, _maxSpeed=1023;
+public:
+    int16_t lastDrivePWM=0;
 };
 class Maslow_ { public: bool driverFaultActive() const; };
 METHODS
 int main(){
     DCMotor motor;
     motor.runAtPWM(500); assert(levels[1]==1023 && levels[0]<1023);
+    assert(motor.lastDrivePWM == 1023-levels[0]);
     motor.runAtPWM(0); assert(levels[0]==0 && levels[1]==0);
+    assert(motor.lastDrivePWM == 0);
     motor.runAtPWM(-500); assert(levels[0]==1023 && levels[1]<1023);
+    assert(motor.lastDrivePWM == levels[1]-1023);
     motor.runAtPWM(0); assert(levels[0]==0 && levels[1]==0);
     Maslow_ machine;
     assert(!machine.driverFaultActive());

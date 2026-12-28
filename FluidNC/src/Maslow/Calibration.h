@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "MaslowEnums.h"
+#include "TightTrace.h"
 
 class Calibration {
 public:
@@ -37,6 +38,7 @@ public:
     int   get_direction(double x, double y, double targetX, double targetY);
     bool  take_measurement_avg_with_check(int waypoint, int dir);
     bool  take_measurement(float result[4], int dir, int run, int current, int waypoint);
+    void  serviceTightTrace();
     float measurementToXYPlane(float measurement, float zHeight);
     float measurementFromXYPlane(float xyPlaneDistance, float zHeight);
     bool  takeSlackFunc();
@@ -94,8 +96,11 @@ public:
 
 private:
     // 校准诊断，仅记录信息。
+    TightTrace tightTrace;
     void diagnosticStage(const char* stage);
     void diagnosticSnapshot();
+    void diagnosticBeltChange(const char* event);
+    double diagnosticBeltStart[ARM_COUNT] = {};
     void diagnosticUpdate();
     const char* diagnosticPhase = nullptr;
     unsigned long diagnosticPhaseStart = 0;
@@ -112,6 +117,12 @@ private:
     int measurementRun = 0;
     int measurementCriticalCounter = 0;
     bool horizontalHoldConflict();
+    struct HorizontalStability {
+        bool active = false, windowValid = false;
+        uint32_t start = 0, window = 0, lastLog = 0, lastSample = 0;
+        double minimum[ARM_COUNT] = {}, maximum[ARM_COUNT] = {};
+    } horizontalStability;
+    bool horizontalStable(int waypoint, int run);
     struct TighteningStallMonitor {
         bool active = false;
         uint32_t since = 0, last = 0;
@@ -135,7 +146,6 @@ private:
     bool retractionMonitorInitialized = false;
     float startBeltPosition[ARM_COUNT] = {};
     bool verticalBLTight = false, verticalBRTight = false;
-    bool pull1Tight = false, pull2Tight = false;
     bool orientationSettlingCompleted = false;
     unsigned long orientationSettlingStarted = 0;
     bool moveDecompress = true;
