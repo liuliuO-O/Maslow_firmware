@@ -88,16 +88,16 @@ void DCMotor::runAtPWM(long signed_speed) {
         stop();
         return;
     }
-    //Motor driver accepts -maxPWMvalue to maxPWMvalue but doesn't begin moving until motorStartsToMovePWM so we scale
-
-    int  motorStartsToMovePWM = 75;
-    int  maxPWMvalue          = 1023;
-    long scaledSpeed          = map(abs(signed_speed), 0, maxPWMvalue, motorStartsToMovePWM, _maxSpeed);
+    // 1:1 线性映射：软件不再强加 75 的最小占空比，避免位置误差过零时
+    // 输出在 -75/+75 之间硬跳造成一推一拉的极限环抖动；电机真实起转死区
+    // 由驱动器/负载物理决定，满幅 1023 保持不变。
+    long magnitude   = signed_speed < 0 ? -signed_speed : signed_speed;
+    long scaledSpeed = magnitude < static_cast<long>(_maxSpeed) ? magnitude : _maxSpeed;
 
     if (signed_speed < 0) {
-        runAtSpeed(BACKWARD, scaledSpeed);
+        runAtSpeed(BACKWARD, static_cast<uint16_t>(scaledSpeed));
     } else {
-        runAtSpeed(FORWARD, scaledSpeed);
+        runAtSpeed(FORWARD, static_cast<uint16_t>(scaledSpeed));
     }
 }
 

@@ -14,6 +14,46 @@
 #define I 0
 #define D 0
 
+// 绕线盘（spool）防松控制参数：
+// 绕线盘放带必须靠外力拉出，接近极限位置且无外力时盘空转、带子堆在盘口。
+// 根因是 Apply Tension 判紧后切回位置环，预紧几乎泄光（adc 700 → 35~97），
+// 所以运动全周期叠加持续收带偏置保持四带张紧，同时把放带输出限制为小助力，
+// 带子由其他三带的预紧张力几何拉出，禁止本轴满 PWM 主动推带堆松弛。
+// 收带时若处于低电流空转（回收松弛），允许继续收带并把该轴从 50mm 位置误差保护中豁免，
+// 直到电流上升（带子绷紧）或超时。
+static constexpr double   MOTION_PRELOAD_PWM       = 200.0;   // 运动全周期持续收带偏置（负号=收带）
+static constexpr double   SPOOL_PAYOUT_CAP_MIN     = 200.0;   // 放带效率不足时的保守上限：抑制空转堆松弛
+static constexpr double   SPOOL_PAYOUT_CAP_MAX     = 600.0;   // 放带效率良好时的上限：保证高速大跨度放带能力
+static constexpr double   SPOOL_PAYOUT_EFF_LOW     = 0.80;    // 放带效率低于该值压回保守上限
+static constexpr double   SPOOL_PAYOUT_EFF_HIGH    = 0.95;    // 放带效率高于该值才放开到 MAX
+static constexpr double   SPOOL_PWM_SAT            = 600.0;   // 收带侧判定需要大输出的阈值
+static constexpr double   SPOOL_PAYOUT_DETECT_PWM  = 250.0;   // 放带空转判定的最小 PID 输出（TL 等中等助力空转也要抓到）
+static constexpr double   SPOOL_ADC_SLACK          = 150.0;   // 低电流空转上限
+static constexpr double   SPOOL_ADC_TIGHT          = 220.0;   // 收带绷紧滞回阈值
+static constexpr double   SPOOL_ADC_STALL          = 500.0;   // 高阻堵转下限
+static constexpr double   SPOOL_MIN_MOVE_MM        = 0.35;    // 评估窗口内带子几乎未动
+static constexpr uint32_t SPOOL_EVAL_INTERVAL_MS   = 80;      // 评估窗最小间隔
+static constexpr uint32_t SPOOL_EVAL_STALE_MS      = 250;     // 目标长时间不变时的兜底评估间隔
+static constexpr double   SPOOL_EVAL_MIN_DTGT      = 0.05;    // 目标变化触发评估的门槛
+static constexpr int      SPOOL_HITS_TO_ENTER      = 3;       // 连续 3 窗才进入异常态
+static constexpr uint32_t SPOOL_RECOVERY_TIMEOUT_MS = 15000;  // 空转回收超时兜底（给足重建时间）
+static constexpr double   SPOOL_FREEREEL_PWM       = 150.0;   // 放带空转时仅保留小助力克服盘摩擦
+static constexpr double   SPOOL_PROBE_LEVELS[]     = {150.0, 250.0, 350.0, 450.0};  // 阶梯试探档位
+static constexpr int      SPOOL_PROBE_LEVEL_COUNT  = 4;
+static constexpr uint32_t SPOOL_PROBE_INTERVAL_MS  = 80;      // 每档一窗，逐档试探
+static constexpr int      SPOOL_EXIT_MOVE_HITS     = 2;       // 退出空转需连续 2 窗带子持续被拉出
+static constexpr double   SPOOL_ROLE_DTGT_MM       = 0.4;     // 评估窗内判定放/收角色的带长需求门槛
+static constexpr double   SPOOL_SLOW_DTGT_MM       = 0.6;     // 判定放带能力不足的最小几何需求
+static constexpr double   SPOOL_SLOW_EFF           = 0.80;    // 实际出带/几何需求低于该比值视为能力不足
+static constexpr double   SPOOL_SLOW_EFF_EXIT      = 0.90;    // 恢复效率滞回门槛
+static constexpr int      SPOOL_SLOW_HITS          = 3;       // 连续 3 窗才进入能力不足
+static constexpr double   SPOOL_DEBT_LIMIT_MM      = 5.0;     // 放带欠账超过该值判定盘口失稳，压低助力
+static constexpr double   SPOOL_DEBT_CLEAR_MM      = 3.0;     // 欠账消化到该值以内才允许退出 PayOutSlow
+static constexpr double   SPOOL_DEBT_CAP_PWM       = 160.0;   // 欠账期间保留小助力维持盘口咬合，禁止完全断电
+static constexpr double   SPOOL_DEBT_STABLE_MM     = 0.3;     // 连续评估窗欠账增量小于该值视为不再扩大
+static constexpr double   SPOOL_TAKEUP_ERROR_MM    = 3.0;     // 收带松弛回收的误差门槛
+static constexpr double   SPOOL_TAKEUP_YIELD_PWM   = 600.0;   // 让步期收带方向输出上限（绝对值，由全局协调器启用）
+
 //------------------------------------------------------
 //------------------------------------------------------ Core utility functions
 //------------------------------------------------------
@@ -260,6 +300,7 @@ double MotorUnit::getPositionError() {
 // Recomputes the PID and drives the output
 double MotorUnit::recomputePID() {
     samplingHold.reset();
+    resetIdleHold();
     _commandPWM = positionPID.getOutput(getPosition(), setpoint);
 
     motor.runAtPWM(_commandPWM);
@@ -267,9 +308,347 @@ double MotorUnit::recomputePID() {
     return _commandPWM;
 }
 
+const char* MotorUnit::getSpoolStateName(SpoolState state) {
+    switch (state) {
+        case SpoolState::PayOutSlack: return "PayOutSlack";
+        case SpoolState::TakeUpSlack: return "TakeUpSlack";
+        case SpoolState::StallHighR:  return "StallHighR";
+        case SpoolState::PayOutSlow:  return "PayOutSlow";
+        default:                      return "Normal";
+    }
+}
+
+void MotorUnit::resetSpoolState() {
+    spoolState                = SpoolState::Normal;
+    spoolStateSinceMs         = 0;
+    spoolLastEvalMs           = 0;
+    spoolLastEvalPos          = 0.0;
+    spoolLastEvalTarget       = 0.0;
+    spoolLastDeltaPos         = 0.0;
+    spoolRawPWM               = 0.0;
+    spoolPayoutEff            = 1.0;
+    spoolEffValid             = false;
+    spoolPayoutDebt           = 0.0;
+    spoolDebtStable           = true;
+    spoolPayOutHits           = 0;
+    spoolTakeUpHits           = 0;
+    spoolStallHits            = 0;
+    spoolSlowHits             = 0;
+    spoolRecoveryTimedOutFlag = false;
+    spoolLastPayoutCap        = 0.0;
+    spoolTakeupLimitPwm       = 0.0;
+    spoolTakeupOffset         = 0.0;
+    spoolLastProbeMs          = 0;
+    spoolMoveOutHits          = 0;
+    spoolProbeCount           = 0;
+    spoolProbeStep            = 0;
+    spoolProbeActive          = false;
+}
+
+// 运动状态下的绕线盘感知控制：先算 PID，再按带子实际位移/电流判定状态并限幅。
+// 仅由 Maslow_::recomputePID()（Jog/Cycle/Hold）调用；校准流程仍用普通 recomputePID()。
+double MotorUnit::recomputeMotionPID() {
+    samplingHold.reset();
+    resetIdleHold();
+    const double pos    = getPosition();
+    const double err    = pos - setpoint;
+    // spoolRawPWM 保留纯位置环输出，供状态机判断几何上是否要求大幅收/放带
+    spoolRawPWM         = positionPID.getOutput(pos, setpoint);
+    // 持续收带偏置：让四带在运动全周期都保持低而稳定的张力，避免放带侧掉进零张力死区
+    _commandPWM         = spoolRawPWM - MOTION_PRELOAD_PWM;
+    // 仅在 Cycle/Jog 更新绕线盘状态机；Idle/Hold 切换时立即清空状态，
+    // 避免退出运动瞬间残留的 spoolRawPWM 误触发 PayOutSlack 且因不再评估而冻结。
+    const bool motionRunning = (sys.state() == State::Cycle || sys.state() == State::Jog);
+    if (motionRunning) {
+        applySpoolControl(millis(), err);
+    } else {
+        resetSpoolState();
+    }
+    // 输出约束必须每个控制周期执行：applySpoolControl 只在评估窗更新状态，
+    // 若把限幅放在窗口内，其余周期的 PID 满输出会绕过约束继续主动推带、堆松弛。
+    // 1) 放带上限按实测效率闭环：效率越低越要压紧，避免误差越大越堆松弛。
+    //    尚未实测到有效放带窗时保守取 MIN，确认出带顺畅才放开到 MAX。
+    double payoutCap = SPOOL_PAYOUT_CAP_MIN;
+    if (spoolEffValid && spoolPayoutEff >= SPOOL_PAYOUT_EFF_HIGH) {
+        payoutCap = SPOOL_PAYOUT_CAP_MAX;
+    } else if (spoolEffValid && spoolPayoutEff > SPOOL_PAYOUT_EFF_LOW) {
+        const double ratio = (spoolPayoutEff - SPOOL_PAYOUT_EFF_LOW) /
+                             (SPOOL_PAYOUT_EFF_HIGH - SPOOL_PAYOUT_EFF_LOW);
+        payoutCap = SPOOL_PAYOUT_CAP_MIN + ratio * (SPOOL_PAYOUT_CAP_MAX - SPOOL_PAYOUT_CAP_MIN);
+    }
+    spoolLastPayoutCap = payoutCap;
+    if (_commandPWM > payoutCap) {
+        _commandPWM = payoutCap;
+    }
+    // 2) 已进入放带空转：常态小助力，试探窗内按阶梯档位短暂加力尝试把带子拉出
+    //    收带侧不做电流退让：放带轴的带子靠收带侧牵引拽出，削弱收带会恶化放带能力
+    if (spoolState == SpoolState::PayOutSlack) {
+        const double slackCap = spoolProbeActive
+                                    ? SPOOL_PROBE_LEVELS[std::min(spoolProbeStep, SPOOL_PROBE_LEVEL_COUNT - 1)]
+                                    : SPOOL_FREEREEL_PWM;
+        if (_commandPWM > slackCap) {
+            _commandPWM = slackCap;
+        }
+    }
+    // 3) 放带欠账保护：压低本轴推带输出以免继续堆松弛，但必须保留小助力维持盘口咬合。
+    //    完全断电会让带子只能靠被动拖拽放出，出带率低于几何需求，欠账只增不减并卡死。
+    if (spoolPayoutDebt > SPOOL_DEBT_LIMIT_MM && _commandPWM > SPOOL_DEBT_CAP_PWM) {
+        _commandPWM = SPOOL_DEBT_CAP_PWM;
+    }
+    // 4) 收带让步限幅：全局协调器检测到放带轴欠账时，让收带轴允许带长暂时偏长，
+    //    切断「放带欠账 → 收带满拽 → 差模拉偏工具头」的转化路径，避免四轴对峙。
+    if (spoolTakeupLimitPwm < 0.0 && _commandPWM < spoolTakeupLimitPwm) {
+        _commandPWM = std::max(spoolTakeupLimitPwm, -SPOOL_TAKEUP_YIELD_PWM);
+    }
+    motor.runAtPWM(_commandPWM);
+    return _commandPWM;
+}
+
+void MotorUnit::applySpoolControl(uint32_t now, double positionError) {
+    const double pos = getPosition();
+    if (spoolLastEvalMs == 0) {
+        spoolLastEvalMs     = now;
+        spoolLastEvalPos    = pos;
+        spoolLastEvalTarget = setpoint;
+        return;
+    }
+    // 评估窗跟随 setpoint 变化触发，避免固定 80ms 时钟与约 100ms 位置更新节拍拍频错开，
+    // 产生 dTgt=0 的空窗把连续异常计数清零（TL/BR 短暂空转漏判的直接原因）。
+    const uint32_t elapsed       = now - spoolLastEvalMs;
+    const bool     targetChanged = fabs(setpoint - spoolLastEvalTarget) > SPOOL_EVAL_MIN_DTGT;
+    if (elapsed < SPOOL_EVAL_INTERVAL_MS ||
+        (!targetChanged && elapsed < SPOOL_EVAL_STALE_MS)) {
+        return;
+    }
+    spoolLastDeltaPos        = pos - spoolLastEvalPos;
+    const double dTgt        = setpoint - spoolLastEvalTarget;  // 本窗几何要求的带长变化
+    spoolLastEvalMs          = now;
+    spoolLastEvalPos         = pos;
+    spoolLastEvalTarget      = setpoint;
+    const double adc         = getMotorCurrent();
+    const double rawPwm      = spoolRawPWM;
+    const bool   lowCurrent  = adc < SPOOL_ADC_SLACK;
+    const bool   lowMove     = fabs(spoolLastDeltaPos) < SPOOL_MIN_MOVE_MM;
+    // 角色由几何带长需求决定：放带轴 / 收带轴，不依赖 PWM 或 PID 参数
+    const bool   wantPayout  = dTgt > SPOOL_ROLE_DTGT_MM;
+    const bool   wantTakeup  = dTgt < -SPOOL_ROLE_DTGT_MM;
+    // 放带效率 = 实际出带 / 几何需求；<1 表示带子被拉出的速度跟不上几何
+    const bool   effUsable   = wantPayout && dTgt > SPOOL_SLOW_DTGT_MM;
+    const double eff         = effUsable ? std::max(0.0, spoolLastDeltaPos / dTgt) : 1.0;
+    if (effUsable) {
+        spoolPayoutEff = eff;
+        spoolEffValid  = true;
+    }
+    // 放带欠账：盘空转导致带子比几何目标少放出的量。
+    // 放带阶段实时跟踪；转为收带后冻结并按实际收回量逐窗抵消，
+    // 这样反转瞬间仍看得到此前的欠账，用于张力重建与全局倍率裁决。
+    const double prevDebt = spoolPayoutDebt;
+    if (wantPayout || (!wantTakeup && rawPwm > 0)) {
+        const double instantDebt = std::max(0.0, setpoint - pos);
+        // 出带效率恢复到滞回门槛以上且带子确实在动时按窗消化历史欠账。
+        // 不再要求 lowCurrent：欠账期间保留小助力维持咬合，电流未必低于空转阈值。
+        const double decay = (effUsable && eff >= SPOOL_SLOW_EFF_EXIT &&
+                              spoolLastDeltaPos > SPOOL_MIN_MOVE_MM) ? 1.0 : 0.0;
+        spoolPayoutDebt = std::max(instantDebt, spoolPayoutDebt - decay);
+    } else if (wantTakeup) {
+        spoolPayoutDebt = std::max(0.0, spoolPayoutDebt + std::min(0.0, spoolLastDeltaPos));
+    }
+    spoolDebtStable = (spoolPayoutDebt <= prevDebt + SPOOL_DEBT_STABLE_MM);
+
+    // 收带让步记账：限幅生效期间累计"少收量"（要求收 |dTgt| 实际只收 |dpos|）；
+    // 限幅解除后收带追回目标时，每窗多收的量用于冲抵账目，最终归零。
+    if (spoolTakeupLimitPwm < 0.0 && wantTakeup) {
+        spoolTakeupOffset += std::max(0.0, spoolLastDeltaPos - dTgt);
+    } else if (spoolTakeupLimitPwm >= 0.0 && spoolTakeupOffset > 0.0 && wantTakeup &&
+               spoolLastDeltaPos < dTgt) {
+        spoolTakeupOffset = std::max(0.0, spoolTakeupOffset + (spoolLastDeltaPos - dTgt));
+    }
+
+    auto enterState = [&](SpoolState next) {
+        spoolState                = next;
+        spoolStateSinceMs         = now;
+        spoolRecoveryTimedOutFlag = false;
+        spoolPayOutHits           = 0;
+        spoolTakeUpHits           = 0;
+        spoolStallHits            = 0;
+        spoolSlowHits             = 0;
+        spoolMoveOutHits          = 0;
+        spoolProbeCount           = 0;
+        spoolProbeActive          = false;
+        spoolDebtStable           = true;
+        // 下一评估窗立即发第一档 150，逐档试探
+        spoolProbeStep            = next == SpoolState::PayOutSlack ? SPOOL_PROBE_LEVEL_COUNT - 1 : 0;
+        spoolLastProbeMs          = now - SPOOL_PROBE_INTERVAL_MS;
+    };
+    auto leaveState = [&]() {
+        spoolState                = SpoolState::Normal;
+        spoolStateSinceMs         = 0;
+        spoolRecoveryTimedOutFlag = false;
+        spoolPayOutHits           = 0;
+        spoolTakeUpHits           = 0;
+        spoolStallHits            = 0;
+        spoolSlowHits             = 0;
+        spoolMoveOutHits          = 0;
+        spoolProbeCount           = 0;
+        spoolProbeStep            = 0;
+        spoolProbeActive          = false;
+        spoolPayoutEff            = 1.0;
+        spoolDebtStable           = true;
+    };
+
+    if (spoolState == SpoolState::Normal) {
+        // 放带轴空转：几何要求放带 + 足够推带输出（含 TL 中等助力）+ 低电流 + 带长不变
+        if (effUsable && rawPwm > SPOOL_PAYOUT_DETECT_PWM && lowCurrent && lowMove) {
+            if (++spoolPayOutHits >= SPOOL_HITS_TO_ENTER) {
+                enterState(SpoolState::PayOutSlack);
+                return;
+            }
+        } else {
+            spoolPayOutHits = 0;
+        }
+        // 放带轴能力不足：带在动但出带速率明显低于几何需求；或欠账已攒到阈值
+        // （欠账通道只需 1 窗，避免像 B 段那样等 e 攒到 −12mm 才被动暴露）
+        if (wantPayout && dTgt > SPOOL_SLOW_DTGT_MM && lowCurrent &&
+            spoolLastDeltaPos > SPOOL_MIN_MOVE_MM &&
+            (eff < SPOOL_SLOW_EFF || spoolPayoutDebt > SPOOL_DEBT_LIMIT_MM)) {
+            if (++spoolSlowHits >= (spoolPayoutDebt > SPOOL_DEBT_LIMIT_MM ? 1 : SPOOL_SLOW_HITS)) {
+                enterState(SpoolState::PayOutSlow);
+                return;
+            }
+        } else {
+            spoolSlowHits = 0;
+        }
+        // 收带轴松弛回收：几何要求收带 + 低电流 + 带长误差偏大
+        if (wantTakeup && rawPwm < -SPOOL_PWM_SAT && lowCurrent && positionError > SPOOL_TAKEUP_ERROR_MM) {
+            if (++spoolTakeUpHits >= SPOOL_HITS_TO_ENTER) {
+                enterState(SpoolState::TakeUpSlack);
+                return;
+            }
+        } else {
+            spoolTakeUpHits = 0;
+        }
+        // 收带轴高阻堵转：高电流 + 带子不动（仅诊断，不豁免保护）
+        if (wantTakeup && rawPwm < -SPOOL_PWM_SAT && adc > SPOOL_ADC_STALL && lowMove) {
+            if (++spoolStallHits >= SPOOL_HITS_TO_ENTER) {
+                enterState(SpoolState::StallHighR);
+                return;
+            }
+        } else {
+            spoolStallHits = 0;
+        }
+        return;
+    }
+
+    if (spoolState == SpoolState::PayOutSlack) {
+        // 实际限幅在 recomputeMotionPID() 每周期执行；这里负责阶梯试探、滞回退出与超时标记。
+        const bool movedOut = spoolLastDeltaPos > SPOOL_MIN_MOVE_MM;
+        const String label  = Maslow.axis_id_to_label(_encoderAddress);
+        // 上一窗口试探脉冲若已把带子拉出 → 脱困成功，立即恢复自适应闭环
+        if (spoolProbeActive) {
+            spoolProbeActive = false;
+            if (movedOut) {
+                log_info("SPOOLDIAG escape axis=" << label.c_str() << " reason=probe"
+                         << " e=" << positionError << " pwm=" << _commandPWM << " adc=" << adc
+                         << " dpos=" << spoolLastDeltaPos << " probes=" << spoolProbeCount
+                         << " dur=" << (now - spoolStateSinceMs) << "ms");
+                leaveState();
+                return;
+            }
+        }
+        // 退出滞回：连续 N 窗带子持续被拉出才退出，避免单窗毛刺造成 150/200 抖动
+        if (movedOut) {
+            if (++spoolMoveOutHits >= SPOOL_EXIT_MOVE_HITS) {
+                log_info("SPOOLDIAG escape axis=" << label.c_str() << " reason=move"
+                         << " e=" << positionError << " pwm=" << _commandPWM << " adc=" << adc
+                         << " dpos=" << spoolLastDeltaPos << " probes=" << spoolProbeCount
+                         << " dur=" << (now - spoolStateSinceMs) << "ms");
+                leaveState();
+                return;
+            }
+        } else {
+            spoolMoveOutHits = 0;
+        }
+        // 几何不再要求放带，或推带输出已降到空转判定门槛以下 → 恢复正常闭环
+        if (!wantPayout || rawPwm < SPOOL_PAYOUT_DETECT_PWM) {
+            leaveState();
+            return;
+        }
+        // 阶梯试探：150→250→350→450 逐档循环，每档一窗；有响应即停并退出
+        if (now - spoolLastProbeMs >= SPOOL_PROBE_INTERVAL_MS) {
+            spoolLastProbeMs = now;
+            spoolProbeActive = true;
+            spoolProbeStep   = (spoolProbeStep + 1) % SPOOL_PROBE_LEVEL_COUNT;
+            ++spoolProbeCount;
+            log_info("SPOOLDIAG probe axis=" << label.c_str()
+                     << " step=" << spoolProbeStep
+                     << " pwm=" << SPOOL_PROBE_LEVELS[spoolProbeStep]
+                     << " e=" << positionError << " adc=" << adc
+                     << " dpos=" << spoolLastDeltaPos << " dur=" << (now - spoolStateSinceMs) << "ms");
+        }
+        if (now - spoolStateSinceMs > SPOOL_RECOVERY_TIMEOUT_MS) {
+            spoolRecoveryTimedOutFlag = true;
+        }
+        return;
+    }
+
+    if (spoolState == SpoolState::PayOutSlow) {
+        const String label = Maslow.axis_id_to_label(_encoderAddress);
+        // 带子彻底不动且低电流 → 升级为空转处理
+        if (lowCurrent && lowMove && dTgt > SPOOL_SLOW_DTGT_MM) {
+            if (++spoolPayOutHits >= SPOOL_HITS_TO_ENTER) {
+                log_info("SPOOLDIAG escalate axis=" << label.c_str()
+                         << " from=PayOutSlow to=PayOutSlack e=" << positionError
+                         << " adc=" << adc << " t=" << now);
+                enterState(SpoolState::PayOutSlack);
+                return;
+            }
+        } else {
+            spoolPayOutHits = 0;
+        }
+        // 出带效率恢复且欠账不再扩大，或几何不再要求放带 → 连续 2 窗后退出。
+        // 长放带路径在反转前不可能把 debt 清零，不能以 debt<=阈值 作为唯一退出条件。
+        const bool debtRecovering = spoolDebtStable || spoolPayoutDebt <= SPOOL_DEBT_CLEAR_MM;
+        if (!wantPayout || (eff >= SPOOL_SLOW_EFF_EXIT && debtRecovering)) {
+            if (++spoolMoveOutHits >= SPOOL_EXIT_MOVE_HITS) {
+                log_info("SPOOLDIAG escape axis=" << label.c_str() << " reason=eff"
+                         << " eff=" << eff << " e=" << positionError
+                         << " dur=" << (now - spoolStateSinceMs) << "ms");
+                leaveState();
+                return;
+            }
+        } else {
+            spoolMoveOutHits = 0;
+        }
+        if (now - spoolStateSinceMs > SPOOL_RECOVERY_TIMEOUT_MS) {
+            spoolRecoveryTimedOutFlag = true;
+        }
+        return;
+    }
+
+    if (spoolState == SpoolState::TakeUpSlack) {
+        // 允许满输出收带回收松弛；等待电流上升（带子绷紧）或误差回落
+        if (adc >= SPOOL_ADC_TIGHT || fabs(positionError) < SPOOL_TAKEUP_ERROR_MM || rawPwm >= -SPOOL_PWM_SAT) {
+            leaveState();
+            return;
+        }
+        if (now - spoolStateSinceMs > SPOOL_RECOVERY_TIMEOUT_MS) {
+            spoolRecoveryTimedOutFlag = true;
+        }
+        return;
+    }
+
+    if (spoolState == SpoolState::StallHighR) {
+        // 高阻堵转只做标记，输出与保护逻辑保持原样
+        if (adc < SPOOL_ADC_STALL || !lowMove) {
+            leaveState();
+        }
+    }
+}
+
 // 锁定参考采样保持：阻尼位置反馈，输出连续、带斜率限制、最小驱动补偿，
 // 使用上一拍保持输出作为初值，避免切入时力矩跳变。
 bool MotorUnit::recomputeCalibrationSamplingHold() {
+    resetIdleHold();
     if (!encoderFeedbackFresh(millis()) ||
         !samplingHold.update(static_cast<uint32_t>(encoderDiagnosticLastTime), getPosition(), setpoint, _commandPWM)) {
         stop();
@@ -277,6 +656,38 @@ bool MotorUnit::recomputeCalibrationSamplingHold() {
     }
     _commandPWM = std::lround(samplingHold.output());
     // 直接使用已补偿的占空比，避免 runAtPWM 再叠加一次最小驱动量。
+    motor.runAtSpeed(_commandPWM < 0 ? BACKWARD : FORWARD, static_cast<uint16_t>(std::abs(_commandPWM)));
+    return true;
+}
+
+// 空闲/暂停时维持低幅带张力：不沿用运动时的旧目标（避免停机瞬间猛拉），
+// 而是以进入该状态瞬间的实测带长为参考，用阻尼环 + 恒定微收带偏置柔性保持。
+// 位置环负责抵消偏置带来的缓慢位移，偏置负责防止高阻滑行导致带子松弛。
+void MotorUnit::resetIdleHold() {
+    idleHoldActive = false;
+    idleHoldController.reset();
+}
+
+bool MotorUnit::holdIdleReference(uint32_t now) {
+    if (!encoderFeedbackFresh(now)) {
+        stop();
+        return false;
+    }
+    if (!idleHoldActive) {
+        setpoint = getPosition();
+        positionPID.reset();
+        idleHoldController.reset();
+        resetSpoolState();  // 切入空闲柔性保持时清空绕线盘状态，避免旧状态冻结
+        idleHoldActive = true;
+    }
+    if (!idleHoldController.update(now, getPosition(), setpoint, _commandPWM)) {
+        stop();
+        return false;
+    }
+    constexpr double idlePreloadPWM = 60.0;   // 负号 = 收带方向
+    constexpr double idleMaxPWM     = 200.0;
+    const double     drive = std::max(-idleMaxPWM, std::min(idleMaxPWM, idleHoldController.output() - idlePreloadPWM));
+    _commandPWM = std::lround(drive);
     motor.runAtSpeed(_commandPWM < 0 ? BACKWARD : FORWARD, static_cast<uint16_t>(std::abs(_commandPWM)));
     return true;
 }
@@ -550,6 +961,8 @@ double MotorUnit::getCurrent() {
 void MotorUnit::stop() {
     motor.stop();
     _commandPWM       = 0;
+    resetSpoolState();
+    resetIdleHold();
     calibrationHoldPwm = 0;
     calibrationRampActive = false;
     samplingHold.reset();
@@ -628,6 +1041,7 @@ void MotorUnit::reset() {
 // Call this after a hard stop to prevent residual I-term motion.
 void MotorUnit::resetPID() {
     positionPID.reset();
+    resetSpoolState();
 }
 
 // 重新建立编码器零位。

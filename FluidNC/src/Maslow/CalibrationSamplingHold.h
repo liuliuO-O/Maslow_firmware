@@ -15,6 +15,7 @@ constexpr double maxSlewPWMPerSecond = 2500.0;
 
 class Controller {
 public:
+    explicit Controller(double driveLimit = maxDrivePWM) : limitPWM(driveLimit) {}
     void reset() { initialized = false; }
     double output() const { return drive; }
 
@@ -29,7 +30,7 @@ public:
             lastPosition = position;
             reference = target;
             speed = 0;
-            drive = clamp(previousDrive, -maxDrivePWM, maxDrivePWM);
+            drive = clamp(previousDrive, -limitPWM, limitPWM);
             return true;
         }
         const uint32_t elapsed = now - lastTime;
@@ -46,7 +47,7 @@ public:
         // Keep the previous minimum-drive compensation continuous so there is no
         // output jump near zero.
         const double boost = clamp(effort / 150.0, -1.0, 1.0) * 75.0;
-        const double desired = clamp(effort * (948.0 / 1023.0) + boost, -maxDrivePWM, maxDrivePWM);
+        const double desired = clamp(effort * (948.0 / 1023.0) + boost, -limitPWM, limitPWM);
         const double change = maxSlewPWMPerSecond * seconds;
         drive = clamp(desired, drive - change, drive + change);
         lastTime = now;
@@ -61,5 +62,6 @@ private:
     bool initialized = false;
     uint32_t lastTime = 0;
     double lastPosition = 0, reference = 0, speed = 0, drive = 0;
+    double limitPWM     = maxDrivePWM;
 };
 }  // namespace MaslowCalibrationSamplingHold

@@ -5,6 +5,8 @@
 #include "Machine/MachineConfig.h"  // config->
 #include "Driver/localfs.h"
 #include "./Maslow/Maslow.h"
+#include <cerrno>
+#include <cstring>
 
 std::string FileStream::path() {
     return _fpath.c_str();
@@ -65,7 +67,10 @@ void FileStream::setup(const char* mode) {
     _fd = fopen(_fpath.c_str(), mode);
 
     if (!_fd) {
-        bool opening = strcmp(mode, "w");
+        int  openErrno = errno;
+        bool opening    = strcmp(mode, "w");
+        log_error("UPLDIAG fopen_fail path=" << _fpath.c_str() << " mode=" << mode << " errno=" << openErrno << " ("
+                                             << strerror(openErrno) << ")");
         log_verbose("Cannot " << (opening ? "open" : "create") << " file " << _fpath.c_str());
         throw opening ? Error::FsFailedOpenFile : Error::FsFailedCreateFile;
     }

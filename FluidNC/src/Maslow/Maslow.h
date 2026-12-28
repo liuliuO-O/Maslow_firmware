@@ -131,6 +131,7 @@ public:
     // watchdog fires spuriously and latches the red LED until a power cycle.
     volatile bool uploadInProgress = false;
     String axis_id_to_label(int axis_id);
+    String arm_to_label(int arm);
     void   safety_control();
     bool   axis_homed[4] = { false, false, false, false };
 
@@ -143,6 +144,9 @@ public:
     Calibration calibration;
 
     void getInfo();
+    bool idleHoldAllowed() const;
+    void holdIdleBeltTension();
+    void print_motion_tracking();
     bool telemetry_enabled = false;
     // TODO: probably need to use this for all fields in telemetry, but we'll try without first
     // SemaphoreHandle_t telemetry_mutex = xSemaphoreCreateMutex();

@@ -14,6 +14,10 @@
 #include <cstdlib>  // PSoc Required for labs
 #include <cmath>
 
+// 固件侧进给倍率：上位机 F 保持 2500 不变，运动速度提升为原来的 2 倍。
+// 放在 planner 统一入口，避免运动分段/圆弧插补重复缩放。
+static constexpr float MASLOW_FEED_MULTIPLIER = 2.0f;
+
 static plan_block_t* block_buffer = nullptr;  // A ring buffer for motion instructions
 static uint8_t       block_buffer_tail;       // Index of the block to process now
 static uint8_t       block_buffer_head;       // Index of the next block to be pushed
@@ -340,7 +344,7 @@ bool plan_buffer_line(float* target, plan_line_data_t* pl_data) {
     if (block->motion.rapidMotion) {
         block->programmed_rate = block->rapid_rate;
     } else {
-        block->programmed_rate = pl_data->feed_rate;
+        block->programmed_rate = pl_data->feed_rate * MASLOW_FEED_MULTIPLIER;
         if (block->motion.inverseTime) {
             block->programmed_rate *= block->millimeters;
         }

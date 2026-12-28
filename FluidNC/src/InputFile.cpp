@@ -40,6 +40,9 @@ float InputFile::percent_complete() {
 }
 
 void InputFile::ack(Error status) {
+    if (getLineNumber() == 1 || getLineNumber() % 50 == 0 || status != Error::Ok) {
+        log_info("RUNDIAG ack status=" << static_cast<int>(status) << " line=" << getLineNumber());
+    }
     if (status != Error::Ok) {
         log_error(static_cast<int>(status) << " (" << errorString(status) << ") in " << path() << " at line " << getLineNumber());
         if (status != Error::GcodeUnsupportedCommand) {
@@ -64,6 +67,11 @@ Channel* InputFile::pollLine(char* line) {
     // if line is null.
     if (!_readyNext || !line) {
         return nullptr;
+    }
+    static bool firstPoll = false;
+    if (!firstPoll) {
+        firstPoll = true;
+        log_info("RUNDIAG pollLine first file=" << path());
     }
     switch (auto err = readLine(line, Channel::maxLine)) {
         case Error::Ok: {
@@ -121,6 +129,7 @@ const char* InputFile::getMotionCommandString() {
 }
 
 InputFile::~InputFile() {
+    log_info("RUNDIAG InputFile dtor line=" << _line_num);
     _progress         = "";
     _current_line_num = 0;
 }

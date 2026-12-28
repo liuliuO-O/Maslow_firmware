@@ -335,7 +335,9 @@ namespace WebUI {
         if ((err = openFile(fs, parameter, auth_level, out, theFile)) != Error::Ok) {
             return err;
         }
-        allChannels.registration(theFile);
+        allChannels.registrationFront(theFile);
+        log_info("RUNDIAG runFile registered path=" << theFile->path()
+                 << " state=" << static_cast<int>(sys.state()));
 
         //report_realtime_status(out);
         return Error::Ok;

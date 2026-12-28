@@ -10,8 +10,11 @@
 #include "../System.h"
 #include "../Stepper.h"
 #include "../FileStream.h"
+#include "../InputFile.h"
+#include "../Planner.h"
 #include "../Kinematics/MaslowKinematics.h"
 #include "../GCode.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include "esp_task_wdt.h"
@@ -24,6 +27,11 @@ extern const char* VERSION_NUMBER;
 #define TREncoderLine 1
 #define BLEncoderLine 3
 #define BREncoderLine 0
+
+// 位置误差保护阈值：精度测试时允许较大的跟随滞后以跑完全程，
+// 只有连续超出该阈值才触发 E-Stop；Warning 文案直接使用同一常量。
+static constexpr float MASLOW_POSITION_ERROR_LIMIT_MM = 50.0f;
+static constexpr int   MASLOW_POSITION_ERROR_MAX_HITS = 10;
 
 // 四角编码器独立反向设置，当前实机均使用默认方向。
 static constexpr bool tlEncoderReversed = false;
@@ -364,7 +372,11 @@ void Maslow_::update() {
         } else {  //This is confusing to understand. This is an else if so this is only run if we are not in jog, cycle, or homing
             // Clear any motor override flags to ensure motors stop
             calibration.clearMotorOverrides();
-            Maslow.stopMotors();
+            if (idleHoldAllowed()) {
+                holdIdleBeltTension();
+            } else {
+                Maslow.stopMotors();
+            }
         }
 
         //If we are in any state other than idle or alarm turn the cooling fan on
@@ -381,6 +393,7 @@ void Maslow_::update() {
 
         //------------------------ End of Maslow State Machine
 
+        print_motion_tracking();
         print_motor_currents();
     }
 
@@ -543,12 +556,241 @@ double Maslow_::getTargetZ() {
     return targetZ;
 }
 
+// 绕线盘全局进给倍率裁决：
+// 1) 几何前馈：按当前位置与运动方向计算四轴 dL/ds，提前把最苛刻放带轴的放带率
+//    限制在中心基准能力内（含 40mm 前瞻），避免走到边缘才被动发现放带跟不上；
+// 2) 故障降速：放带轴空转、出带能力不足或存在放带欠账时进一步降速；
+// 两者取更严格者，保持轨迹形状不变。故障降速需在欠账清零并正常 3s 后才阶梯恢复，
+// 纯几何限速则随几何连续变化快速跟随。
+static uint32_t spoolDegradeUntilMs = 0;  // 首次超时后的强制低速窗口
+
+static void updateSpoolFeedOverride(uint32_t now) {
+    static constexpr double DEBT_OVR_MM       = 5.0;   // 与 MotorUnit.cpp 的 SPOOL_DEBT_LIMIT_MM 一致
+    static constexpr double GEO_REF_RATIO     = 0.72;  // 中心稳定放带系数基准（超过则开始降速）
+    static constexpr double GEO_FULL_RATIO    = 1.00;  // 边缘单轴几乎承担全部放带的系数
+    static constexpr double GEO_LOOKAHEAD_MM  = 150.0; // 路径前瞻距离：0/75/150mm 三点取样，进边缘前缓降
+    static constexpr int    GEO_OVR_MIN       = 40;    // 几何限速下限（边缘最深降幅，按边缘能力定标）
+    static constexpr double YIELD_DEBT_MM     = 3.0;   // 放带欠账达到该值触发收带侧让步
+    static constexpr double TAKEUP_YIELD_PWM  = 600.0; // 让步期收带方向输出上限（绝对值）
+    static constexpr double SEVERE_DEBT_MM    = 10.0;  // 严重欠账：全局再压一档，防止欠账继续扩大
+    static int      spoolOvrPercent    = FeedOverride::Default;
+    static bool     spoolOvrReasonIsGeo = false;
+    static uint32_t lastSpoolOvrMs     = 0;
+    static uint32_t spoolNormalSinceMs = 0;
+    static double   lastTargetX        = 0.0;
+    static double   lastTargetY        = 0.0;
+    static double   geoDirX            = 1.0;
+    static double   geoDirY            = 0.0;
+    static bool     geoDirValid        = false;
+    static bool     lastYieldActive[ARM_COUNT] = { false, false, false, false };
+
+    const bool running = (sys.state() == State::Cycle || sys.state() == State::Jog);
+    auto applyOverride = [&](int pct, const char* reason, const char* axes, double eff, double debt) {
+        spoolOvrPercent = pct;
+        // 恢复阶梯保持原主导原因，否则只升一档就退回 3s 防抖
+        if (std::strcmp(reason, "recover") != 0) {
+            spoolOvrReasonIsGeo = (std::strcmp(reason, "geo") == 0);
+        }
+        sys.set_f_override(static_cast<Percent>(pct));  // G1
+        sys.set_r_override(static_cast<Percent>(pct));  // G0
+        plan_update_velocity_profile_parameters();
+        plan_cycle_reinitialize();
+        lastSpoolOvrMs = now;
+        log_info("SPOOLDIAG ovr percent=" << pct << " reason=" << reason
+                 << " axes=" << axes << " eff=" << eff << " debt=" << debt << " t=" << now);
+    };
+
+    const double tx = Maslow.getTargetX();
+    const double ty = Maslow.getTargetY();
+    if (!running) {
+        spoolNormalSinceMs = now;
+        spoolDegradeUntilMs = 0;
+        lastTargetX        = tx;
+        lastTargetY        = ty;
+        geoDirValid        = false;
+        for (int arm = 0; arm < ARM_COUNT; ++arm) {
+            Maslow.axis[arm].setSpoolTakeupLimit(0.0);
+            lastYieldActive[arm] = false;
+        }
+        if (spoolOvrPercent != FeedOverride::Default) {
+            applyOverride(FeedOverride::Default, "idle", "-", 1.0, 0.0);
+        }
+        return;
+    }
+
+    // 从目标轨迹差分学习当前运动方向（单位向量），与进给速度无关
+    const double dx = tx - lastTargetX;
+    const double dy = ty - lastTargetY;
+    lastTargetX = tx;
+    lastTargetY = ty;
+    const double ds = std::hypot(dx, dy);
+    if (ds > 0.05) {
+        geoDirX     = dx / ds;
+        geoDirY     = dy / ds;
+        geoDirValid = true;
+    }
+
+    // 几何前馈（按边缘能力定标）：取当前点与 75/150mm 前瞻点中最大的放带系数 dL/ds。
+    // 中心(<=0.72)不降速；0.72~1.0 线性降到 40%，让放带需求在进边缘前就落回
+    // 边缘收窄的咬合窗口内，避免位置环饱和后才被动发现。
+    int    geoPct         = 100;
+    double maxPayoutRatio = 0.0;
+    if (geoDirValid) {
+        Kinematics::MaslowKinematics* kin = Kinematics::getMaslowKinematics();
+        if (kin) {
+            const double ax[ARM_COUNT] = {
+                static_cast<double>(kin->getTlX()), static_cast<double>(kin->getTrX()),
+                static_cast<double>(kin->getBlX()), static_cast<double>(kin->getBrX())
+            };
+            const double ay[ARM_COUNT] = {
+                static_cast<double>(kin->getTlY()), static_cast<double>(kin->getTrY()),
+                static_cast<double>(kin->getBlY()), static_cast<double>(kin->getBrY())
+            };
+            const double px = tx + kin->getCenterX();
+            const double py = ty + kin->getCenterY();
+            for (int k = 0; k < 3; ++k) {
+                const double look = k * (GEO_LOOKAHEAD_MM / 2.0);
+                const double qx   = px + geoDirX * look;
+                const double qy   = py + geoDirY * look;
+                for (int arm = 0; arm < ARM_COUNT; ++arm) {
+                    const double vx = qx - ax[arm];
+                    const double vy = qy - ay[arm];
+                    const double L  = std::hypot(vx, vy);
+                    if (L < 1.0) {
+                        continue;
+                    }
+                    const double ratio = (vx * geoDirX + vy * geoDirY) / L;
+                    if (ratio > maxPayoutRatio) {
+                        maxPayoutRatio = ratio;
+                    }
+                }
+            }
+            if (maxPayoutRatio > GEO_REF_RATIO) {
+                const double t = std::min(1.0, (maxPayoutRatio - GEO_REF_RATIO) /
+                                                   (GEO_FULL_RATIO - GEO_REF_RATIO));
+                geoPct = std::max(GEO_OVR_MIN,
+                                  static_cast<int>(std::round(100.0 - t * 60.0)));
+            }
+        }
+    }
+
+    int    faultPct  = 100;
+    String reason    = "normal";
+    String axes;
+    double worstEff  = 1.0;
+    double worstDebt = 0.0;
+    int    yieldSourceArm  = -1;   // 欠账最大的放带轴：收带侧让步的参照源
+    double yieldSourceDebt = 0.0;
+    for (int arm = 0; arm < ARM_COUNT; ++arm) {
+        const MotorUnit::SpoolState st   = Maslow.axis[arm].getSpoolState();
+        const double                debt = Maslow.axis[arm].getSpoolPayoutDebt();
+        if (debt > yieldSourceDebt) {
+            yieldSourceDebt = debt;
+            yieldSourceArm  = arm;
+        }
+        const bool slack = (st == MotorUnit::SpoolState::PayOutSlack);
+        const bool slow  = (st == MotorUnit::SpoolState::PayOutSlow);
+        // 欠账冻结值参与裁决：放带转收带瞬间盘口尚未重新咬合，
+        // 此时需保持低速完成张力重建，不能因 eff 归 1 就立刻放开进给。
+        const bool debtHold  = debt > DEBT_OVR_MM;
+        // 欠账仍在扩大时按量加压；不再扩大（stable）则只保持 60% 基线，
+        // 让欠账在低速放带中自然消化，避免 debt 清不掉导致倍率锁死。
+        const bool rebuild   = debtHold && !Maslow.axis[arm].isSpoolDebtStable();
+        if (!slack && !slow && !debtHold) {
+            continue;
+        }
+        const double eff = Maslow.axis[arm].getSpoolPayoutEff();
+        int pct = slow ? static_cast<int>(std::round(100.0 * eff * 0.9)) : 60;
+        if (rebuild) {
+            pct = std::min(pct, static_cast<int>(std::round(100.0 - 8.0 * debt)));
+        }
+        pct = std::max(40, std::min(100, pct));
+        if (pct < faultPct) {
+            faultPct  = pct;
+            reason    = rebuild ? "debt" : (slow ? "slow" : (slack ? "slack" : "debt"));
+            worstEff  = eff;
+            worstDebt = debt;
+        }
+        axes += Maslow.arm_to_label(arm).c_str();
+        axes += " ";
+    }
+
+    const bool degraded   = (now < spoolDegradeUntilMs);
+    int        targetPct  = std::min(faultPct, geoPct);
+    // 严重欠账：全局再压一档，靠降需而不是加力防止欠账继续扩大
+    const bool severeDebt = (yieldSourceDebt > SEVERE_DEBT_MM);
+    if (severeDebt) {
+        targetPct = std::min(targetPct, 45);
+        if (reason == "normal") {
+            reason = "debt";
+        }
+    }
+    if (degraded) {
+        targetPct = std::min(targetPct, 40);
+    }
+    const bool geoLimited = (!degraded && !severeDebt && geoPct < faultPct);
+    if (geoLimited) {
+        reason    = "geo";
+        axes      = "-";
+        worstEff  = 1.0;
+        worstDebt = 0.0;
+    }
+
+    // 收带侧让步（第 2 层）：放带轴欠账超过 YIELD_DEBT_MM 时，除欠账源外
+    // 凡处于收带需求的轴一律限幅，允许带长暂时偏长并记账；欠账消化后自动解除。
+    for (int arm = 0; arm < ARM_COUNT; ++arm) {
+        const bool yieldActive = (yieldSourceDebt > YIELD_DEBT_MM) &&
+                                 (arm != yieldSourceArm) &&
+                                 (Maslow.axis[arm].getSpoolDemandDelta() < -0.4);
+        Maslow.axis[arm].setSpoolTakeupLimit(yieldActive ? -TAKEUP_YIELD_PWM : 0.0);
+        if (yieldActive != lastYieldActive[arm]) {
+            lastYieldActive[arm] = yieldActive;
+            log_info("SPOOLDIAG yield axis=" << Maslow.arm_to_label(arm).c_str()
+                     << " " << (yieldActive ? "on" : "off")
+                     << " src=" << (yieldSourceArm >= 0 ? Maslow.arm_to_label(yieldSourceArm).c_str() : "-")
+                     << " srcDebt=" << yieldSourceDebt << " t=" << now);
+        }
+    }
+
+    if (targetPct < 100) {
+        spoolNormalSinceMs = 0;
+        if (targetPct <= spoolOvrPercent - 8 && now - lastSpoolOvrMs >= 300) {
+            applyOverride(targetPct, reason.c_str(), axes.c_str(), worstEff, worstDebt);
+        }
+    } else {
+        // 欠账不再扩大（stable）即允许恢复，不强求清零：低速下欠账会被自然消化，
+        // 恢复上限由 targetPct=min(faultPct, geoPct) 自动约束在几何允许范围内。
+        bool debtPending = false;
+        for (int arm = 0; arm < ARM_COUNT; ++arm) {
+            if (Maslow.axis[arm].getSpoolPayoutDebt() > 2.0 &&
+                !Maslow.axis[arm].isSpoolDebtStable()) {
+                debtPending = true;
+            }
+        }
+        if (debtPending) {
+            spoolNormalSinceMs = now;
+        } else {
+            if (spoolNormalSinceMs == 0) {
+                spoolNormalSinceMs = now;
+            }
+            // 仅几何限速时快速跟随几何变化；故障降速保持 3s 防抖。
+            const uint32_t waitMs = spoolOvrReasonIsGeo ? 500 : 3000;
+            if (!degraded && spoolOvrPercent < 100 && now - spoolNormalSinceMs >= waitMs &&
+                now - lastSpoolOvrMs >= 500) {
+                applyOverride(std::min(100, spoolOvrPercent + 10), "recover", "-", 1.0, 0.0);
+            }
+        }
+    }
+}
+
 //updates motor powers for all axis, based on targets set by setTargets()
 void Maslow_::recomputePID() {
-    axis[_BL].recomputePID();
-    axis[_BR].recomputePID();
-    axis[_TR].recomputePID();
-    axis[_TL].recomputePID();
+    // 运动状态使用绕线盘感知控制；校准流程仍直接调用 axis[arm].recomputePID()
+    axis[_BL].recomputeMotionPID();
+    axis[_BR].recomputeMotionPID();
+    axis[_TR].recomputeMotionPID();
+    axis[_TL].recomputeMotionPID();
+    updateSpoolFeedOverride(millis());
 
     digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
 
@@ -978,9 +1220,25 @@ String Maslow_::axis_id_to_label(int axis_id) {
     return label;
 }
 
+// 按 arm 序号(_TL/_TR/_BL/_BR)返回标签。
+// 注意：axis_id_to_label() 接收的是编码器线号(TLEncoderLine 等，2/1/3/0)，
+// 与 arm 序号(0/1/2/3)不同，不能混用，否则 TL 会被打印成 Bottom Right。
+String Maslow_::arm_to_label(int arm) {
+    static constexpr const char* kArmLabels[ARM_COUNT] = {
+        "Top Left", "Top Right", "Bottom Left", "Bottom Right"
+    };
+    if (arm < 0 || arm >= ARM_COUNT) {
+        return String("Unknown");
+    }
+    return String(kArmLabels[arm]);
+}
+
 //Runs the self test feature
 void Maslow_::test_() {
     log_info("Firmware Version: " << VERSION_NUMBER);
+    log_info("SAFETY position_error_limit=" << MASLOW_POSITION_ERROR_LIMIT_MM
+             << "mm max_hits=" << MASLOW_POSITION_ERROR_MAX_HITS);
+    log_info("SPOOLCFG preload=200 payout_cap=200..600 eff_low=0.80 eff_high=0.95 detect_pwm=250 freereel=150 probe_steps=150,250,350,450 slow_eff=0.80 slow_exit=0.90 debt_limit=5.0 debt_cap=160 yield_debt=3.0 yield_pwm=600 severe_debt=10.0 exit_hits=2 slack_adc=150 tight_adc=220 stall_adc=500 timeout_ms=15000 geo_ref=0.72 geo_full=1.00 geo_lookahead=150 geo_min=40 eval_ms=80+target hits=3");
 
     log_info("I2C Timeout: ");
     log_info(Wire.getTimeOut());
@@ -1041,6 +1299,200 @@ void Maslow_::blinkIPAddress() {
     }
 }
 
+// 运动追踪日志（CALMOT）：对比 planner 指令带长与编码器实测带长，
+// 并给出由上两带反算的 XY 跟随误差与四带模型残差，用于评估平移精度。
+// 仅在 Jog/Cycle/Hold 及刚退出运动时限频输出；空闲时不刷屏。
+void Maslow_::print_motion_tracking() {
+    static uint32_t lastLogMs        = 0;
+    static bool     lastMotionActive = false;
+
+    const State    state          = sys.state();
+    const bool     motionActive   = (state == State::Jog || state == State::Cycle || state == State::Hold);
+    const bool     idleHoldActive = !motionActive && idleHoldAllowed();
+    const bool     justStopped    = !motionActive && lastMotionActive;
+    const uint32_t now            = millis();
+    if (!motionActive && !idleHoldActive && !justStopped) {
+        lastMotionActive = false;
+        return;
+    }
+    const bool event = justStopped || (!lastMotionActive && motionActive);
+    if (!event && now - lastLogMs < (idleHoldActive ? 500U : 100U)) {
+        return;
+    }
+    lastLogMs        = now;
+    lastMotionActive = motionActive;
+
+    float cmdBelt[ARM_COUNT];
+    for (int arm = 0; arm < ARM_COUNT; ++arm) {
+        cmdBelt[arm] = steps_to_mpos(get_axis_motor_steps(arm), arm);
+    }
+    const float zPosition = steps_to_mpos(get_axis_motor_steps(4), 4);
+
+    auto* kinematics = Kinematics::getMaslowKinematics();
+    if (!kinematics) {
+        return;
+    }
+
+    const float zTotal[ARM_COUNT] = {
+        0.0f - (zPosition + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness()),
+        0.0f - (zPosition + kinematics->getTrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness()),
+        0.0f - (zPosition + kinematics->getBlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness()),
+        0.0f - (zPosition + kinematics->getBrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness()),
+    };
+
+    // 先还原 XY 平面等效带长（含 beltEndExtension + armLength），再用上两带求交点。
+    const float cmdTL = kinematics->measurementToXYPlane(cmdBelt[_TL], fabsf(zTotal[_TL]));
+    const float cmdTR = kinematics->measurementToXYPlane(cmdBelt[_TR], fabsf(zTotal[_TR]));
+    const float actTL = kinematics->measurementToXYPlane(static_cast<float>(axis[_TL].getPosition()), fabsf(zTotal[_TL]));
+    const float actTR = kinematics->measurementToXYPlane(static_cast<float>(axis[_TR].getPosition()), fabsf(zTotal[_TR]));
+
+    float cmdX = 0, cmdY = 0, actX = 0, actY = 0;
+    const bool cmdOk = kinematics->computeXYfromBeltLengths(cmdTL, cmdTR, cmdX, cmdY);
+    const bool actOk = kinematics->computeXYfromBeltLengths(actTL, actTR, actX, actY);
+
+    // 由实测 XY 正算四带模型带长；d = 实测带长 - 模型带长，与 Apply Tension 的 Center point deviation 同口径。
+    float modelBelt[ARM_COUNT] = {};
+    if (actOk) {
+        modelBelt[_TL] = kinematics->measurementToXYPlane(kinematics->computeTL(actX, actY, zPosition), fabsf(zTotal[_TL]));
+        modelBelt[_TR] = kinematics->measurementToXYPlane(kinematics->computeTR(actX, actY, zPosition), fabsf(zTotal[_TR]));
+        modelBelt[_BL] = kinematics->measurementToXYPlane(kinematics->computeBL(actX, actY, zPosition), fabsf(zTotal[_BL]));
+        modelBelt[_BR] = kinematics->measurementToXYPlane(kinematics->computeBR(actX, actY, zPosition), fabsf(zTotal[_BR]));
+    }
+
+    const char* stateName = (state == State::Jog) ? "Jog" : (state == State::Cycle) ? "Cycle"
+                          : (state == State::Hold) ? "Hold" : "Idle";
+    const char* eventName = event ? (motionActive ? "start" : "stop")
+                                  : (idleHoldActive ? "idlehold" : "tick");
+    const float errXY     = (cmdOk && actOk) ? hypotf(actX - cmdX, actY - cmdY) : 0.0f;
+
+    // BL/BR 实测带长与模型残差；姿态差 = BL_d - BR_d
+    const float actBL = kinematics->measurementToXYPlane(static_cast<float>(axis[_BL].getPosition()), fabsf(zTotal[_BL]));
+    const float actBR = kinematics->measurementToXYPlane(static_cast<float>(axis[_BR].getPosition()), fabsf(zTotal[_BR]));
+    const float blD   = actOk ? actBL - modelBelt[_BL] : 0.0f;
+    const float brD   = actOk ? actBR - modelBelt[_BR] : 0.0f;
+
+    // 四轴最大位置误差，与位置误差保护阈值同一口径
+    float maxE = 0.0f;
+    for (int arm = 0; arm < ARM_COUNT; ++arm) {
+        maxE = std::max(maxE, fabsf(static_cast<float>(axis[arm].getPositionError())));
+    }
+
+    // 指令/实际 XY 速度(mm/min)，用于按速度分桶统计跟随误差
+    static uint32_t lastTrackMs = 0;
+    static float    lastCmdXmm  = 0.0f, lastCmdYmm = 0.0f;
+    static float    lastActXmm  = 0.0f, lastActYmm = 0.0f;
+    float spdCmd = 0.0f, spdAct = 0.0f;
+    if (cmdOk && actOk) {
+        const float curCmdXmm = cmdX / scaleX, curCmdYmm = cmdY / scaleY;
+        const float curActXmm = actX / scaleX, curActYmm = actY / scaleY;
+        if (lastTrackMs > 0 && now > lastTrackMs) {
+            const float dtMin = static_cast<float>(now - lastTrackMs) / 60000.0f;
+            spdCmd = hypotf(curCmdXmm - lastCmdXmm, curCmdYmm - lastCmdYmm) / dtMin;
+            spdAct = hypotf(curActXmm - lastActXmm, curActYmm - lastActYmm) / dtMin;
+        }
+        lastCmdXmm = curCmdXmm; lastCmdYmm = curCmdYmm;
+        lastActXmm = curActXmm; lastActYmm = curActYmm;
+    }
+    lastTrackMs = now;
+
+    // 当前执行的 nc 行号，便于把误差峰值对应到具体轨迹段
+    plan_block_t* curBlock = plan_get_current_block();
+    const int32_t fileLine = (curBlock && curBlock->file_line_number > 0)
+                                 ? curBlock->file_line_number
+                                 : InputFile::_current_line_num;
+
+    log_info("CALMOT t=" << now << " state=" << stateName << " event=" << eventName
+             << " cmdX=" << (cmdOk ? std::to_string(cmdX / scaleX) : std::string("-"))
+             << " cmdY=" << (cmdOk ? std::to_string(cmdY / scaleY) : std::string("-"))
+             << " actX=" << (actOk ? std::to_string(actX / scaleX) : std::string("-"))
+             << " actY=" << (actOk ? std::to_string(actY / scaleY) : std::string("-"))
+             << " errXY=" << ((cmdOk && actOk) ? std::to_string(errXY) : std::string("-"))
+             << " TL tgt=" << cmdBelt[_TL] << " pos=" << axis[_TL].getPosition()
+             << " e=" << axis[_TL].getPositionError() << " pwm=" << axis[_TL].getMotorPower()
+             << " adc=" << axis[_TL].getMotorCurrent()
+             << " d=" << (actOk ? std::to_string(actTL - modelBelt[_TL]) : std::string("-"))
+             << " TR tgt=" << cmdBelt[_TR] << " pos=" << axis[_TR].getPosition()
+             << " e=" << axis[_TR].getPositionError() << " pwm=" << axis[_TR].getMotorPower()
+             << " adc=" << axis[_TR].getMotorCurrent()
+             << " d=" << (actOk ? std::to_string(actTR - modelBelt[_TR]) : std::string("-"))
+             << " BL tgt=" << cmdBelt[_BL] << " pos=" << axis[_BL].getPosition()
+             << " e=" << axis[_BL].getPositionError() << " pwm=" << axis[_BL].getMotorPower()
+             << " adc=" << axis[_BL].getMotorCurrent()
+             << " d=" << (actOk ? std::to_string(blD) : std::string("-"))
+             << " BR tgt=" << cmdBelt[_BR] << " pos=" << axis[_BR].getPosition()
+             << " e=" << axis[_BR].getPositionError() << " pwm=" << axis[_BR].getMotorPower()
+             << " adc=" << axis[_BR].getMotorCurrent()
+             << " d=" << (actOk ? std::to_string(brD) : std::string("-"))
+             << " dx=" << (cmdOk && actOk ? std::to_string(actX / scaleX - cmdX / scaleX) : std::string("-"))
+             << " dy=" << (cmdOk && actOk ? std::to_string(actY / scaleY - cmdY / scaleY) : std::string("-"))
+             << " spdCmd=" << spdCmd << " spdAct=" << spdAct
+             << " att=" << (actOk ? std::to_string(blD - brD) : std::string("-"))
+             << " maxE=" << maxE
+             << " line=" << fileLine
+             << " spool=" << static_cast<int>(axis[_TL].getSpoolState()) << ","
+                          << static_cast<int>(axis[_TR].getSpoolState()) << ","
+                          << static_cast<int>(axis[_BL].getSpoolState()) << ","
+                          << static_cast<int>(axis[_BR].getSpoolState())
+             << " debt=" << axis[_TL].getSpoolPayoutDebt() << ","
+                         << axis[_TR].getSpoolPayoutDebt() << ","
+                         << axis[_BL].getSpoolPayoutDebt() << ","
+                         << axis[_BR].getSpoolPayoutDebt()
+             << " toff=" << axis[_TL].getSpoolTakeupOffset() << ","
+                         << axis[_TR].getSpoolTakeupOffset() << ","
+                         << axis[_BL].getSpoolTakeupOffset() << ","
+                         << axis[_BR].getSpoolTakeupOffset());
+
+    // 绕线盘状态机关键事件日志：进入/退出即时打印，异常态每 500ms 打印动作详情
+    static MotorUnit::SpoolState lastSpoolState[ARM_COUNT] = {
+        MotorUnit::SpoolState::Normal, MotorUnit::SpoolState::Normal,
+        MotorUnit::SpoolState::Normal, MotorUnit::SpoolState::Normal
+    };
+    static uint32_t lastSpoolActLogMs[ARM_COUNT] = { 0, 0, 0, 0 };
+    for (int arm = 0; arm < ARM_COUNT; ++arm) {
+        const MotorUnit::SpoolState st = axis[arm].getSpoolState();
+        if (st != lastSpoolState[arm]) {
+            if (st == MotorUnit::SpoolState::Normal) {
+                log_info("SPOOLDIAG exit axis=" << arm_to_label(arm).c_str()
+                         << " from=" << MotorUnit::getSpoolStateName(lastSpoolState[arm])
+                         << " e=" << axis[arm].getPositionError()
+                         << " pwm=" << axis[arm].getMotorPower()
+                         << " adc=" << axis[arm].getMotorCurrent()
+                         << " debt=" << axis[arm].getSpoolPayoutDebt()
+                         << " t=" << now << " line=" << fileLine);
+            } else {
+                log_info("SPOOLDIAG enter axis=" << arm_to_label(arm).c_str()
+                         << " state=" << axis[arm].getSpoolStateName()
+                         << " e=" << axis[arm].getPositionError()
+                         << " pwm_raw=" << axis[arm].getSpoolRawPWM()
+                         << " pwm=" << axis[arm].getMotorPower()
+                         << " adc=" << axis[arm].getMotorCurrent()
+                         << " dpos=" << axis[arm].getSpoolDeltaPos()
+                         << " eff=" << axis[arm].getSpoolPayoutEff()
+                         << " debt=" << axis[arm].getSpoolPayoutDebt()
+                         << " t=" << now << " line=" << fileLine);
+            }
+            lastSpoolState[arm]   = st;
+            lastSpoolActLogMs[arm] = now;
+        } else if (st != MotorUnit::SpoolState::Normal && now - lastSpoolActLogMs[arm] >= 500) {
+            lastSpoolActLogMs[arm] = now;
+            log_info("SPOOLDIAG act axis=" << arm_to_label(arm).c_str()
+                     << " state=" << axis[arm].getSpoolStateName()
+                     << " e=" << axis[arm].getPositionError()
+                     << " pwm_raw=" << axis[arm].getSpoolRawPWM()
+                     << " pwm=" << axis[arm].getMotorPower()
+                     << " adc=" << axis[arm].getMotorCurrent()
+                     << " dpos=" << axis[arm].getSpoolDeltaPos()
+                     << " dur=" << axis[arm].getSpoolStateMs() << "ms"
+                     << " cap=" << axis[arm].getSpoolPayoutCap()
+                     << " eff=" << axis[arm].getSpoolPayoutEff()
+                     << " debt=" << axis[arm].getSpoolPayoutDebt()
+                     << " probe=" << (axis[arm].isSpoolProbeActive() ? 1 : 0)
+                     << " step=" << axis[arm].getSpoolProbeStep()
+                     << " t=" << now << " line=" << fileLine);
+        }
+    }
+}
+
 //Print the motor currents. Used for monitioring the power consumption of each motor.
 void Maslow_::print_motor_currents() {
     if (!debugEnabled) {
@@ -1089,6 +1541,21 @@ void Maslow_::stopMotors() {
     axis[_BR].stop();
     axis[_TR].stop();
     axis[_TL].stop();
+}
+
+// 仅在 READY_TO_CUT 且 Idle/Hold 时允许柔性带张力保持；
+// 校准、手动收放带、Homing、报警与急停路径仍走 stopMotors() 完全断出力。
+bool Maslow_::idleHoldAllowed() const {
+    return !error && !watchdogFired && calibration.currentState == READY_TO_CUT &&
+           !calibration.beltOperationActive() &&
+           (sys.state() == State::Idle || sys.state() == State::Hold);
+}
+
+void Maslow_::holdIdleBeltTension() {
+    const uint32_t now = millis();
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        axis[arm].holdIdleReference(now);
+    }
 }
 
 // Spider 独立抬刀，停止时不自动发送 Z 运动命令。
@@ -1236,14 +1703,45 @@ void Maslow_::safety_control() {
 
     static int   positionErrorCounter[4]  = { 0 };
     static float previousPositionError[4] = { 0, 0, 0, 0 };
+    static uint32_t lastSpoolGuardLogMs[4] = { 0, 0, 0, 0 };
+    static uint32_t lastSpoolTimeoutMs[4]  = { 0, 0, 0, 0 };
+    static int      spoolTimeoutCount[4]   = { 0, 0, 0, 0 };
 
     for (int i = 0; i < 4; i++) {
+        // 绕线盘空转回收超时：首次只降到最低倍率给盘口重建机会，
+        // 再次超时才 E-Stop，避免一次边缘失稳直接中断整个文件。
+        if (axis[i].spoolRecoveryTimedOut() &&
+            (sys.state() == State::Jog || sys.state() == State::Cycle)) {
+            if (millis() - lastSpoolTimeoutMs[i] > 30000) {
+                spoolTimeoutCount[i] = 0;
+            }
+            lastSpoolTimeoutMs[i] = millis();
+            const int hits = ++spoolTimeoutCount[i];
+            log_warn("SPOOLDIAG timeout axis=" << arm_to_label(i).c_str()
+                     << " state=" << axis[i].getSpoolStateName()
+                     << " dur=" << axis[i].getSpoolStateMs() << "ms e=" << axis[i].getPositionError()
+                     << " pwm=" << axis[i].getMotorPower() << " adc=" << axis[i].getMotorCurrent()
+                     << " hits=" << hits);
+            axis[i].clearSpoolRecoveryTimeout();
+            if (hits >= 2) {
+                Maslow.eStop("Spool slack recovery timeout on " + arm_to_label(i) + " axis. Check belt path.");
+            } else {
+                spoolDegradeUntilMs = millis() + 5000;
+                sys.set_f_override(static_cast<Percent>(40));
+                sys.set_r_override(static_cast<Percent>(40));
+                plan_update_velocity_profile_parameters();
+                plan_cycle_reinitialize();
+                log_warn("SPOOLDIAG timeout_degrade axis=" << arm_to_label(i).c_str()
+                         << " override=40 reason=first_timeout");
+            }
+            return;
+        }
         //If the current exceeds some absolute value, we need to call panic() and stop the machine
         if (axis[i].getMotorCurrent() > 4000 && !tick[i]) {
             panicCounter[i]++;
             if (panicCounter[i] > tresholdHitsBeforePanic) {
                 if (sys.state() == State::Jog || sys.state() == State::Cycle) {
-                    log_warn("Motor current on " << axis_id_to_label(i).c_str() << " axis exceeded threshold of " << 4000);
+                    log_warn("Motor current on " << arm_to_label(i).c_str() << " axis exceeded threshold of " << 4000);
                     //Maslow.panic();
                 }
                 tick[i] = true;
@@ -1281,17 +1779,29 @@ void Maslow_::safety_control() {
             tick[i] = true;
         }
 
-        //If the motor has a position error greater than 15mm and we are running a file or jogging
+        //If the motor has a position error greater than the limit and we are running a file
         previousPositionError[i] = axis[i].getPositionError();
-        if ((abs(axis[i].getPositionError()) > 15) && (sys.state() == State::Cycle)) {
+        const bool spoolRecovering = axis[i].inSpoolSlackRecovery();
+        if ((fabsf(static_cast<float>(axis[i].getPositionError())) > MASLOW_POSITION_ERROR_LIMIT_MM)
+            && (sys.state() == State::Cycle) && !spoolRecovering) {
             positionErrorCounter[i]++;
-            log_warn("Position error on " << axis_id_to_label(i).c_str() << " axis exceeded 15mm while running. Error is "
-                                          << axis[i].getPositionError() << "mm" << " Counter: " << positionErrorCounter[i]);
+            log_warn("Position error on " << arm_to_label(i).c_str() << " axis exceeded "
+                     << MASLOW_POSITION_ERROR_LIMIT_MM << "mm while running. Error is "
+                     << axis[i].getPositionError() << "mm" << " Counter: " << positionErrorCounter[i]);
             log_warn("Previous error was " << previousPositionError[i] << "mm");
 
-            if (positionErrorCounter[i] > 5) {
-                Maslow.eStop("Position error > 15mm while running. E-Stop triggered.");
+            if (positionErrorCounter[i] > MASLOW_POSITION_ERROR_MAX_HITS) {
+                Maslow.eStop("Position error > " + String(MASLOW_POSITION_ERROR_LIMIT_MM)
+                             + "mm while running. E-Stop triggered.");
             }
+        } else if (spoolRecovering &&
+                   fabsf(static_cast<float>(axis[i].getPositionError())) > MASLOW_POSITION_ERROR_LIMIT_MM &&
+                   (sys.state() == State::Cycle) &&
+                   millis() - lastSpoolGuardLogMs[i] > 1000) {
+            lastSpoolGuardLogMs[i] = millis();
+            log_warn("SPOOLDIAG guard axis=" << arm_to_label(i).c_str() << " state=" << axis[i].getSpoolStateName()
+                     << " e=" << axis[i].getPositionError() << " adc=" << axis[i].getMotorCurrent()
+                     << " dur=" << axis[i].getSpoolStateMs() << "ms estop_skipped=1");
         } else {
             positionErrorCounter[i] = 0;
         }

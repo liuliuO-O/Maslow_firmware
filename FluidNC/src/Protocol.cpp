@@ -222,8 +222,15 @@ void start_telemetry() {
 
 bool pollingPaused = false;
 void polling_loop(void* unused) {
+    uint32_t lastDiagMs = 0;
     // Poll the input sources waiting for a complete line to arrive
     for (; true; /*feedLoopWDT(), */ vTaskDelay(0)) {
+        uint32_t nowMs = millis();
+        if (nowMs - lastDiagMs >= 5000) {
+            lastDiagMs = nowMs;
+            log_info("RUNDIAG poller active=" << (activeChannel ? activeChannel->name() : "none")
+                     << " paused=" << pollingPaused);
+        }
         // Polling is paused when xmodem is using a channel for binary upload
         if (pollingPaused) {
             vTaskDelay(100);

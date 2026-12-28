@@ -33,6 +33,10 @@
 #    include "src/FluidPath.h"
 #    include "src/WebUI/JSONEncoder.h"
 #    include "Driver/localfs.h"
+#    include "Driver/littlefs.h"
+#    include <esp_littlefs.h>
+#    include <cerrno>
+#    include <cstring>
 
 #    include "src/HashFS.h"
 #    include "../Maslow/Maslow.h"
@@ -1272,15 +1276,29 @@ namespace WebUI {
         if (ec) {
             _upload_status = UploadStatus::FAILED;
             log_info("Upload filesystem inaccessible");
+            log_error("UPLDIAG path_fail filename=" << filename << " fs=" << fs << " ec=" << ec.value() << " ("
+                                                    << ec.message().c_str() << ")");
             pushError(ESP_ERROR_FILE_CREATION, "Upload rejected, filesystem inaccessible");
             return;
         }
 
-        auto space = stdfs::space(fpath);
+        auto   space     = stdfs::space(fpath);
+        size_t lfs_total = 0, lfs_used = 0;
+        if (littlefs_label) {
+            esp_err_t info_err = esp_littlefs_info(littlefs_label, &lfs_total, &lfs_used);
+            log_info("UPLDIAG start filename=" << filename << " fs=" << fs << " path=" << fpath.c_str() << " filesize=" << filesize
+                     << " space_avail=" << space.available << " space_cap=" << space.capacity << " lfs_label=" << littlefs_label
+                     << " info_err=" << info_err << " lfs_total=" << lfs_total << " lfs_used=" << lfs_used
+                     << " lfs_free=" << (lfs_total >= lfs_used ? lfs_total - lfs_used : 0));
+        } else {
+            log_info("UPLDIAG start filename=" << filename << " fs=" << fs << " path=" << fpath.c_str() << " filesize=" << filesize
+                     << " space_avail=" << space.available << " space_cap=" << space.capacity << " lfs_label=NULL");
+        }
         if (filesize && filesize > space.available) {
             // If the file already exists, maybe there will be enough space
             // when we replace it.
             auto existing_size = stdfs::file_size(fpath, ec);
+            log_info("UPLDIAG space_precheck filesize=" << filesize << " existing=" << existing_size << " ec=" << ec.value());
             if (ec || (filesize > (space.available + existing_size))) {
                 _upload_status = UploadStatus::FAILED;
                 log_info("Upload not enough space");
@@ -1295,8 +1313,23 @@ namespace WebUI {
                 _uploadFile    = new FileStream(fpath, "w");
                 _upload_status = UploadStatus::ONGOING;
             } catch (const Error err) {
-                _uploadFile    = nullptr;
-                _upload_status = UploadStatus::FAILED;
+                int createErrno = errno;
+                _uploadFile     = nullptr;
+                _upload_status  = UploadStatus::FAILED;
+                log_error("UPLDIAG create_fail path=" << fpath.c_str() << " errno=" << createErrno << " (" << strerror(createErrno)
+                          << ") fluidnc_err=" << static_cast<int>(err) << " space_avail=" << space.available
+                          << " lfs_free=" << (lfs_total >= lfs_used ? lfs_total - lfs_used : 0));
+                std::error_code listEc;
+                int             count = 0;
+                for (auto const& entry : stdfs::directory_iterator("/littlefs", listEc)) {
+                    if (count++ >= 20) {
+                        break;
+                    }
+                    log_info("UPLDIAG file " << entry.path().filename().c_str() << " size=" << entry.file_size());
+                }
+                if (listEc) {
+                    log_error("UPLDIAG listdir_ec=" << listEc.value());
+                }
                 log_info("Upload failed - cannot create file");
                 pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
             }
@@ -1309,7 +1342,10 @@ namespace WebUI {
         if (_uploadFile && _upload_status == UploadStatus::ONGOING) {
             //no error write post data
             if (length != _uploadFile->write(buffer, length)) {
+                int writeErrno = errno;
                 _upload_status = UploadStatus::FAILED;
+                log_error("UPLDIAG write_fail path=" << _uploadFile->path().c_str() << " len=" << length
+                          << " errno=" << writeErrno << " (" << strerror(writeErrno) << ")");
                 log_info("Upload failed - file write failed");
                 pushError(ESP_ERROR_FILE_WRITE, "File write failed");
             }
