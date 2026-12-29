@@ -343,6 +343,7 @@ public:
     int incrementalThresholdHits=0, incrementalThreshold=125, _encoderAddress=1;
     double _commandPWM=0;
     double getPosition(){return 50;}
+    void resetIdleHold() {}
     void stop();
 };
 METHOD

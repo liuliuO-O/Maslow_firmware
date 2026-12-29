@@ -53,6 +53,11 @@ class TightTrace {
     }
 
 public:
+#ifdef MASLOW_VERBOSE_TIGHT_TRACE
+    static constexpr bool verbose = true;
+#else
+    static constexpr bool verbose = false;
+#endif
     bool active() const { return pending || lost; }
 
     void reset() {
@@ -157,3 +162,17 @@ public:
         return false;
     }
 };
+
+// 默认构建不为六组 101 帧窗口预留静态内存。需要回放判紧时启用详细追踪。
+#ifdef MASLOW_VERBOSE_TIGHT_TRACE
+using CalibrationTrace = TightTrace;
+#else
+struct CalibrationTrace {
+    void reset() {}
+    void finishRound() {}
+    bool active() const { return false; }
+    template<class... Args> void observe(Args&&...) {}
+    template<class... Args> void trigger(Args&&...) {}
+    template<class... Args> bool service(Args&&...) { return false; }
+};
+#endif

@@ -13,7 +13,7 @@ class CalibrationAlarmTest(unittest.TestCase):
             cpp = Path(directory) / 'test.cpp'
             binary = executable(directory)
             cpp.write_text(source, encoding='utf-8')
-            subprocess.run(compiler_command() + ['-std=c++11', str(cpp), '-o', str(binary)], check=True)
+            subprocess.run(compiler_command() + ['-std=c++11', '-I', str(Path(__file__).resolve().parents[2] / 'src/Maslow'), str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
     def test_extend_restarts_decompression_on_each_accepted_request(self):
@@ -24,6 +24,8 @@ class CalibrationAlarmTest(unittest.TestCase):
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
+#include "BeltMotionControl.h"
+#define log_error(...) ((void)0)
 enum { _TL, _TR, _BL, _BR, ARM_COUNT };
 enum { RETRACTED, EXTENDING, EXTENDEDOUT };
 enum class State { Homing };
@@ -63,6 +65,12 @@ struct Calibration {
 };
 int main() {
     Calibration c;
+    for (float invalid : {0.f, -1.f, 2489.f, 2499.f, 2500.f, 2600.f, float(NAN)}) {
+        c.extendDist = invalid;
+        assert(!c.requestStateChange(EXTENDING));
+        assert(c.currentState == RETRACTED);
+    }
+    c.extendDist=650;
     for (int attempt = 1; attempt <= 2; ++attempt) {
         now += 10000;
         assert(c.requestStateChange(EXTENDING));
@@ -164,12 +172,12 @@ class Maslow_ {
 public:
     bool startupSelfTestsPassed=true;
     struct MotionDiagnostics {
-        enum class Mode { Jog };
+        enum class Mode { Jog, Cycle };
         Mode mode = Mode::Jog;
         unsigned samples = 0;
     } motionDiagnostics;
     struct { unsigned id, count; } pendingJog;
-    void finishMotion(bool) {}
+    void finishMotion(bool) { motionDiagnostics.samples = 0; }
     Calibration calibration;
     Axis axis[ARM_COUNT];
     int stops=0, stale=0, watchdog=0;
@@ -201,7 +209,10 @@ int main(){
     assert(errors==events+1);
     // 普通控制器报警不重置已经完成的带长状态。
     Maslow.calibration.currentState=READY_TO_CUT;
+    Maslow.motionDiagnostics.mode=Maslow_::MotionDiagnostics::Mode::Cycle;
+    Maslow.motionDiagnostics.samples=10;
     Maslow.handleControllerAlarm("FluidNC probe alarm");
+    assert(!Maslow.motionDiagnostics.samples);
     assert(Maslow.calibration.currentState==READY_TO_CUT && Maslow.stale==1);
     Maslow.calibration.currentState=EXTENDING;
     sys.set_state(State::Homing);

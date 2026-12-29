@@ -2,6 +2,8 @@
 #include <Arduino.h>
 #include "MaslowEnums.h"
 #include "TightTrace.h"
+#include "CalibrationSamplingHold.h"
+#include "BeltMotionControl.h"
 
 class Calibration {
 public:
@@ -96,7 +98,7 @@ public:
 
 private:
     // 校准诊断，仅记录信息。
-    TightTrace tightTrace;
+    CalibrationTrace tightTrace;
     void diagnosticStage(const char* stage);
     void diagnosticSnapshot();
     void diagnosticBeltChange(const char* event);
@@ -118,8 +120,14 @@ private:
     int measurementCriticalCounter = 0;
     bool horizontalHoldConflict();
     struct HorizontalStability {
-        bool active = false, windowValid = false;
-        uint32_t start = 0, window = 0, lastLog = 0, lastSample = 0;
+        bool started = false, active = false, windowValid = false;
+        uint32_t pointStart = 0, phaseStart = 0, lastObservation = 0;
+        double arrival[ARM_COUNT] = {};
+        uint32_t balanceTime = 0;
+        bool balancing = false;
+        double lastPayout = 0;
+        MaslowCalibrationSamplingHold::Controller hold[ARM_COUNT];
+        uint32_t start = 0, window = 0, lastLog = 0;
         double minimum[ARM_COUNT] = {}, maximum[ARM_COUNT] = {};
     } horizontalStability;
     bool horizontalStable(int waypoint, int run);
@@ -149,6 +157,9 @@ private:
     bool orientationSettlingCompleted = false;
     unsigned long orientationSettlingStarted = 0;
     bool moveDecompress = true;
+    double movePayoutOffset[ARM_COUNT] = {};
+    BeltMotion::MoveAxis moveAxis[ARM_COUNT];
+    BeltMotion::Traverse traverse;
     unsigned long moveStabilizeTimer = 0;
 
     //Variables used by calibration

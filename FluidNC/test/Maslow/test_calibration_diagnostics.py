@@ -82,6 +82,11 @@ int main() {
     const auto& a = m.motionDiagnostics.axes[_BL];
     assert(a.peakError == 4 && a.peakErrorMs == 5 && a.peakStep == 3);
     assert(a.saturatedMs == 5 && a.reversals == 1 && a.peakPWM == 1023);
+    assert(a.loadedFlips == 1 && a.atLimitMs == 5);
+    MotionDiagnostics::Axis sample;
+    sample.sample(0,0,-800,0,0,true);
+    sample.sample(0,0,10,10,10,true);
+    assert(sample.atLimitMs==10 && sample.reversals==1 && !sample.loadedFlips);
     m.finishMotion();
     assert(m.axis[_BL].pwm == 120 && m.axis[_BL].target == 24 && m.axis[_BL].pos == 20);
     const auto summary = logs.str();
@@ -183,6 +188,7 @@ int main() {
 #include <cstring>
 #include <string>
 #include <sstream>
+#include "CalibrationSamplingHold.h"
 std::string lastLog;
 #define log_info(...) do { std::ostringstream line; line << __VA_ARGS__; lastLog = line.str(); } while (0)
 #define log_error(...) ((void)0)
@@ -227,7 +233,7 @@ int main() {
     c.diagnosticStage("return");
     assert(c.diagnosticPhaseStart == clockMs);
     auto lastLogTime = c.diagnosticLastLog;
-    clockMs += 499;
+    clockMs += 2999;
     c.diagnosticUpdate();
     assert(c.diagnosticLastLog == lastLogTime);
     clockMs += 1;
@@ -236,7 +242,7 @@ int main() {
     c.diagnosticStage("move");
     assert(lastLog.find("event=start") != std::string::npos);
     Maslow.axis[_BL].position = 12.5;
-    clockMs += 500;
+    clockMs += 3000;
     c.diagnosticUpdate();
     assert(lastLog.find("BL=12.5,123") != std::string::npos);
     c.diagnosticBeltChange("arrival");
@@ -260,7 +266,7 @@ int main() {
             cpp = Path(directory) / 'test.cpp'
             binary = executable(directory)
             cpp.write_text(harness)
-            subprocess.run(compiler_command() + ['-std=c++11', str(cpp), '-o', str(binary)], check=True)
+            subprocess.run(compiler_command() + ['-std=c++11', '-I', str(root / 'src/Maslow'), str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
 

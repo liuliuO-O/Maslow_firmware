@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "../Report.h"
 #include "Maslow.h"
+#include "BeltMotionControl.h"
 #include <cmath>
 
 // 沿用官方 v1.26.0 PID 算法，Spider 首轮比例增益试调为 200。
@@ -260,13 +261,54 @@ double MotorUnit::getPositionError() {
     return getPosition() - setpoint;
 }
 
+void MotorUnit::driveLinear(double pwm) {
+    if (!std::isfinite(pwm)) {
+        stop();
+        return;
+    }
+    const int command = static_cast<int>(std::lround(std::max(-1023.0, std::min(1023.0, pwm))));
+    _commandPWM = command;
+    if (command == 0) motor.stop();
+    else motor.runAtSpeed(command < 0 ? BACKWARD : FORWARD, static_cast<uint16_t>(std::abs(command)));
+}
+
 // Recomputes the PID and drives the output
 double MotorUnit::recomputePID() {
+    resetIdleHold();
     _commandPWM = positionPID.getOutput(getPosition(), setpoint);
 
     motor.runAtPWM(_commandPWM);
 
     return _commandPWM;
+}
+
+void MotorUnit::resetIdleHold() {
+    idleHoldActive = false;
+    idleHoldController.reset();
+}
+
+// Ready To Cut 空闲/暂停时维持适度带张力。进入时以当前实测带长作参考，使用阻尼
+// 位置环并叠加固定收带偏置，避免零误差零输出导致皮带完全松弛和停机后轻微拖移。
+bool MotorUnit::holdIdleReference(uint32_t now) {
+    if (!encoderFeedbackFresh(now) || !std::isfinite(getPosition())) {
+        stop();
+        return false;
+    }
+    if (!idleHoldActive) {
+        setpoint = getPosition();
+        positionPID.reset();
+        idleHoldController.reset();
+        idleHoldActive = true;
+    }
+    const double limit = BeltMotion::preloadMaxPWM;
+    const double previous = std::max(-limit, std::min(limit, _commandPWM));
+    if (!idleHoldController.update(now, getPosition(), setpoint, previous)) {
+        stop();
+        return false;
+    }
+    const double drive = std::max(-limit, std::min(limit, idleHoldController.output()));
+    driveLinear(drive);
+    return true;
 }
 
 //------------------------------------------------------
@@ -405,7 +447,7 @@ bool MotorUnit::pull_tight(int currentThreshold, bool retainLoad) {
         }
     } else {
         calibrationRampActive = false;
-        // Use the original random ramp for horizontal Find Anchors, retract and Apply Tension.
+        // Use the original random ramp for ordinary retract.
         if (random(0, 2) == 1) {
             retract_speed = min(retract_speed + 1, 1023);
         }
@@ -522,6 +564,7 @@ void MotorUnit::stop() {
     motor.stop();
     _commandPWM = 0;
     calibrationRampActive = false;
+    resetIdleHold();
 }
 
 // Returns the PWM values set to the motor
@@ -586,6 +629,7 @@ void MotorUnit::reset() {
     retract_baseline         = 700;
     incrementalThresholdHits = 0;
     amtToMove                = 0;
+    resetIdleHold();
     lastPosition             = getPosition();
     beltSpeedTimer           = millis();
     lastRetractTraceMs       = static_cast<uint32_t>(millis()) - 1000U;
@@ -595,6 +639,7 @@ void MotorUnit::reset() {
 // Call this after a hard stop to prevent residual I-term motion.
 void MotorUnit::resetPID() {
     positionPID.reset();
+    resetIdleHold();
 }
 
 // 重新建立编码器零位。

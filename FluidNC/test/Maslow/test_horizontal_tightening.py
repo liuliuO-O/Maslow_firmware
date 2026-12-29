@@ -17,6 +17,7 @@ class HorizontalTighteningTest(unittest.TestCase):
         ))
         harness = r'''
 #include <cassert>
+#include "CalibrationSamplingHold.h"
 #include <algorithm>
 #include <array>
 #include <string>
@@ -37,7 +38,13 @@ void serviceCalibrationWatchdogs(bool) {}
 struct MotorUnit {
     int finish = 0, calls = 0, stops = 0, pwm = 0, pidCalls = 0, pullPWM = -500;
     bool feedbackFresh = true;
-    bool useCalibrationRamp = false;
+    bool useCalibrationRamp = true;
+    void reset() {}
+    int eased = 0;
+    void easeCalibrationPull() { ++eased; }
+    void resetPID() {}
+    uint32_t getEncoderFeedbackAge(uint32_t) { return 0; }
+    void driveLinear(double u) { pwm = std::lround(u); }
     float target = -1, position = 42;
     bool pull_tight(int, bool retainLoad=false) {
         assert(retainLoad == useCalibrationRamp);
@@ -91,7 +98,7 @@ void allocateMeasurements() { measurements = rows; }
 void freeMeasurements() { measurements = nullptr; }
 class Calibration {
 public:
-    TightTrace tightTrace;
+    CalibrationTrace tightTrace;
     int measurementRun = 0, measurementCriticalCounter = 0, retractCurrentThreshold = 900;
     float calibration_data[9][4] = {}, calibrationGrid[9][2] = {};
     bool take_measurement_avg_with_check(int, int);
@@ -117,8 +124,14 @@ public:
     float measurementToXYPlane(float v, float) { return v; }
     bool horizontalHoldConflict();
     struct HorizontalStability {
-        bool active = false, windowValid = false;
-        uint32_t start = 0, window = 0, lastLog = 0, lastSample = 0;
+        bool started = false, active = false, windowValid = false;
+        uint32_t pointStart = 0, phaseStart = 0, lastObservation = 0;
+        double arrival[ARM_COUNT] = {};
+        uint32_t balanceTime = 0;
+        bool balancing = false;
+        double lastPayout = 0;
+        MaslowCalibrationSamplingHold::Controller hold[ARM_COUNT];
+        uint32_t start = 0, window = 0, lastLog = 0;
         double minimum[ARM_COUNT] = {}, maximum[ARM_COUNT] = {};
     } horizontalStability;
     bool horizontalStable(int waypoint, int run);
@@ -141,71 +154,86 @@ void testOrder() {
             assert(!c.take_measurement(result, UP, 0, 900, 0));
             for (auto& axis : Maslow.axis) {
                 assert(axis.calls == std::min(tick, axis.finish) + 1);
-                assert(axis.pidCalls == std::max(0, tick - axis.finish + 1));
-                if (tick >= axis.finish) {
-                    assert(axis.target == 42 && axis.pwm == 0);
-                    axis.position = 43;
-                }
+                assert(axis.pidCalls == 0);
+                if (tick >= axis.finish && tick < 3) assert(axis.pwm == -500);
             }
             assert(c.horizontalInitialTensionComplete == (tick == 3));
         }
         assert(c.horizontalTight[_TL] && c.horizontalTight[_TR]);
-        assert(c.horizontalTight[_BL] && c.horizontalTight[_BR]);
+        assert(!c.horizontalTight[_BL] && !c.horizontalTight[_BR]);
         assert(Maslow.axis[_BL].pwm == 0 && Maslow.axis[_BR].pwm == 0);
-        assert(Maslow.axis[_TL].pwm == 0 && Maslow.axis[_TR].pwm == 0);
-        assert(Maslow.axis[_TL].target == 42 && Maslow.axis[_TR].target == 42);
-        assert(Maslow.axis[_BL].target == 42 && Maslow.axis[_BR].target == 42);
+        Maslow.axis[_BR].finish = 8;
+        const auto bl = Maslow.axis[_BL].calls, br = Maslow.axis[_BR].calls;
+        assert(!c.take_measurement(result, UP, 0, 900, 0));
+        assert(Maslow.axis[_BL].calls == bl+1 && Maslow.axis[_BR].calls == br+1);
+        assert(Maslow.axis[_TL].pidCalls == 0 && Maslow.axis[_TL].pwm == -500 && !c.horizontalStability.active);
+        tick = 8;
+        assert(!c.take_measurement(result, UP, 0, 900, 0));
+        assert(Maslow.axis[_BL].calls == bl+1 && Maslow.axis[_BR].calls == br+2);
+        assert(c.horizontalStability.active);
     } while (std::next_permutation(order.begin(),order.end()));
 }
-void testStableWindow(int x) {
+void testWindows(int wp, bool apply, bool drift) {
     resetAxes();
     Calibration c;
-    float result[4] = {};
-    Maslow.x = x;
-    clockMs = 0xffffff00U;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    clockMs += 400;
-    Maslow.axis[_BL].position += 0.3f;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    clockMs += 100;
-    Maslow.axis[_BL].position += 0.3f;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    clockMs += 499;
-    Maslow.axis[_BR].feedbackFresh = false;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    Maslow.axis[_BR].feedbackFresh = true;
-    clockMs += 100;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    clockMs += 499;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    ++clockMs;
-    assert(!c.take_measurement(result, UP, 0, 900, 5));
-    clockMs += 100;
-    assert(c.take_measurement(result, UP, 0, 900, 5));
-    for (int arm=0; arm<4; ++arm) {
-        auto& axis = Maslow.axis[arm];
-        assert(axis.calls == 1 && axis.pidCalls == 8 && axis.target == 42);
-        assert(result[arm] == axis.position && c.horizontalTight[arm]);
-        assert(axis.stops == 1);
+    if (apply) c.currentState = TAKING_SLACK;
+    clockMs = UINT32_MAX - 300;
+    bool done = false;
+    int frames = 0;
+    for (int step=0; step<140 && !done && c.currentState != EXTENDEDOUT; ++step) {
+        int prev = c.measurementRun;
+        for (auto& a : Maslow.axis) a.position = 42 + (drift ? (prev < 2 ? 0.0f : prev - 3.5f) : prev * 0.1f);
+        done = c.take_measurement_avg_with_check(wp,UP);
+        if (prev != c.measurementRun) ++frames;
+        clockMs += 50;
+    }
+    assert(frames == 6 && done == !drift);
+    assert((c.currentState == EXTENDEDOUT) == drift);
+    for (int a=0; a<4; ++a) {
+        assert(Maslow.axis[a].calls == (a<2 ? 1 : 2));
+        assert(Maslow.axis[a].pwm == 0);
+        if (!drift) assert(abs(c.calibration_data[wp][a] - 42.35f) < 0.001f);
     }
 }
-void testUnstableTimeout() {
+void testInterruptedWindow() {
+    resetAxes();
+    Calibration c;
+    for (int i=0;i<24;++i) {
+        assert(!c.take_measurement_avg_with_check(5,UP));
+        clockMs+=50;
+    }
+    assert(c.measurementRun==1);
+    Maslow.axis[_TL].position+=0.6f;
+    assert(!c.take_measurement_avg_with_check(5,UP));
+    assert(c.measurementRun==0 && Maslow.axis[_TL].target==42);
+    assert(Maslow.axis[_TL].calls==1 && Maslow.axis[_BL].calls==2);
+    freeMeasurements();
+}
+void testWindowFault(int kind) {
     resetAxes();
     Calibration c;
     float result[4] = {};
-    for (int i=0; i<=20; ++i) {
-        Maslow.axis[_BR].position += 1;
-        assert(!c.take_measurement(result, UP, 0, 900, 0));
-        assert(c.horizontalMeasurementFault == (i == 20));
-        clockMs += 250;
+    auto step = [&](){ return c.take_measurement(result,UP,0,900,0); };
+    assert(!step());
+    if (kind == 0) clockMs += 20000;
+    assert(!step());
+    for (int i=0;i<110 && !c.horizontalMeasurementFault;++i) {
+        clockMs += 50;
+        auto& axis=Maslow.axis[_BR];
+        if (kind==1) axis.feedbackFresh = false;
+        if (kind==2) axis.position += 0.3f;
+        if (kind==3) axis.position = 80;
+        if (kind==4) axis.position = 46;
+        assert(!step());
     }
-    for (auto& axis : Maslow.axis) assert(axis.stops == 2);
+    assert(c.horizontalMeasurementFault);
+    for (auto& axis : Maslow.axis) assert(axis.pwm == 0);
 }
 void testSimultaneous(int orientation, int dir, int first, int second) {
     resetAxes();
     Calibration c;
     c.orientation = orientation;
-    for (auto& axis : Maslow.axis) axis.useCalibrationRamp = orientation == VERTICAL;
+    for (auto& axis : Maslow.axis) axis.useCalibrationRamp = true;
     float result[4] = {};
     Maslow.axis[second].finish = 3;
     for (tick=0; tick<3; ++tick) {
@@ -229,105 +257,11 @@ void testSimultaneous(int orientation, int dir, int first, int second) {
     assert(c.take_measurement(result, dir, 1, 900, 8));
     assert(Maslow.axis[first].calls == 2 && Maslow.axis[second].calls == 5);
 }
-void testFourSamples(int waypoint) {
-    resetAxes();
-    Calibration c;
-    const uint32_t start = clockMs;
-    assert(!c.take_measurement_avg_with_check(waypoint, UP));
-    for (int sample=0; sample<4; ++sample) {
-        clockMs = start + 599 + sample * 100;
-        assert(!c.take_measurement_avg_with_check(waypoint, UP));
-        assert(c.measurementRun == sample);
-        for (auto& axis : Maslow.axis) {
-            assert(axis.calls == 1 && axis.stops == 1);
-            axis.position = 42 + 0.1f * sample;
-        }
-        ++clockMs;
-        assert(c.take_measurement_avg_with_check(waypoint, UP) == (sample == 3));
-        assert(c.measurementRun == (sample + 1) % 4);
-        assert(Maslow.holdMask == 15);
-    }
-    for (int arm=0; arm<4; ++arm) {
-        assert(abs(c.calibration_data[waypoint][arm] - 42.15f) < 0.001f);
-        assert(!c.horizontalTight[arm] && Maslow.axis[arm].calls == 1);
-        assert(Maslow.axis[arm].stops == (arm >= _BL ? 2 : 1));
-    }
-    assert(!c.horizontalInitialTensionComplete && !c.horizontalStability.active);
-}
-void testInterruptedSampling() {
-    resetAxes();
-    Calibration c;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    clockMs += 600;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    assert(c.measurementRun == 1);
-    Maslow.axis[_TL].position = 43;
-    clockMs += 50;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    assert(c.measurementRun == 0);
-    clockMs += 600;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    assert(c.measurementRun == 1);
-    Maslow.axis[_BR].feedbackFresh = false;
-    clockMs += 50;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    assert(c.measurementRun == 0);
-    Maslow.axis[_BR].feedbackFresh = true;
-    clockMs += 10;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    for (int sample=0; sample<4; ++sample) {
-        clockMs += sample ? 100 : 600;
-        assert(c.take_measurement_avg_with_check(1, UP) == (sample == 3));
-    }
-    assert(c.calibration_data[1][_TL] == 43);
-    for (auto& axis : Maslow.axis) assert(axis.calls == 1);
-}
-void testSaturatedHold() {
-    resetAxes();
-    Calibration c;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    Maslow.axis[_BR].position = 51;
-    Maslow.axis[_BR].pwm = -1023;
-    clockMs += 600;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    assert(c.measurementRun == 0);
-    clockMs += 4400;
-    assert(!c.take_measurement_avg_with_check(1, UP));
-    assert(c.currentState == EXTENDEDOUT && c.calibration_data[1][_BR] == 0);
-    for (auto& axis : Maslow.axis) assert(axis.pwm == 0);
-}
-void testApplyTensionRepeatedCalls() {
-    resetAxes();
-    Calibration c;
-    c.currentState = TAKING_SLACK;
-    float result[4] = {};
-    Maslow.axis[_BR].finish = 3;
-    for (tick=0; tick<3; ++tick) {
-        assert(!c.take_measurement(result, UP, 0, 900, 0));
-        assert(Maslow.axis[_TL].calls == tick + 1 && Maslow.axis[_TL].pwm == 0);
-    }
-}
-void testProtection() {
-    resetAxes();
-    Calibration c;
-    float result[4] = {};
-    assert(!c.take_measurement(result, UP, 0, 900, 0));
-    Maslow.axis[_BL].position = 80;
-    Maslow.axis[_BL].pwm = 1023;
-    assert(!c.take_measurement(result, UP, 0, 900, 0));
-    clockMs = 1599;
-    assert(!c.take_measurement(result, UP, 0, 900, 0));
-    assert(!c.horizontalMeasurementFault);
-    clockMs = 1600;
-    assert(!c.take_measurement(result, UP, 0, 900, 0));
-    assert(c.horizontalMeasurementFault);
-    for (auto& axis : Maslow.axis) assert(axis.pwm == 0);
-}
 void testTighteningStall(int waypoint, int orientation) {
     resetAxes();
     Calibration c;
     c.orientation = orientation;
-    for (auto& axis : Maslow.axis) axis.useCalibrationRamp = orientation == VERTICAL;
+    for (auto& axis : Maslow.axis) axis.useCalibrationRamp = true;
     Maslow.x = 1;
     float result[4] = {};
     auto& stalled = Maslow.axis[_BR];
@@ -372,22 +306,8 @@ void testTighteningMotionAndRecovery() {
     tick = axis.finish;
     clockMs = start + 2000;
     assert(!c.take_measurement(result, UP, 0, 1000, 0));
-    assert(c.horizontalTight[_BR] && !c.horizontalMeasurementFault);
+    assert(c.horizontalInitialTensionComplete && !c.horizontalMeasurementFault);
     assert(!c.tighteningStall[_BR].active);
-}
-void testApplyTensionKeepsOriginalBehavior() {
-    resetAxes();
-    Calibration c;
-    c.currentState = TAKING_SLACK;
-    float result[4] = {};
-    auto& axis = Maslow.axis[_BR];
-    axis.finish = 10000;
-    axis.pullPWM = -1023;
-    for (int i=0; i<50; ++i) {
-        clockMs += 50;
-        assert(!c.take_measurement(result, UP, 0, 1000, 0));
-        assert(!c.horizontalMeasurementFault);
-    }
 }
 void testTightTrace() {
     resetAxes();
@@ -418,23 +338,36 @@ void testTightTrace() {
 }
 int main() {
     testTightTrace();
+    resetAxes();
+    Calibration drag;
+    float result[4] = {};
+    for (auto& a : Maslow.axis) a.finish = 100;
+    assert(!drag.take_measurement(result, UP, 0, 700, 1));
+    Maslow.axis[_TL].position += 1.2;
+    Maslow.axis[_BR].position -= 1.5;
+    clockMs += 30;
+    assert(!drag.take_measurement(result, UP, 0, 700, 1));
+    assert(Maslow.axis[_BR].eased == 1 && !Maslow.axis[_TL].eased);
+    clockMs += 30;
+    assert(!drag.take_measurement(result, UP, 0, 700, 1));
+    assert(Maslow.axis[_BR].eased == 1);
+    Maslow.axis[_TL].position += 7;
+    assert(!drag.take_measurement(result, UP, 0, 700, 1));
+    assert(drag.horizontalMeasurementFault);
+    for (auto& a : Maslow.axis) assert(!a.pwm);
     testOrder();
-    testStableWindow(-1);
-    testStableWindow(1);
-    testUnstableTimeout();
     testSimultaneous(VERTICAL, UP, _BL, _BR);
-    testFourSamples(0);
-    testFourSamples(5);
-    testFourSamples(8);
-    testInterruptedSampling();
-    testSaturatedHold();
-    testApplyTensionRepeatedCalls();
-    testProtection();
+    testInterruptedWindow();
+    testWindows(0,false,false);
+    testWindows(8,false,false);
+    testWindows(0,true,false);
+    testWindows(1,false,true);
+    for (int i=0;i<5;++i) testWindowFault(i);
     testTighteningStall(0, HORIZONTAL);
     testTighteningStall(8, HORIZONTAL);
     testTighteningStall(0, VERTICAL);
     testTighteningMotionAndRecovery();
-    testApplyTensionKeepsOriginalBehavior();
+
 }
 '''.replace('METHODS', methods)
         with tempfile.TemporaryDirectory() as directory:

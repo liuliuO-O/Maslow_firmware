@@ -42,10 +42,12 @@ struct {
     void recordMotion(MotionDiagnostics::Mode, int, unsigned) {}
 } Maslow;
 constexpr int READY_TO_CUT = 7, EXTENDEDOUT = 4;
-enum class Error { Ok };
+enum { HORIZONTAL = 0, VERTICAL = 1 };
+enum class Error { Ok, Failed, ConfigurationInvalid };
+bool saveOK=true;
 namespace WebUI { enum class AuthenticationLevel { LEVEL_ADMIN }; }
 int allChannels = 0;
-Error execute_line(char*, int, WebUI::AuthenticationLevel) { return Error::Ok; }
+Error execute_line(char*, int, WebUI::AuthenticationLevel) { return saveOK ? Error::Ok : Error::Failed; }
 void serviceCalibrationWatchdogs(bool) {}
 struct Calibration {
     float calibrationGrid[102][2] = {};
@@ -54,7 +56,7 @@ struct Calibration {
     float calibrationMaxSpacingMm = 260;
     int calibrationGridSize = 9, pointCount = 0, recomputePoints[10] = {}, recomputeCount = 0;
     int waypoint = 0, recomputeCountIndex = 0, calibrationDirection = 0;
-    int gridCalls = 0, resetCalls = 0, state = 0;
+    int gridCalls = 0, resetCalls = 0, state = 0, orientation = VERTICAL;
     unsigned long moveStabilizeTimer = 0;
     bool lastRecomputePassed = false, measurementInProgress = true, fitPass = true;
     void allocateCalibrationMemory() { ++gridCalls; }
@@ -64,7 +66,7 @@ struct Calibration {
     void diagnosticUpdate() {}
     bool updateExtendDistanceFromAnchors() { return true; }
     void resetCalibrationState() { ++resetCalls; }
-    void requestStateChange(int value) { state = value; }
+    bool requestStateChange(int value) { state = value; return true; }
     bool detectOrientation() { return true; }
     bool take_measurement_avg_with_check(int, int) { return true; }
     void logClbmMeasurements(int) {}
@@ -75,6 +77,15 @@ struct Calibration {
 };
 PRODUCTION_METHOD
 int main() {
+    Calibration finalPoint;
+    finalPoint.waypoint = 1;
+    finalPoint.lastRecomputePassed = true;
+    saveOK = false;
+    finalPoint.calibration_loop();
+    assert(finalPoint.state == EXTENDEDOUT);
+    saveOK = true;
+    finalPoint.calibration_loop();
+    assert(finalPoint.state == READY_TO_CUT);
     Calibration cal;
     assert(cal.generate_calibration_grid());
     assert(cal.calibrationGridSize == 3 && cal.recomputePoints[0] == 5);

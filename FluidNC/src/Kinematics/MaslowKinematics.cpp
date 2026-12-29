@@ -193,6 +193,7 @@ namespace Kinematics {
                     // This is similar to how arc segmentation works - use mc_linear()
                     // which will call cartesian_to_motors() for proper kinematics transformation
                     if (!mc_linear(intermediate_target, &segment_pl_data, segment_position)) {
+                        _isSegmenting = false;  // 中断后下一次长直线仍需正常分段。
                         return false;  // If any segment fails, fail the whole move
                     }
 
@@ -223,6 +224,12 @@ namespace Kinematics {
         // Feedrate scaling removed: feedrate now stays in XY coordinates
         // The machine will move at the set feedrate in XY coordinates rather than scaling to belt space
 
+        // 逐段标记，保留快速运动属性和原 G-code，不影响点动、校准或独立 Z。
+        pl_data->motion.beltMotion = !is_z_only_move &&
+                                    !pl_data->motion.systemMotion && !pl_data->motion.noFeedOverride &&
+                                    Maslow.calibration.orientation == HORIZONTAL &&
+                                    Maslow.calibration.currentState == READY_TO_CUT;
+        pl_data->motion.beltDebug = Maslow.beltDebug && pl_data->motion.beltMotion && !pl_data->is_jog;
         return mc_move_motors(motors, pl_data);
     }
 

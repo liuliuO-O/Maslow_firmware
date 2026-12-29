@@ -9,11 +9,14 @@
 */
 
 #include "Planner.h"
+#include "Maslow/BeltDebugLimits.h"
 #include "Machine/MachineConfig.h"
 
 #include <cstdlib>  // PSoc Required for labs
 #include <cmath>
 
+// 只限制水平 Maslow 运动，恢复倍率时不覆盖操作者设置的更低速度。
+static int beltLimit = 100;
 static plan_block_t* block_buffer = nullptr;  // A ring buffer for motion instructions
 static uint8_t       block_buffer_tail;       // Index of the block to process now
 static uint8_t       block_buffer_head;       // Index of the next block to be pushed
@@ -196,6 +199,7 @@ void plan_reset() {
 }
 
 void plan_reset_buffer() {
+    beltLimit = 100;
     block_buffer_tail    = 0;
     block_buffer_head    = 0;  // Empty = tail
     next_buffer_head     = 1;  // plan_next_block_index(block_buffer_head)
@@ -242,6 +246,15 @@ uint8_t plan_check_full_buffer() {
 
 // Computes and returns block nominal speed based on running condition and override values.
 // NOTE: All system motion commands, such as homing/parking, are not subject to overrides.
+void plan_set_belt_limit(int percent) {
+    if (percent == beltLimit) return;
+    beltLimit = percent;
+    if (plan_get_current_block()) {
+        plan_update_velocity_profile_parameters();
+        plan_cycle_reinitialize();
+    }
+}
+
 float plan_compute_profile_nominal_speed(plan_block_t* block) {
     float nominal_speed = block->programmed_rate;
     if (block->motion.rapidMotion) {
@@ -253,6 +266,9 @@ float plan_compute_profile_nominal_speed(plan_block_t* block) {
         if (nominal_speed > block->rapid_rate) {
             nominal_speed = block->rapid_rate;
         }
+    }
+    if (block->motion.beltMotion && !block->motion.systemMotion && !block->motion.noFeedOverride) {
+        nominal_speed = MIN(nominal_speed, block->programmed_rate * (.01f * beltLimit));
     }
     if (nominal_speed > MINIMUM_FEED_RATE) {
         return nominal_speed;
@@ -345,6 +361,9 @@ bool plan_buffer_line(float* target, plan_line_data_t* pl_data) {
             block->programmed_rate *= block->millimeters;
         }
     }
+    if (block->motion.beltDebug) {
+        BeltMotion::limitDebugBlock(block->rapid_rate, block->programmed_rate, block->acceleration);
+    }
     // TODO: Need to check this method handling zero junction speeds when starting from rest.
     if ((block_buffer_head == block_buffer_tail) || (block->motion.systemMotion)) {
         // Initialize block entry speed as zero. Assume it will be starting from rest. Planner will correct this later.
@@ -390,6 +409,8 @@ bool plan_buffer_line(float* target, plan_line_data_t* pl_data) {
             } else {
                 convert_delta_vector_to_unit_vector(junction_unit_vec);
                 float junction_acceleration = limit_acceleration_by_axis_maximum(junction_unit_vec);
+                if (block->motion.beltDebug)
+                    junction_acceleration = MIN(junction_acceleration, BeltMotion::debugAcceleration);
                 float sin_theta_d2          = sqrtf(0.5f * (1.0f - junction_cos_theta));  // Trig half angle identity. Always positive.
                 block->max_junction_speed_sqr =
                     MAX(MINIMUM_JUNCTION_SPEED * MINIMUM_JUNCTION_SPEED,

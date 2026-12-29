@@ -94,16 +94,17 @@ struct JogHistory {
 
 // Fixed-size, read-only summaries. No motor commands or log writes during sampling.
 struct MotionDiagnostics {
-    enum class Mode { Jog, Move, Hold };
+    enum class Mode { Jog, Move, Hold, Cycle };
 
     struct Axis {
         double startPosition = 0, startTarget = 0;
         double position = 0, target = 0, pwm = 0;
         double peakError = 0, peakStep = 0, peakPWM = 0;
         uint32_t peakErrorMs = 0, saturatedMs = 0, reversals = 0;
-        int lastSign = 0;
+        int lastSign = 0, loadedSign = 0;
+        uint32_t loadedFlips = 0, atLimitMs = 0;
 
-        void sample(double pos, double tgt, double output, uint32_t elapsed, uint32_t dt) {
+        void sample(double pos, double tgt, double output, uint32_t elapsed, uint32_t dt, bool movingToPoint = false) {
             if (elapsed == 0) {
                 startPosition = pos;
                 startTarget = tgt;
@@ -111,6 +112,7 @@ struct MotionDiagnostics {
                 const double step = std::abs(tgt - target);
                 if (step > peakStep) peakStep = step;
                 if (std::abs(pwm) >= 1000 && dt <= 100) saturatedMs += dt;
+                if (dt <= 100 && (pwm >= 600 || pwm <= (movingToPoint ? -800 : -1023))) atLimitMs += dt;
             }
             position = pos;
             target = tgt;
@@ -122,6 +124,10 @@ struct MotionDiagnostics {
             }
             if (std::abs(output) > peakPWM) peakPWM = std::abs(output);
             const int sign = (output > 0) - (output < 0);
+            if (std::abs(output) >= 80) {
+                if (loadedSign && sign != loadedSign) ++loadedFlips;
+                loadedSign = sign;
+            }
             if (sign != 0) {
                 if (lastSign != 0 && lastSign != sign) ++reversals;
                 lastSign = sign;

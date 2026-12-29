@@ -1078,11 +1078,37 @@ static Error maslow_set_zStop(const char* value, WebUI::AuthenticationLevel auth
     return Error::Ok;
 }
 
+static Error maslow_belt_debug(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
+    if (value && *value) {
+        if (strcmp(value, "0") && strcmp(value, "1")) return Error::InvalidValue;
+        if (sys.state() != State::Idle || plan_get_current_block() || Maslow.calibration.beltOperationActive())
+            return Error::IdleError;
+        if (*value == '1') {
+            const Error guard = checkMaslowMotion();
+            if (guard != Error::Ok) return guard;
+            if (!Maslow.safetyOn ||
+                Maslow.calibration.orientation != HORIZONTAL || Maslow.calibration.currentState != READY_TO_CUT) {
+                log_warn("MDEBUG requires safety on and horizontal READY_TO_CUT");
+                return Error::SystemGcLock;
+            }
+        }
+        Maslow.beltDebug = *value == '1';
+    }
+    if (Maslow.beltDebug && Maslow.driverFaultActive()) {
+        log_warn("GPIO40 LOW: warning only, check driver fault before motion");
+    }
+    log_info("MDEBUG enabled=" << int(Maslow.beltDebug) << " f=" << int(sys.f_override())
+             << " r=" << int(sys.r_override()));
+    return Error::Ok;
+}
+
 static Error maslow_get_info(const char* value, WebUI::AuthenticationLevel auth_level, Channel& out) {
     Maslow.getInfo();
-    Maslow.logLoadZPosDebug();
-    // 仅在 $MINFO=1 时查询已有反馈统计，避免常规界面轮询增加日志开销。
+    // 仅在 $MINFO=1 时输出 Z 调试和反馈统计，避免常规界面轮询刷屏。
     if (value && strcmp(value, "1") == 0) {
+        log_info("DRV8876 nFAULT GPIO40=" << (Maslow.driverFaultActive() ? "LOW" : "HIGH")
+                 << " startup_self_test=" << (Maslow.startupSelfTestPassed() ? "passed" : "not_passed"));
+        Maslow.logLoadZPosDebug();
         const char* const labels[ARM_COUNT] = { "TL", "TR", "BL", "BR" };
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
             MotorUnit& axis = Maslow.axis[arm];
@@ -1194,6 +1220,7 @@ void make_user_commands() {
     new UserCommand("CALRESET", M + "/resetCalibration", maslow_reset_calibration, anyState);
     new UserCommand("ESTOP", M + "/estop", maslow_estop, anyState);
     new UserCommand("SETZSTOP", M + "/setZStop", maslow_set_zStop, anyState);
+    new UserCommand("MDEBUG", M + "/beltDebug", maslow_belt_debug, anyState);
     new UserCommand("MINFO", M + "/getInfo", maslow_get_info, anyState);
     new UserCommand("GSTATE", M + "/gstate", maslow_get_state, anyState);
 };

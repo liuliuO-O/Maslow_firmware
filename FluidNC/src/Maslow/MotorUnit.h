@@ -12,6 +12,8 @@
 #include "DCMotor.h"
 #include "memory"
 #include "SparkFun_I2C_Mux_Arduino_Library.h"
+#include "CalibrationSamplingHold.h"
+#include "BeltMotionControl.h"
 
 class MotorUnit {
 public:
@@ -42,11 +44,17 @@ public:
     uint32_t getEncoderRetryRecoveries() const { return encoderRetryRecoveries; }
     bool encoderRetryExhausted() const { return consecutiveI2CFailures >= 3; }
     double   recomputePID();
+    double   positionCommand() { return positionPID.getOutput(getPosition(), setpoint); }
+    void     driveLinear(double pwm);  // 只用于运动跟踪和锁定采样，不改变回收、放带和普通 PID。
+    void     resetIdleHold();
+    bool     holdIdleReference(uint32_t now);  // Ready To Cut 空闲时持续柔性保力。
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
     bool     comply();
     bool     retract();
     bool     extend(double targetLength);
+    // 仅用于水平校准斜坡。每 25 ms 减 12，抵消同期约 4～8 的增加。
+    void easeCalibrationPull() { retract_speed = retract_speed > 12 ? retract_speed - 12 : 0; }
     bool     pull_tight(int currentThreshold, bool retainLoad = false);
     bool     motor_test();
     void     fullOut();
@@ -111,6 +119,10 @@ private:
     bool calibrationRampActive = false;
     uint16_t calibrationRampRemainderTicks = 0;
     float    retract_baseline         = 700;
+
+    // Ready To Cut 空闲保持：以进入空闲瞬间的实测带长为参考，附加小幅收带偏置。
+    MaslowCalibrationSamplingHold::Controller idleHoldController{ BeltMotion::idlePreloadPWM };
+    bool idleHoldActive = false;
 
     //comply variables
     unsigned long lastCallToComply  = millis();

@@ -7,6 +7,8 @@
 #include "MaslowEnums.h"
 #include "MotorUnit.h"
 #include "MotionDiagnostics.h"
+#include "BeltMotionControl.h"
+#include "SpoolControl.h"
 #include "Calibration.h"
 #include "../System.h"  // sys.*
 #include "../Planner.h"
@@ -91,6 +93,7 @@ public:
     int    failingEncoder(String& why, bool includeRecent, uint32_t now);
     bool   driverFaultActive() const;  // 检测共用故障输入。
     bool   motionFaultActive() const;  // 检测阻止运动的故障。
+    bool   startupSelfTestPassed() const { return startupSelfTestsPassed; }
     void   setTargets(float xTarget, float yTarget, float zTarget, bool tl = true, bool tr = true, bool bl = true, bool br = true);
     void   setEncoderGeometry(float beltToothSpacing, float encoderTeeth);
     double getTargetX();
@@ -141,6 +144,10 @@ public:
     // watchdog fires spuriously and latches the red LED until a power cycle.
     volatile bool uploadInProgress = false;
     String axis_id_to_label(int axis_id);
+    static const char* armLabel(int arm) {
+        static const char* const labels[] = { "TL", "TR", "BL", "BR" };
+        return arm >= 0 && arm < ARM_COUNT ? labels[arm] : "?";
+    }
     void   safety_control();
     bool   axis_homed[4] = { false, false, false, false };
 
@@ -170,6 +177,18 @@ public:
 
     MotorUnit axis[ARM_COUNT];
     MotionDiagnostics motionDiagnostics;
+    BeltMotion::Tracker beltTrack[ARM_COUNT];
+    bool beltDebug = false;  // RAM only, enabled at idle
+    uint32_t spoolLogTime = 0;
+    BeltMotion::Spool::Coordinator spool;
+    void sampleSpoolGeometry();
+    BeltMotion::FollowGuard followGuard[ARM_COUNT];
+    bool beltHoldRequested = false;
+    uint32_t beltHoldTime = 0;
+    BeltMotion::History beltHistory;
+    BeltMotion::HoldRecovery beltRecovery;
+    uint32_t holdLogTime = 0;
+    void serviceBeltHistory();
     JogHistory jogHistory, pendingJog;
 
     bool readingFromSD = false;  //Used to turn off reading from the encoders when reading from the - i dont think we need this anymore TODO

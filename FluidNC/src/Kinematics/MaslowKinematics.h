@@ -78,6 +78,7 @@ namespace Kinematics {
         float getArmLength() const { return _armLength; }
         float getSpoilboardThickness() const { return _spoilboardThickness; }
         float getWorkThickness() const { return _workThickness; }
+        bool usesFixedZ() const { return _fixedZ; }
         float getCenterX() const { return _centerX; }
         float getCenterY() const { return _centerY; }
 
