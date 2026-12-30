@@ -4,6 +4,7 @@
 // Use of this source code is governed by a GPLv3 license that can be found in the LICENSE file.
 
 #include "MotionControl.h"
+#include "Kinematics/MaslowKinematics.h"
 
 #include "Machine/MachineConfig.h"
 #include "Machine/Homing.h"  // run_cycles
@@ -15,6 +16,7 @@
 #include "Settings.h"        // coords
 
 #include <cmath>
+#include <algorithm>
 
 // M_PI is not defined in standard C/C++ but some compilers
 // support it anyway.  The following suppresses Intellisense
@@ -100,6 +102,7 @@ void mc_cancel_jog() {
 // unless invert_feed_rate is true. Then the feed_rate means that the motion should be completed in
 // (1 minute)/feed_rate time.
 bool mc_linear(float* target, plan_line_data_t* pl_data, float* position) {
+    pl_data->beltTravelRejected = false;
     if (!pl_data->is_jog) {  // soft limits for jogs have already been dealt with
         limits_soft_check(target);
     }
@@ -113,7 +116,7 @@ bool mc_linear(float* target, plan_line_data_t* pl_data, float* position) {
 // The arc is approximated by generating a huge number of tiny, linear segments. The chordal tolerance
 // of each segment is configured in the arc_tolerance setting, which is defined to be the maximum normal
 // distance from segment to the circle when the end points both lie on the circle.
-void mc_arc(float*            target,
+static void arcPass(float*            target,
             plan_line_data_t* pl_data,
             float*            position,
             float*            offset,
@@ -122,7 +125,8 @@ void mc_arc(float*            target,
             size_t            axis_1,
             size_t            axis_linear,
             bool              is_clockwise_arc,
-            int               pword_rotations) {
+            int               pword_rotations,
+            Kinematics::MaslowKinematics* preflight) {
     float center_axis0 = position[axis_0] + offset[axis_0];
     float center_axis1 = position[axis_1] + offset[axis_1];
     float r_axis0      = -offset[axis_0];  // Radius vector from center to current location
@@ -162,16 +166,21 @@ void mc_arc(float*            target,
     // (2x) arc_tolerance. For 99% of users, this is just fine. If a different arc segment fit
     // is desired, i.e. least-squares, midpoint on arc, just change the mm_per_arc_segment calculation.
     // For most uses, this value should not exceed 2000.
-    uint16_t segments =
-        uint16_t(floorf(fabsf(0.5 * angular_travel * radius) / sqrtf(config->_arcTolerance * (2 * radius - config->_arcTolerance))));
+    const float tolerance = config->_arcTolerance;
+    const float arcSpan = fabsf(angular_travel);
+    // 半径过小也要覆盖整圈，不能因取整或 uint16 溢出把大圆变成一条直线。
+    const float divisor = sqrtf(tolerance * (2 * radius - tolerance));
+    const float requested = divisor > 0 ? floorf(0.5f * arcSpan * radius / divisor) : 0;
+    const float countRequired = std::max(requested, ceilf(arcSpan / 0.25f));
+    if (!std::isfinite(countRequired) || countRequired > UINT16_MAX || !(radius > 0) ||
+        !(tolerance > 0) || !std::isfinite(radius) || !std::isfinite(tolerance)) {
+        pl_data->beltTravelRejected = true;
+        return;
+    }
+    const uint16_t segments = static_cast<uint16_t>(countRequired);
     if (segments) {
-        // Multiply inverse feed_rate to compensate for the fact that this movement is approximated
-        // by a number of discrete segments. The inverse feed_rate should be correct for the sum of
-        // all segments.
-        if (pl_data->motion.inverseTime) {
-            pl_data->feed_rate *= segments;
-            pl_data->motion.inverseTime = 0;  // Force as feed absolute mode over arc segments.
-        }
+        // 规划器还会乘本弦的长度。G93 必须保持倒数时间标记，逐弦分摊总时长。
+        if (pl_data->motion.inverseTime) pl_data->feed_rate *= segments;
         float theta_per_segment = angular_travel / segments;
         float linear_per_segment[MAX_N_AXIS];
         linear_per_segment[axis_linear] = (target[axis_linear] - position[axis_linear]) / segments;
@@ -237,10 +246,17 @@ void mc_arc(float*            target,
                 position[i] += linear_per_segment[i];
             }
             pl_data->feed_rate = original_feedrate;  // This restores the feedrate kinematics may have altered
-            mc_linear(position, pl_data, previous_position);
-            previous_position[axis_0]      = position[axis_0];
-            previous_position[axis_1]      = position[axis_1];
-            previous_position[axis_linear] = position[axis_linear];
+            if (preflight) {
+                pl_data->beltTravelRejected = !preflight->drawingSegmentAllowed(previous_position, position);
+            } else {
+                mc_linear(position, pl_data, previous_position);
+            }
+            if (pl_data->beltTravelRejected) {
+                // 当前圆弧点尚未被接纳，不能将解释器坐标推进至无效端点。
+                copyAxes(position, previous_position);
+                return;
+            }
+            copyAxes(previous_position, position);
             // Bail mid-circle on system abort. Runtime command check already performed by mc_linear.
             if (sys.abort()) {
                 return;
@@ -248,7 +264,41 @@ void mc_arc(float*            target,
         }
     }
     // Ensure last segment arrives at target location.
-    mc_linear(target, pl_data, previous_position);
+    if (preflight) {
+        pl_data->beltTravelRejected = !preflight->drawingSegmentAllowed(previous_position, target);
+    } else {
+        mc_linear(target, pl_data, previous_position);
+    }
+}
+
+// 用同一插补器先验算所有弦，检查阶段不产生软限位、规划或输出副作用。
+void mc_arc(float*            target,
+            plan_line_data_t* pl_data,
+            float*            position,
+            float*            offset,
+            float             radius,
+            size_t            axis_0,
+            size_t            axis_1,
+            size_t            axis_linear,
+            bool              is_clockwise_arc,
+            int               pword_rotations) {
+    plan_line_data_t part = *pl_data;
+    part.beltTravelRejected = false;
+    if (auto* kinematics = Kinematics::getMaslowKinematics()) {
+        float checkPosition[MAX_N_AXIS] = {};
+        copyAxes(checkPosition, position);
+        arcPass(target, &part, checkPosition, offset, radius, axis_0, axis_1, axis_linear,
+                is_clockwise_arc, pword_rotations, kinematics);
+        if (part.beltTravelRejected || sys.abort()) {
+            pl_data->beltTravelRejected = part.beltTravelRejected;
+            return;
+        }
+        part = *pl_data;
+    }
+    part.beltTravelRejected = false;
+    arcPass(target, &part, position, offset, radius, axis_0, axis_1, axis_linear,
+            is_clockwise_arc, pword_rotations, nullptr);
+    pl_data->beltTravelRejected = part.beltTravelRejected;
 }
 
 // Execute dwell in seconds.
@@ -296,6 +346,10 @@ GCUpdatePos mc_probe_cycle(float* target, plan_line_data_t* pl_data, bool away, 
     }
     // Setup and queue probing motion. Auto cycle-start should not start the cycle.
     mc_linear(target, pl_data, gc_state.position);
+    if (pl_data->beltTravelRejected) {
+        config->_stepping->endLowLatency();
+        return GCUpdatePos::None;
+    }
     // Activate the probing state monitor in the stepper module.
     probeState = ProbeState::Active;
     // Perform probing cycle. Wait here until probe is triggered or motion completes.

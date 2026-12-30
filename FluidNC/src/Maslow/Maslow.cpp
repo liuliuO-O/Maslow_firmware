@@ -4,6 +4,7 @@
 
 #include "Maslow.h"
 #include "EncoderPosition.h"
+#include "BeltSnapshot.h"
 #include "../Report.h"
 #include "../WebUI/WifiConfig.h"
 #include "../Protocol.h"
@@ -38,9 +39,6 @@ static constexpr bool brEncoderReversed = false;
 // NVS 带长记录的方向标记。
 static constexpr int32_t beltDirectionMask = (tlEncoderReversed ? 1 : 0) | (trEncoderReversed ? 2 : 0) |
                                              (blEncoderReversed ? 4 : 0) | (brEncoderReversed ? 8 : 0);
-
-#define motorPWMFreq 2000
-#define motorPWMRes 10
 
 #define tlIn1Pin 45
 #define tlIn1Channel 0
@@ -94,20 +92,39 @@ static constexpr int   MASLOW_POSITION_ERROR_MAX_HITS = 10;
 
 // Initialization function
 void Maslow_::begin(void (*sys_rt)()) {
-    log_info("SPOOLCFG spider_stage6 debug_default=0 gpio40=warn_only zzk=f85995d5 move_preload=" << BeltMotion::calibMovePreloadBase
+    log_info("SPOOLCFG spider_ignore40 debug_default=0 gpio40=ignored geo_min=70 far_extra_max=60 move_preload="
+             << BeltMotion::calibMovePreloadBase
              << " motion_preload=" << BeltMotion::Spool::MOTION_PRELOAD_PWM
              << " idle_preload=" << BeltMotion::idlePreloadPWM << " hold_preload="
              << MaslowCalibrationSamplingHold::preloadPWM << " trim_max=" << BeltMotion::preloadMaxPWM
              << " err_limit_mm=" << MASLOW_POSITION_ERROR_LIMIT_MM
              << " hits=" << MASLOW_POSITION_ERROR_MAX_HITS
-             << " spool_window_ms=80 gear=24/36 core_mm=50 cut_mm=" << BeltMotion::cutLength
+             << " spool_window_ms=" << BeltMotion::Spool::SPOOL_EVAL_INTERVAL_MS
+             << " gear_out_to_drum=" << Spider::drumRatio << " gearbox=" << Spider::gearboxRatio
+             << " core_mm=" << Spider::coreDiameter << " full_mm=" << Spider::fullDiameter
+             << " cut_mm=" << BeltMotion::cutLength
              << " knot_mm=" << BeltMotion::knotLength << " net_mm=" << BeltMotion::netLength
-             << " layer_est=1.4 payout_cap=200/600 yield_mm=3");
+             << " layer_est=" << Spider::layerThickness << " payout_cap=200/600 yield_mm=3");
+    log_info("SPIDER motor=37R-520-2460 V=" << Spider::supplyV << " rpm_rated/free=" << Spider::ratedRPM << "/" << Spider::freeRPM
+             << " A_free/rated/stall=" << Spider::noLoadA << "/" << Spider::ratedA << "/" << Spider::stallA
+             << " nominal_sense_V_A=" << Spider::senseVoltsPerAmp << " nominal_itrip_A=" << Spider::choppingA);
+    if (2 * Spider::layerRadius(0) > Spider::fullDiameter) {
+        log_warn("Nominal winding exceeds full diameter; usable belt travel requires measurement");
+    }
     startupSelfTestsPassed = false;
+    if (using_default_config || sys.state() == State::ConfigAlarm) {
+        error = true;
+        errorMessage = "Valid external machine configuration required before active self-tests";
+        log_error(errorMessage.c_str());
+    }
     servoFaultReported = false;
-    Wire.begin(5, 4, 200000);
+    const bool wireOK = Wire.begin(Spider::sdaPin, Spider::sclPin, Spider::busHz);
     Wire.setTimeOut(10);
-    I2CMux.begin(TCAADDR, Wire);
+    if (!wireOK || !I2CMux.begin(Wire)) {
+        error = true;
+        errorMessage = "TCA9546A startup check failed";
+        log_error(errorMessage.c_str());
+    }
 
     // 四路 DRV8876 共用 GPIO40 故障输入，低电平有效。
     pinMode(SERVOFAULT, INPUT);
@@ -179,6 +196,12 @@ void Maslow_::begin(void (*sys_rt)()) {
                  << " extend=" << calibration.extendDist << " threshold=" << calibration.retractCurrentThreshold);
         auto* kin = Kinematics::getMaslowKinematics();
         if (kin) {
+            log_info("SPIDER outlet_mm=" << kin->getArmLength() << " end_mm=" << kin->getBeltEndExtension()
+                     << " encoder_mm_rev=" << axis[_TL].getMmPerRevolution() << " fixed_z=" << kin->usesFixedZ());
+            if (std::fabs(kin->getArmLength() - Spider::outletRadius) > 0.001f ||
+                !Spider::allAllow(travel, calibration.extendDist)) {
+                log_warn("Check installed maslow.yaml: outlet radius or extension differs from Spider profile");
+            }
             const char* labels[] = {"TL", "TR", "BL", "BR"};
             for (int arm = _TL; arm < ARM_COUNT; ++arm) {
                 const auto* settings = config->_axes->_axis[arm];
@@ -186,6 +209,7 @@ void Maslow_::begin(void (*sys_rt)()) {
                 log_info("CONFIG ms=" << static_cast<uint32_t>(millis()) << " axis=" << labels[arm]
                          << " anchor=" << kin->getAnchorCoord(arm, Coord_X) << "/"
                          << kin->getAnchorCoord(arm, Coord_Y) << "/" << kin->getAnchorCoord(arm, Coord_Z)
+                         << " travel=" << travel[arm].minimum << "/" << travel[arm].maximum
                          << " rate=" << settings->_maxRate << " accel=" << settings->_acceleration);
             }
         }
@@ -394,6 +418,12 @@ void Maslow_::update() {
 
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
             if (calibration.currentState == READY_TO_CUT) {
+                for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                    if (!travel[arm].allows(beltLength[arm]) || !travel[arm].allows(axis[arm].getPosition())) {
+                        eStop(String("Belt outside travel: ") + armLabel(arm));
+                        return;
+                    }
+                }
                 Maslow.recomputePID();
                 if (error) return;
                 serviceBeltHistory();
@@ -455,6 +485,12 @@ void Maslow_::update() {
                 // Ready To Cut 空闲持续柔性保力，避免停后松带；反馈异常时立即停止全部输出。
                 const uint32_t now = millis();
                 bool held = true;
+                for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                    if (!travel[arm].allows(axis[arm].getPosition())) {
+                        eStop(String("Idle belt outside travel: ") + armLabel(arm));
+                        return;
+                    }
+                }
                 for (int arm = _TL; arm < ARM_COUNT; ++arm) {
                     held &= axis[arm].holdIdleReference(now);
                 }
@@ -596,31 +632,20 @@ int Maslow_::failingEncoder(String& why, bool includeRecent, uint32_t now) {
 }
 
 // This computes the target lengths of the belts based on the target x and y coordinates and sends that information to each arm.
-void Maslow_::setTargets(float xTarget, float yTarget, float zTarget, bool tl, bool tr, bool bl, bool br) {
-    //Store the target x and y coordinates for the getTargetN() functions
+bool Maslow_::setTargets(float xTarget, float yTarget, float zTarget, bool relative) {
+    auto* k = Kinematics::getMaslowKinematics();
+    if (!k) return false;
+    float lengths[ARM_COUNT];
+    for (int i = _TL; i < ARM_COUNT; ++i) {
+        lengths[i] = k->compute(i, xTarget, yTarget, zTarget);
+        // 水平标定先求几何差量，最终可达性由调用方在加回实测起点后检查。
+        if (!std::isfinite(lengths[i]) || lengths[i] <= 0 || (!relative && !travel[i].allows(lengths[i]))) return false;
+    }
     targetX = xTarget;
     targetY = yTarget;
     targetZ = zTarget;
-
-    using namespace Kinematics;
-    MaslowKinematics* kinematics = getMaslowKinematics();
-    if (!kinematics) {
-        log_error("MaslowKinematics not available");
-        return;
-    }
-
-    if (tl) {
-        axis[_TL].setTarget(kinematics->computeTL(xTarget, yTarget, zTarget));
-    }
-    if (tr) {
-        axis[_TR].setTarget(kinematics->computeTR(xTarget, yTarget, zTarget));
-    }
-    if (bl) {
-        axis[_BL].setTarget(kinematics->computeBL(xTarget, yTarget, zTarget));
-    }
-    if (br) {
-        axis[_BR].setTarget(kinematics->computeBR(xTarget, yTarget, zTarget));
-    }
+    for (int i = _TL; i < ARM_COUNT; ++i) axis[i].setTarget(lengths[i]);
+    return true;
 }
 
 void Maslow_::setEncoderGeometry(float beltToothSpacing, float encoderTeeth) {
@@ -840,6 +865,7 @@ void Maslow_::recomputePID() {
         const float excess = motor.getPositionError();
         loaded |= std::abs(excess) >= 4 || motor.getDrivePWM() <= -950;
         int level = followGuard[i].level(now, excess, motor.getDrivePWM());
+        if (horizontal) level = std::max(level, spool.axes[i].loadRisk(now, excess, motor.getDrivePWM()));
         if (level > risk) { risk = level; riskArm = i; }
     }
     if (horizontal && sys.state() == State::Cycle) {
@@ -873,7 +899,11 @@ void Maslow_::recomputePID() {
             if (horizontal) {
                 auto& a = spool.axes[i];
                 const auto oldState = a.spoolState;
-                const double drive = a.command(now, motor.getPosition(), motor.getTarget(), adc, raw);
+                const bool trimAllowed = !loaded && !risk && !beltHoldRequested &&
+                                         !spool.degraded && spool.worstDebt < 2;
+                // GPIO40 只保留告警，不再参与控制（用户确认忽略该故障线报警）。
+                const double drive = a.command(now, motor.getPosition(), motor.getTarget(), adc, raw,
+                                               motor.getPosition() - shortest, trimAllowed, false);
                 if (a.spoolState != oldState) {
                     log_info("SPOOL_STATE ms=" << now << " axis=" << armLabel(i) << " state=" << a.name()
                              << " gap=" << -gap << " eff=" << a.spoolPayoutEff << " debt=" << a.spoolPayoutDebt);
@@ -886,8 +916,8 @@ void Maslow_::recomputePID() {
                     log_warn("SPOOL_TIMEOUT axis=" << armLabel(i) << " limit=40");
                 }
                 // 保留 zzk 的整数截断与线性输出，不再串联第五阶段补偿。
-                motor.driveLinear(static_cast<int>(drive));
-                track.trim = BeltMotion::Spool::MOTION_PRELOAD_PWM;
+                motor.driveLinear(a.pacedDrive(now, motor.getDrivePWM(), drive, gap));
+                track.trim = BeltMotion::Spool::MOTION_PRELOAD_PWM + a.extraTrim;
                 track.efficiency = a.spoolEffValid ? a.spoolPayoutEff : -1;
                 track.debt = a.spoolPayoutDebt;
                 track.slow = a.spoolState == BeltMotion::Spool::Axis::SpoolState::PayOutSlow;
@@ -920,7 +950,8 @@ void Maslow_::recomputePID() {
         plan_set_belt_limit(spool.percent);
         if (prior != spool.percent) {
             log_info("SPOOL_LIMIT ms=" << now << " pct=" << spool.percent << " reason=" << spool.reason
-                     << " geo=" << spool.geometry.cap << " debt=" << spool.worstDebt);
+                     << " geo=" << spool.geometry.cap << " debt=" << spool.worstDebt
+                     << " risk=" << risk << " fault=" << servoFaultReported);
         }
     } else if (!tracking && spool.axes[0].initialized) {
         // 暂停后清除探测与让力，保留限速直至正常恢复，禁止在 Hold 中重规划。
@@ -960,7 +991,8 @@ void Maslow_::recomputePID() {
             if (beltDebug) {
                 log_info("BELT_DEBUG ms=" << now << " line=" << line << " f=" << int(sys.f_override())
                          << " r=" << int(sys.r_override()) << " cap=" << spool.percent << pair);
-            } else log_info("SPOOLDIAG ms=" << now << " yield=" << yieldTakeup << " load=" << loaded << " f=" << int(sys.f_override()) << " cap=" << spool.percent << pair);
+            } else log_info("SPOOLDIAG ms=" << now << " yield=" << yieldTakeup << " load=" << loaded << " f=" << int(sys.f_override()) << " cap=" << spool.percent << pair
+                            << " risk=" << risk << " fault=" << servoFaultReported);
         }
     }
 
@@ -979,11 +1011,13 @@ void Maslow_::sampleSpoolGeometry() {
     float x, y;
     if (!k->computeXYfromBeltLengths(tl, tr, x, y)) {
         spool.geometry.valid = false;
+        spool.geometry.cap = 40;
         return;
     }
     const double ax[] = {k->getTlX(), k->getTrX(), k->getBlX(), k->getBrX()};
     const double ay[] = {k->getTlY(), k->getTrY(), k->getBlY(), k->getBrY()};
-    spool.geometry.sample(x + k->getCenterX(), y + k->getCenterY(), ax, ay);
+    // GPIO40 报警不再切换保守几何档位，始终按正常 75 mm / 70% 下限计算。
+    spool.geometry.sample(x + k->getCenterX(), y + k->getCenterY(), ax, ay, false);
 }
 
 // 不在急停路径中打印环形缓冲。停机或完成减速后分批回放。
@@ -1205,6 +1239,24 @@ void Maslow_::setZStop() {
 }
 
 //This function saves the current belt positions to non-volatile storage
+static bool captureBeltGeometry(Spider::BeltGeometryRecord& record, MotorUnit* axes, float scaleX, float scaleY) {
+    const auto* k = Kinematics::getMaslowKinematics();
+    if (!k) return false;
+    record.directions = beltDirectionMask;
+    record.fixedZ = k->usesFixedZ();
+    record.outlet = k->getArmLength();
+    record.end = k->getBeltEndExtension();
+    record.scaleX = scaleX;
+    record.scaleY = scaleY;
+    record.spoilboard = k->getSpoilboardThickness();
+    record.work = k->getWorkThickness();
+    for (int i = _TL; i < ARM_COUNT; ++i) {
+        for (int j = 0; j < 3; ++j) record.anchor[i][j] = k->getAnchorCoord(i, j);
+        record.mmPerTurn[i] = axes[i].getMmPerRevolution();
+    }
+    return record.matches(record);
+}
+
 void Maslow_::saveBeltPositions() {
     // Only save if in a valid state (belts are tight and at known positions)
     int currentState = calibration.getCurrentState();
@@ -1221,36 +1273,20 @@ void Maslow_::saveBeltPositions() {
     }
 
     // 保存同一有效样本的带长和角度。
-    const char* positionKeys[ARM_COUNT] = { "tlPos", "trPos", "blPos", "brPos" };
-    const char* angleKeys[ARM_COUNT] = { "tlAngle", "trAngle", "blAngle", "brAngle" };
-    float positions[ARM_COUNT] = {};
-    uint16_t angles[ARM_COUNT] = {};
-    bool valid = true;
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+    Spider::BeltSnapshot snapshot = {};
+    auto& positions = snapshot.position;
+    bool valid = captureBeltGeometry(snapshot.geometry, axis, scaleX, scaleY);
+    for (int arm = _TL; valid && arm < ARM_COUNT; ++arm) {
         if (!axis[arm].updateEncoderPosition()) {
             valid = false;
             break;
         }
         positions[arm] = axis[arm].getPosition();
-        angles[arm] = axis[arm].getLastEncoderAngle();
+        snapshot.angle[arm] = axis[arm].getLastEncoderAngle();
     }
-
-    if (valid) {
-        for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-            int32_t encodedPosition;
-            memcpy(&encodedPosition, &positions[arm], sizeof(encodedPosition));
-            if (nvs_set_i32(nvsHandle, positionKeys[arm], encodedPosition) != ESP_OK ||
-                nvs_set_i32(nvsHandle, angleKeys[arm], angles[arm]) != ESP_OK) {
-                valid = false;
-                break;
-            }
-        }
-    }
-    // 仅将完整快照标记为有效。
-    if (valid && (nvs_set_i32(nvsHandle, "beltFormat", 2) != ESP_OK ||
-                  nvs_set_i32(nvsHandle, "beltDir", beltDirectionMask) != ESP_OK)) {
-        valid = false;
-    }
+    valid = valid && snapshot.validPositions(travel) &&
+            nvs_set_i32(nvsHandle, "beltFormat", Spider::savedBeltFormat) == ESP_OK &&
+            nvs_set_blob(nvsHandle, "beltSnapshot", &snapshot, sizeof(snapshot)) == ESP_OK;
     const esp_err_t markerResult = nvs_set_i32(nvsHandle, "beltValid", valid ? 1 : 0);
     const esp_err_t commitResult = nvs_commit(nvsHandle);
     nvs_close(nvsHandle);
@@ -1291,39 +1327,25 @@ void Maslow_::loadBeltPositions() {
     }
 
     int32_t beltFormat = 0;
-    int32_t savedDirection = 0;
-    if (nvs_get_i32(nvsHandle, "beltFormat", &beltFormat) != ESP_OK || beltFormat != 2 ||
-        nvs_get_i32(nvsHandle, "beltDir", &savedDirection) != ESP_OK || savedDirection != beltDirectionMask) {
-        nvs_close(nvsHandle);
-        log_info("Saved belt format or encoder directions changed; retract and extend to establish a fresh reference");
+    Spider::BeltSnapshot snapshot = {};
+    Spider::BeltGeometryRecord current = {};
+    size_t size = sizeof(snapshot);
+    bool valid = nvs_get_i32(nvsHandle, "beltFormat", &beltFormat) == ESP_OK && beltFormat == Spider::savedBeltFormat &&
+                 nvs_get_blob(nvsHandle, "beltSnapshot", &snapshot, &size) == ESP_OK && size == sizeof(snapshot) &&
+                 captureBeltGeometry(current, axis, scaleX, scaleY) && snapshot.geometry.matches(current) &&
+                 snapshot.validPositions(travel);
+    nvs_close(nvsHandle);
+    if (!valid) {
+        log_info("Saved belt geometry, scale, directions or format changed; rebuild the belt reference");
         markBeltPositionsStale();
         return;
     }
-
-    // 校验四角保存带长及角度，再同步规划位置。
-    const char* positionKeys[ARM_COUNT] = { "tlPos", "trPos", "blPos", "brPos" };
-    const char* angleKeys[ARM_COUNT] = { "tlAngle", "trAngle", "blAngle", "brAngle" };
-    float positions[ARM_COUNT] = {};
-    bool valid = true;
-    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
-        int32_t encodedPosition = 0;
-        int32_t savedAngle = 0;
+    auto& positions = snapshot.position;
+    for (int arm = _TL; valid && arm < ARM_COUNT; ++arm) {
         uint16_t currentAngle = 0;
-        if (nvs_get_i32(nvsHandle, positionKeys[arm], &encodedPosition) != ESP_OK ||
-            nvs_get_i32(nvsHandle, angleKeys[arm], &savedAngle) != ESP_OK ||
-            savedAngle < 0 || savedAngle >= 4096 || !axis[arm].getRawEncoderAngle(currentAngle)) {
-            valid = false;
-            break;
-        }
-        memcpy(&positions[arm], &encodedPosition, sizeof(encodedPosition));
-        const int32_t angleDiff = MaslowEncoder::unwrapDelta(static_cast<uint16_t>(savedAngle), currentAngle);
-        if (!std::isfinite(positions[arm]) || abs(angleDiff) >= 1024) {
-            valid = false;
-            break;
-        }
-        positions[arm] -= (angleDiff / 4096.0f) * axis[arm].getMmPerRevolution();
+        valid = axis[arm].getRawEncoderAngle(currentAngle) && snapshot.adjust(arm, currentAngle);
     }
-    nvs_close(nvsHandle);
+    valid = valid && snapshot.validPositions(travel);
 
     if (valid) {
         for (int arm = _TL; arm < ARM_COUNT; ++arm) {
@@ -1733,27 +1755,20 @@ void Maslow_::safety_control() {
             panicCounter[i] = 0;
         }
 
-        //If the motor torque is high, but the belt is not moving
-        //  if motor is moving IN, this means the axis is STALL, we should warn the user and lower torque to the motor
-        //  if the motor is moving OUT, that means the axis has SLACK, so we should warn the user and stop the motor, until the belt starts moving again
-        // don't spam log, no more than once every 5 seconds
-
-        static int axisSlackCounter[4] = { 0, 0, 0, 0 };
-
-        axisSlackCounter[i] = 0;  //TEMP
-        if (axis[i].getMotorPower() > 450 && abs(axis[i].getBeltSpeed()) < 0.1 && !tick[i]) {
-            axisSlackCounter[i]++;
-            if (axisSlackCounter[i] > 3000) {
-                // log_info("SLACK:" << armLabel(i) << " motor power is " << int(axis[i].getMotorPower())
-                //                   << ", but the belt speed is" << axis[i].getBeltSpeed());
-                // log_info(axisSlackCounter[i]);
-                // log_info("Pull on " << armLabel(i) << " and restart!");
-                tick[i]             = true;
+        // 此处的计数与告警消隐无关。旧逻辑每轮清零，且遗漏负向收带。
+        // 保留原有的 3000 次门槛，不能把循环次数解释为毫秒。
+        static unsigned axisSlackCounter[4] = {};
+        const bool moving = sys.state() == State::Jog || sys.state() == State::Cycle || sys.state() == State::Hold;
+        if (moving && std::abs(axis[i].getDrivePWM()) > 450 && std::abs(axis[i].getBeltSpeed()) < 0.1) {
+            if (++axisSlackCounter[i] > 3000U) {
                 axisSlackCounter[i] = 0;
-                Maslow.panic(String("Belt slack protection on arm ") + String(i));
+                log_warn("Sustained belt drive without motion: " << armLabel(i));
+                Maslow.eStop("Belt drive stalled or slack");
+                return;
             }
-        } else
+        } else {
             axisSlackCounter[i] = 0;
+        }
 
         //If the motor has a position error greater than 1mm and we are running a file or jogging
         if ((abs(axis[i].getPositionError()) > 1) && (sys.state() == State::Jog || sys.state() == State::Cycle) && !tick[i]) {

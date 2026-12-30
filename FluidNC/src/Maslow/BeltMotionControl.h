@@ -3,17 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "SpiderHardware.h"
 
 // Spider 水平滚轮底盘。正值放带，负值收带。只消费已有编码器和 ADC 缓存。
 namespace BeltMotion {
-constexpr float coreRadius = 25.0f;
-constexpr float cutLength = 10000.0f / 4;  // 四条等长裁切
-constexpr float knotLength = 11.0f;        // 每条一个结，估算占用
-constexpr float netLength = cutLength - knotLength;  // 未扣盘内固定段和内部带路
-constexpr float layer = 1.4f;          // 暂用含齿厚度，待测等效层厚
-constexpr float reduction = 36.0f / 24.0f;
-constexpr float ratedRPM = 75.0f;     // 减速箱输出，已含 60:1
-constexpr float pi = 3.14159265f;
+constexpr float coreRadius = Spider::coreDiameter * .5f;
+constexpr float cutLength = Spider::beltStock / Spider::beltCount;
+constexpr float knotLength = Spider::knotsTotal / Spider::beltCount;
+constexpr float netLength = Spider::netLength;
+constexpr float layer = Spider::layerThickness;
+constexpr float reduction = Spider::drumRatio;
+constexpr float ratedRPM = Spider::ratedRPM;
+constexpr float pi = Spider::pi;
 // 持续收带预紧：不用弹簧，由四轴共同维持适度张力，避免远端或近端掉进零张力死区。
 // 校准转点、锁定保持和空闲保持使用较低的偏置，避免拖动万向球底盘。
 constexpr float motionPreloadBase = 120.0f;       // Jog/Cycle 基础收带偏置 PWM
@@ -31,14 +32,14 @@ inline float limit(float x, float low, float high) {
 
 // 卷径仅修正小幅速度前馈，不改变独立 AS5600 的长度标定。
 inline float estimatedRadius(float length) {
-    return std::sqrt(coreRadius * coreRadius + layer * limit(netLength - length, 0, netLength) / pi);
+    return Spider::drumRadius(length);
 }
 
 // 按相对最短带长度、估算卷径和当前电流估计所需收带偏置。电流只限制已明显吃力的轴，
 // 低电流（疑似松带）时保持较大预紧，不能把 ADC 当作张力闭环。
 inline float tensionBias(float shortest, float length, float adc, float base, float farExtra) {
     const float far = limit((length - shortest) / 250.0f, 0.0f, 1.0f);
-    const float radiusScale = limit(estimatedRadius(length) / 38.5f, 0.65f, 1.0f);
+    const float radiusScale = limit(estimatedRadius(length) / (Spider::fullDiameter * .5f), 0.65f, 1.0f);
     const float currentScale = limit((450.0f - adc) / 300.0f, 0.35f, 1.0f);
     return limit((base + farExtra * far) * radiusScale * currentScale, 0.0f, preloadMaxPWM);
 }
@@ -336,7 +337,7 @@ struct Tracker {
         const bool newTarget = now - targetTime >= 10U;
         speed(now, target, targetTime, lastTarget, requested);
         speed(sample, position, feedbackTime, lastPosition, measured);
-        if (newTarget) rpm = requested * (60.0f * reduction) / (2.0f * pi * estimatedRadius(position));
+        if (newTarget) rpm = Spider::gearboxRPM(requested, position);
 
         const float demand = target - windowTarget;
         const uint32_t elapsed = now - windowTime;

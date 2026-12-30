@@ -19,6 +19,7 @@
 
 #include "Kinematics.h"
 #include "../Maslow/MaslowEnums.h"
+#include "../Maslow/BeltGeometry.h"
 
 namespace Kinematics {
     class MaslowKinematics : public KinematicSystem {
@@ -75,6 +76,12 @@ namespace Kinematics {
         float getBrY() const { return getAnchorCoord(_BR, Coord_Y); }
         float getBrZ() const { return getAnchorCoord(_BR, Coord_Z); }
         float getBeltEndExtension() const { return _beltEndExtension; }
+        float dynamicZ(float z) const { return _fixedZ ? 0.0f : z; }
+        float beltHeight(int arm, float z) const {
+            return dynamicZ(z) + anchor_location[arm][Coord_Z] + _spoilboardThickness + _workThickness;
+        }
+        bool drawingSegmentAllowed(const float* from, const float* to) const;
+        bool reachable(const float* from, const float* to) const;
         float getArmLength() const { return _armLength; }
         float getSpoilboardThickness() const { return _spoilboardThickness; }
         float getWorkThickness() const { return _workThickness; }
@@ -88,13 +95,13 @@ namespace Kinematics {
 
         // Setter methods for calibration system to update frame parameters
         void setFrameSize(float frameSize);
-        void setCalibrationAnchors(float tlX, float tlY, float trX, float trY, float brX);
+        bool setCalibrationAnchors(float tlX, float tlY, float trX, float trY, float brX);
         void setSpoilboardThickness(float thickness);
         void setWorkThickness(float thickness);
 
     private:
         // Validation and correction helper method
-        void validateAndCorrectAnchorCoordinates();
+        bool _validFrame = false;
 
         // Anchor point coordinates (in mm) - [ARM_COUNT][Coord_COUNT]
         // Access as: anchor_location[arm][coord] where arm is _TL/_TR/_BL/_BR and coord is Coord_X/Coord_Y/Coord_Z
@@ -106,8 +113,8 @@ namespace Kinematics {
         };
 
         // Belt and arm parameters (in mm)
-        float _beltEndExtension = 30.0f;   // Belt end extension
-        float _armLength        = 123.4f;  // Arm length
+        float _beltEndExtension = Spider::endExtension;   // Belt end extension
+        float _armLength        = Spider::outletRadius;  // Arm length
 
         // Material thickness offsets (in mm) - accounts for spoil board and work piece thickness
         float _spoilboardThickness = 0.0f;  // Spoil board thickness added to all anchor heights
@@ -121,14 +128,14 @@ namespace Kinematics {
         float _maxSegmentLength = 5.0f;  // Maximum segment length (mm) before breaking into smaller segments
 
         // Belt-to-encoder geometry
-        float _beltToothSpacing = 1.9988f;
-        float _encoderTeeth     = 22.0f;
+        float _beltToothSpacing = Spider::effectivePitch;
+        float _encoderTeeth     = Spider::encoderTeeth;
 
         // Flag to prevent recursion during segmentation
         bool _isSegmenting = false;
 
         // Flag to determine if arms move with Z changes
-        bool _fixedZ = false;  // When true, belt lengths ignore current Z position (use only fixed anchor Z values)
+        bool _fixedZ = true;  // When true, belt lengths ignore current Z position (use only fixed anchor Z values)
 
         // Initialize center coordinates
         void calculateCenter();

@@ -143,7 +143,8 @@ using namespace BeltMotion;
 int main() {
     static_assert(cutLength == 2500 && netLength == 2489, "one knot per belt");
     assert(estimatedRadius(2489) == coreRadius && estimatedRadius(2488) > coreRadius);
-    assert(std::abs(estimatedRadius(550) - 38.589f) < .01f);
+    assert(std::abs(Spider::layerRadius(550) - 35.2449f) < .01f);
+    assert(std::abs(estimatedRadius(550) - 35.2449f) < .001f && std::abs(estimatedRadius(0) - 37.64669f) < .001f);
     assert(estimatedRadius(3000) == 25 && estimatedRadius(-10) == estimatedRadius(0));
     Tracker t;
     uint32_t start = UINT32_MAX - 99;
@@ -151,7 +152,7 @@ int main() {
         uint32_t now = start + 10*i;
         t.observe(now, now, 500 + i*.5f, 500 + i*.5f);
     }
-    assert(std::abs(t.rpm - 18.56f) < .02f && std::abs(t.measured-50)<.01);
+    assert(std::abs(t.rpm - 20.32059f) < .002f && std::abs(t.measured-50)<.01);
     assert(!t.slow && t.efficiency == 1 && !t.debt);
     assert(t.command(0,0,0,false)==0);
     assert(t.command(900,5,900,false)==600);
@@ -592,14 +593,15 @@ int main(){
         probe.axis[_BR].target = probe.axis[_BR].pos = 790+i*.1;
         probe.recomputePID();
     }
-    // 阶段六水平固定收带偏置 200，四轴采用同一偏置。
-    for(auto& motor : probe.axis) assert(motor.motor.pwm == -200);
-    assert(probe.beltTrack[_BR].trim == 200);
-    // 共用故障输入只告警，不再关闭水平预紧；非水平仍按普通 PID 输出零。
+    // 长带低载有额外预紧，短带保持基础偏置，故障时撤销额外补偿。
+    assert(probe.axis[_TL].motor.pwm == -200);
+    assert(probe.axis[_BR].motor.pwm < -200 && probe.axis[_BR].motor.pwm >= -260);
+    assert(probe.beltTrack[_BR].trim > 200);
+    // GPIO40 告警不再关闭额外预紧或几何降档，只保留其原始电平记录。
     probe.servoFaultReported=true;
     nowMs+=10;
     probe.recomputePID();
-    assert(probe.axis[_BR].motor.pwm == -200);
+    assert(probe.axis[_BR].motor.pwm < -200 && probe.axis[_BR].motor.pwm >= -260);
     probe.servoFaultReported=false;
     probe.calibration.orientation=1;
     nowMs+=10;
@@ -610,6 +612,9 @@ int main(){
     nowMs+=10;
     probe.recomputePID();
     assert(probe.beltTrack[_BR].trim==200);
+    // 恢复水平控制的第一帧只允许按实际时差增力，后续仍可持续收带。
+    assert(probe.axis[_TR].motor.pwm < 0 && probe.axis[_TR].motor.pwm >= -180);
+    for (int i=0; i<3; ++i) { nowMs+=10; probe.recomputePID(); }
     assert(probe.axis[_TR].motor.pwm < -200);
     Maslow_ m;
     auto& a=m.axis[_TR];
@@ -631,7 +636,7 @@ int main(){
     sys.mode=State::Cycle;
     m.recomputePID();
     assert(m.beltTrack[_BL].active && !m.beltTrack[_BL].debt);
-    // 5.5 mm 持续误差不降速、不暂停；50 mm 以上持续 350 ms 才请求暂停。
+    // 满力且持续 5.5 mm 时先限速，不改用户倍率；原 50 mm 失跟暂停仍生效。
     percent=100; rapid=100; holds=0;
     Maslow_ medium;
     for(int i=0;i<20;++i){nowMs+=10; medium.recomputePID();}
@@ -642,7 +647,7 @@ int main(){
         b.pos=b.target+5.5;
         medium.recomputePID();
     }
-    assert(percent==100 && rapid==100 && holds==0 && !medium.alarm);
+    assert(medium.spool.percent==40 && percent==100 && rapid==100 && holds==0 && !medium.alarm);
     b.pos=b.target+50.5;
     for(int i=0;i<36;++i){nowMs+=10; medium.recomputePID();}
     assert(holds==1 && medium.beltHoldRequested && !medium.alarm);
@@ -698,7 +703,8 @@ struct Axis {
     double getPositionError(){return error;}
     double getBeltSpeed(){return 0;}
     double getMotorCurrent(){return 0;}
-    double getMotorPower(){return 0;}
+    double power=0;
+    int getDrivePWM(){return static_cast<int>(power);}
 };
 struct Maslow_ {
     Axis axis[4];
@@ -709,6 +715,23 @@ struct Maslow_ {
 } Maslow;
 METHOD
 int main(){
+    // 负向收带和正向放带都需要累计。中断条件清零，告警消隐不影响保护。
+    for (int sign : {-1,1}) {
+        sys.mode = State::Cycle;
+        Maslow.stopped = false;
+        auto &a = Maslow.axis[1];
+        a.error = 2;
+        a.power = sign * 451;
+        for (int i=0; i<2999; ++i) Maslow.safety_control();
+        a.power = 450;
+        Maslow.safety_control();
+        a.power = sign * 451;
+        for (int i=0; i<3000; ++i) Maslow.safety_control();
+        assert(!Maslow.stopped);
+        Maslow.safety_control();
+        assert(Maslow.stopped);
+        a.power = a.error = 0;
+    }
     for(auto state : {State::Jog,State::Cycle,State::Hold}){
         Maslow.stopped=false;
         sys.mode=state;

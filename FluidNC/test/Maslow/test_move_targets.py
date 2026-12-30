@@ -57,14 +57,16 @@ struct Axis {
 };
 struct Machine {
     Axis axis[ARM_COUNT];
+    Spider::Travel travel[ARM_COUNT];
     double tx = 0, ty = 0;
     int stopMotorCalls = 0;
-    void setTargets(double x, double y, double) {
+    bool setTargets(double x, double y, double, bool = false) {
         tx = x; ty = y;
         axis[_TL].target = kin.computeTL(x, y, 0);
         axis[_TR].target = kin.computeTR(x, y, 0);
         axis[_BL].target = kin.computeBL(x, y, 0);
         axis[_BR].target = kin.computeBR(x, y, 0);
+        return true;
     }
     double getTargetX() const { return tx; }
     double getTargetY() const { return ty; }
@@ -72,6 +74,8 @@ struct Machine {
 } Maslow;
 class Calibration {
 public:
+    bool aborted = false;
+    bool abortBeltOperation(const char*) { aborted = true; Maslow.stopMotors(); return true; }
     int orientation = HORIZONTAL;
     int waypoint = 1;
     int recomputePoints[10] = { 5, 10 };
@@ -181,6 +185,17 @@ int main() {
     assert(std::abs(Maslow.axis[_TL].getTarget() - 500.09) < 1e-3);
     assert(std::abs(Maslow.axis[_TR].getTarget() - 299.91) < 1e-3);
     assert(std::abs(Maslow.axis[_BL].getTarget() - 400.045) < 1e-3);
+
+    Calibration invalid;
+    Maslow.axis[_TL].position = 2488.99;
+    assert(!invalid.move_with_slack(0, 0, 100, 0));
+    clockMs += 20;
+    assert(!invalid.move_with_slack(0, 0, 100, 0));
+    assert(invalid.aborted);
+    Calibration invalidStart;
+    Maslow.axis[_TL].position = 2489;
+    assert(!invalidStart.move_with_slack(0, 0, 100, 0));
+    assert(invalidStart.aborted);
 }
 '''.replace('METHODS', methods)
         with tempfile.TemporaryDirectory() as directory:

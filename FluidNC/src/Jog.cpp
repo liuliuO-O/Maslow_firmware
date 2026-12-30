@@ -25,6 +25,7 @@ Error jog_execute(plan_line_data_t* pl_data, parser_block_t* gc_block, bool* can
     constrainToSoftLimits(gc_block->values.xyz);
 
     if (!mc_linear(gc_block->values.xyz, pl_data, gc_state.position)) {
+        if (pl_data->beltTravelRejected) return Error::TravelExceeded;
         return Error::JogCancelled;
     }
 

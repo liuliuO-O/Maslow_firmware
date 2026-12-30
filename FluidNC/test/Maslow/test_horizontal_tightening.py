@@ -78,6 +78,7 @@ struct {
     void stopMotors() { for (auto& a : axis) a.stop(); }
 } Maslow;
 struct Kinematics {
+    float dynamicZ(float z) const { return z; }
     float computeTL(float, float, int) { return 42; }
     float computeTR(float, float, int) { return 42; }
     float computeBL(float, float, int) { return 42; }
@@ -120,6 +121,7 @@ public:
     TighteningStallMonitor tighteningStall[ARM_COUNT] = {};
     bool verticalBLTight = false, verticalBRTight = false;
     void diagnosticStage(const char*) {}
+    bool abortBeltOperation(const char*) { assert(false); return true; }
     Kinematics* getKinematics() { return &kin; }
     float measurementToXYPlane(float v, float) { return v; }
     bool horizontalHoldConflict();

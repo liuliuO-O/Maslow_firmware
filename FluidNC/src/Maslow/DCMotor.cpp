@@ -10,8 +10,10 @@
 
 #include "DCMotor.h"
 
-#define motorPWMFreq 16000
-#define motorPWMRes 10
+#include "SpiderHardware.h"
+
+static constexpr unsigned motorPWMFreq = Spider::pwmHz;
+static constexpr unsigned motorPWMRes = Spider::pwmBits;
 
 /*!
  *  @brief  Instantiates a new DCMotor class for generic two-wire control

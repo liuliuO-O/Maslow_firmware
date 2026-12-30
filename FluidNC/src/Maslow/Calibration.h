@@ -80,7 +80,7 @@ public:
     bool axisHomed[ARM_COUNT]    = { false, false, false, false };
 
     //Variables used by extension
-    float extendDist = 1700;
+    float extendDist = Spider::initialExtension;
 
     //Variables used by calibration
     bool  orientation;

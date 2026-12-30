@@ -42,7 +42,11 @@ void MotorUnit::begin(int forwardPin, int backwardPin, int readbackPin, int enco
         log_info(encAddrLabel.c_str() << " encoder software reversal enabled");
     }
     encoderReferenceValid = false;
-    if (encoderConnected && !zero()) {
+    // 四个 begin 都先于第一路主动自检，已检测到磁铁且仅磁场偏弱时允许继续检查。
+    if (encoderConnected && !magnetReady()) {
+        Maslow.error = true;
+        Maslow.errorMessage = "Invalid encoder magnet status on " + encAddrLabel;
+    } else if (encoderConnected && !zero()) {
         Maslow.error = true;
         Maslow.errorMessage = "Encoder reference could not be read on " + encAddrLabel;
     }
@@ -63,51 +67,49 @@ void MotorUnit::startupSelfTest() {
         Maslow.error = true;
         Maslow.errorMessage = "Encoder feedback unavailable before motor self-test on " + encAddrLabel;
     } else if (!motor_test()) {
-        log_error("Motor not found on " << encAddrLabel.c_str());
+        log_error("Motor or magnet check failed on " << encAddrLabel.c_str());
         Maslow.error        = true;
-        Maslow.errorMessage = "Motor not found on " + encAddrLabel;
+        Maslow.errorMessage = "Motor or magnet check failed on " + encAddrLabel;
     } else {
         log_info("Motor detected on " << encAddrLabel.c_str());
     }
 }
 
-//Test the motor unit by testing the motor and checking the encoder
+// AS5600 STATUS 0x0B（手册图 23）。单次读完 MD/ML/MH，避免把通信失败当作有效状态。
+bool MotorUnit::magnetReady() {
+    if (!Maslow.I2CMux.setPort(_encoderAddress)) return false;
+    const uint8_t status = encoder.readStatus();
+    if (encoder.lastError() != AS5600_OK) return false;
+    constexpr uint8_t detected = 0x20, tooWeak = 0x10, tooStrong = 0x08;
+    const uint8_t flags = status & (detected | tooWeak | tooStrong);
+    if (flags == (detected | tooWeak)) {
+        log_warn("AS5600 magnet weak on mux port " << _encoderAddress << " status=" << int(status) << " (warning only)");
+        return true;
+    }
+    if (flags != detected) {
+        log_warn("AS5600 magnet out of range on mux port " << _encoderAddress << " status=" << int(status));
+        return false;
+    }
+    return true;
+}
+
 bool MotorUnit::test() {
-    bool allTestsPassed = true;
-
-    String encAddrLabel = Maslow.axis_id_to_label(_encoderAddress);
-
-    //Check if the motor / motor driver are connected
-    if (!motor_test()) {
-        log_warn("Motor not found on " << encAddrLabel.c_str());
-        Maslow.error        = true;
-        Maslow.errorMessage = "Motor not found on " + encAddrLabel;
-        allTestsPassed      = false;
+    const String label = Maslow.axis_id_to_label(_encoderAddress);
+    if (Maslow.error || !encoderReferenceValid || !updateEncoderPosition() || !motor_test()) {
+        motor.stop();
+        if (!Maslow.error) {
+            Maslow.error = true;
+            Maslow.errorMessage = "Encoder or motor test failed on " + label;
+        }
+        log_warn(Maslow.errorMessage.c_str());
+        return false;
     }
-
-    //Check if the encoder is connected
-    if (!updateEncoderPosition()) {
-        log_warn("Encoder not found on " << encAddrLabel.c_str());
-        Maslow.error        = true;
-        Maslow.errorMessage = "Encoder not found on " + encAddrLabel;
-        allTestsPassed      = false;
-    }
-
-    //Check for the presence of the magnet
-    if (!encoder.detectMagnet()) {
-        log_warn("Magnet not detected on " << encAddrLabel.c_str());
-        allTestsPassed = false;
-    }
-
-    if (allTestsPassed) {
-        log_info("All tests passed on " << encAddrLabel.c_str());
-    }
-
-    return !Maslow.error;
+    log_info("All tests passed on " << label.c_str());
+    return true;
 }
 
 bool MotorUnit::motor_test() {
-    if (Maslow.error || !encoderFeedbackFresh(millis())) {
+    if (Maslow.error || !magnetReady() || !encoderFeedbackFresh(millis())) {
         motor.stop();
         return false;
     }

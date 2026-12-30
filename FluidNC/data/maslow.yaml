@@ -1,20 +1,26 @@
 board: Maslow
-name: Maslow S3 Board
+name: Spider S3 Board
 meta:
 Maslow_vertical: false
 Maslow_calibration_grid_width_mm_X: 0.000000
 Maslow_calibration_grid_height_mm_Y: 0.000000
-Maslow_calibration_grid_size: 9
-Maslow_Retract_Current_Threshold: 1300
+Maslow_calibration_grid_size: 3
+Maslow_Retract_Current_Threshold: 700
 Maslow_Acceptable_Calibration_Threshold: 0.450000
 Maslow_Apply_Tension_Belt_Retraction_Limit: 300.000000
 Maslow_Apply_Tension_Allow_Limiting: true
-Maslow_Extend_Dist: 2600.000000
+# 当前配置的初始放带距离，实际可用行程待测。
+Maslow_Extend_Dist: 661.356445
+# 四带默认行程由固件提供，实际可用长度仍需测量。
 Maslow_Scale_X: 1.000000
 Maslow_Scale_Y: 1.000000
 Maslow_debugEnabled: false
 MaslowAutoUpdate: false
 MaslowUpdateURL: https://api.github.com/repos/BarbourSmith/FluidNC/releases/latest
+Maslow_Work_Area_X: 600.000000
+Maslow_Work_Area_Y: 600.000000
+Maslow_Work_Area_Center_Offset_X: 0.000000
+Maslow_Work_Area_Center_Offset_Y: 0.000000
 Maslow_spoilboardThickness: 0.000000
 Maslow_workThickness: 0.000000
 Maslow_Park_Z: 2.000000
@@ -48,24 +54,27 @@ sdcard:
 
 kinematics:
   MaslowKinematics:
-    tlX: 139.199997
-    tlY: 3230.600098
-    tlZ: 100.000000
-    trX: 4308.899902
-    trY: 3230.699951
-    trZ: 56.000000
+    # 当前水平调试框架，换框后按实测锚点重新标定。
+    tlX: 0.000000
+    tlY: 1000.000000
+    tlZ: 0.000000
+    trX: 1000.000000
+    trY: 1000.000000
+    trZ: 0.000000
     blX: 0.000000
     blY: 0.000000
-    blZ: 34.000000
-    brX: 4340.399902
+    blZ: 0.000000
+    brX: 1000.000000
     brY: 0.000000
-    brZ: 78.000000
-    beltEndExtension: 30.000000
-    armLength: 123.400002
+    brZ: 0.000000
+    beltEndExtension: 10.000000
+    armLength: 140.250000
+    # 测长轮已确认 22 齿，有效节距暂用官方值。
     beltToothSpacing: 1.998800
     encoderTeeth: 22.000000
     maxSegmentLength: 5.000000
-    fixedZ: false
+    # 刀具轴运动不改变机身出线口高度，仍计各角静态高差。
+    fixedZ: true
 
 axes:
   shared_stepper_disable_pin: NO_PIN
@@ -220,6 +229,7 @@ axes:
       pulloff_mm: 1.000000
       tmc_2209:
         uart_num: 1
+        # GPIO46 为旧版占位。新版识别本机双驱动接线后仅由主驱动输出 GPIO15/16。
         step_pin: gpio.46
         direction_pin: NO_PIN
         disable_pin: NO_PIN

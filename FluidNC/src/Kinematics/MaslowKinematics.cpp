@@ -33,8 +33,8 @@ kinematics:
     brX: 2953.2
     brY: 0.0
     brZ: 78.0
-    beltEndExtension: 30.0
-    armLength: 123.4
+    beltEndExtension: 10.0
+    armLength: 140.25
     beltToothSpacing: 1.9988  # mm between adjacent belt teeth
     encoderTeeth: 22.0        # tooth count on the encoder roller
     spoilboardThickness: 0.0
@@ -74,31 +74,55 @@ namespace Kinematics {
     }
 
     void MaslowKinematics::calculateCenter() {
-        // Calculate center point of the frame for coordinate system transformation
-        // Find the intersection of the diagonals of the rectangle (proper geometric center)
-        float A = (anchor_location[_TR][Coord_Y] - anchor_location[_BL][Coord_Y]) /
-                  (anchor_location[_TR][Coord_X] - anchor_location[_BL][Coord_X]);
-        float B = (anchor_location[_BR][Coord_Y] - anchor_location[_TL][Coord_Y]) /
-                  (anchor_location[_BR][Coord_X] - anchor_location[_TL][Coord_X]);
-        _centerX = (anchor_location[_BR][Coord_Y] - (B * anchor_location[_BR][Coord_X]) + (A * anchor_location[_TR][Coord_X]) -
-                    anchor_location[_TR][Coord_Y]) /
-                   (A - B);
-        _centerY = A * (_centerX - anchor_location[_TR][Coord_X]) + anchor_location[_TR][Coord_Y];
+        Spider::Point center = {};
+        _validFrame = Spider::frameCenter({getTlX(), getTlY()}, {getTrX(), getTrY()},
+                                          {getBlX(), getBlY()}, {getBrX(), getBrY()}, center);
+        _centerX = center.x;
+        _centerY = center.y;
+    }
 
-        //log_info("Maslow center calculated: X=" << _centerX << " Y=" << _centerY);
+    bool MaslowKinematics::drawingSegmentAllowed(const float* from, const float* to) const {
+        if (Maslow.calibration.currentState != READY_TO_CUT) return true;
+        for (unsigned i = 0; i < 3; ++i)
+            if (!std::isfinite(from[i]) || !std::isfinite(to[i])) return false;
+        return std::fabs(to[X_AXIS] - Maslow.workAreaCenterOffsetX) <= 0.5f * Maslow.workAreaX &&
+               std::fabs(to[Y_AXIS] - Maslow.workAreaCenterOffsetY) <= 0.5f * Maslow.workAreaY &&
+               reachable(from, to);
+    }
+
+    // 缩放和中心平移须与实际插补一致，在第一个小段入队前检查整条直线。
+    bool MaslowKinematics::reachable(const float* from, const float* to) const {
+        if (!_validFrame || !std::isfinite(Maslow.scaleX) || !std::isfinite(Maslow.scaleY) ||
+            Maslow.scaleX <= 0 || Maslow.scaleY <= 0) return false;
+        const Spider::Point p0 = {_centerX + from[X_AXIS] * Maslow.scaleX, _centerY + from[Y_AXIS] * Maslow.scaleY};
+        const Spider::Point p1 = {_centerX + to[X_AXIS] * Maslow.scaleX, _centerY + to[Y_AXIS] * Maslow.scaleY};
+        for (int i = _TL; i < ARM_COUNT; ++i) {
+            const Spider::Point anchor = {anchor_location[i][Coord_X], anchor_location[i][Coord_Y]};
+            if (!Spider::segmentInRange(p0, p1, anchor, beltHeight(i, from[Z_AXIS]), beltHeight(i, to[Z_AXIS]),
+                                        _armLength + _beltEndExtension, Maslow.travel[i])) return false;
+        }
+        return true;
     }
 
     bool MaslowKinematics::cartesian_to_motors(float* target, plan_line_data_t* pl_data, float* position) {
         auto n_axis = config->_axes->_numberAxis;
 
         // Ensure we have the expected number of axes (5: A, B, C, D, Z)
-        if (n_axis < 5) {
+        if (n_axis < 5 || n_axis > MAX_N_AXIS) {
+            pl_data->beltTravelRejected = true;
             log_error("MaslowKinematics requires at least 5 axes");
             return false;
         }
 
         // Apply work area constraints to the target position
         // Calculate work area bounds
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(target[i]) || !std::isfinite(position[i])) {
+                pl_data->beltTravelRejected = true;
+                log_error("Non-finite Maslow coordinate");
+                return false;
+            }
+        }
         float halfWidth  = Maslow.workAreaX / 2.0f;
         float halfHeight = Maslow.workAreaY / 2.0f;
         float minX       = -halfWidth + Maslow.workAreaCenterOffsetX;
@@ -107,6 +131,13 @@ namespace Kinematics {
         float maxY       = halfHeight + Maslow.workAreaCenterOffsetY;
 
         // Constrain X and Y to work area
+        // 点动仍按工作区边界截停。绘图不能把出界端点静默改成边界点。
+        if (!pl_data->is_jog && !_isSegmenting && Maslow.calibration.currentState == READY_TO_CUT &&
+            (target[X_AXIS] < minX || target[X_AXIS] > maxX || target[Y_AXIS] < minY || target[Y_AXIS] > maxY)) {
+            pl_data->beltTravelRejected = true;
+            log_error("Drawing target outside configured work area");
+            return false;
+        }
         if (target[X_AXIS] < minX) {
             target[X_AXIS] = minX;
         } else if (target[X_AXIS] > maxX) {
@@ -117,6 +148,12 @@ namespace Kinematics {
             target[Y_AXIS] = minY;
         } else if (target[Y_AXIS] > maxY) {
             target[Y_AXIS] = maxY;
+        }
+
+        if (!_isSegmenting && Maslow.calibration.currentState == READY_TO_CUT && !reachable(position, target)) {
+            pl_data->beltTravelRejected = true;
+            log_error("Maslow line outside belt travel; check anchors, outlet and belt lengths");
+            return false;
         }
 
         if (pl_data->is_jog && !_isSegmenting) {
@@ -135,33 +172,19 @@ namespace Kinematics {
         // This prevents linear interpolation in motor space from causing belt slack
         // Only segment if we're not already in a segmentation to prevent recursion
         // Apply to both feed moves and rapid moves to ensure consistent belt tension
+        // G93 的 F 是整段时间的倒数；各等分段仍以倒数时间交给 Planner。
+        plan_line_data_t finalSegment = *pl_data;
         if (!_isSegmenting && !is_z_only_move && cartesian_distance > _maxSegmentLength) {
             // Calculate initial segments using base segment length
-            uint16_t segments = uint16_t(ceilf(cartesian_distance / _maxSegmentLength));
+            const float required = ceilf(cartesian_distance / _maxSegmentLength);
+            uint16_t segments = static_cast<uint16_t>(std::min(1000.0f, required));
 
-            // For very long moves, ensure we don't exceed segment limit while maintaining reasonable segmentation
-            if (segments > 1000) {
-                // Cap at 1000 segments and adjust segment length accordingly
-                segments = 1000;
-            } else if (cartesian_distance > 100.0f && segments > 100) {
-                // For long moves (>100mm), use finer segmentation to minimize belt slack
-                // but ensure we don't create an excessive number of segments
-                uint16_t desiredSegments = std::min(uint16_t(cartesian_distance / 2.0f), uint16_t(1000));
-                segments                 = std::max(segments, desiredSegments);
+            if (cartesian_distance > 100.0f && segments > 100) {
+                const auto desired = static_cast<uint16_t>(std::min(cartesian_distance / 2.0f, 1000.0f));
+                segments = std::max(segments, desired);
             }
-
-            if (segments > 1 && segments <= 1000) {  // Increased limit for better belt synchronization
-                // Set flag to prevent recursion
+            if (segments > 1) {
                 _isSegmenting = true;
-
-                // Similar to arc segmentation in MotionControl.cpp
-                // Multiply inverse feed_rate to compensate for the fact that this movement is approximated
-                // by a number of discrete segments. The inverse feed_rate should be correct for the sum of
-                // all segments.
-                if (pl_data->motion.inverseTime) {
-                    pl_data->feed_rate *= segments;
-                    pl_data->motion.inverseTime = 0;  // Force as feed absolute mode over segments.
-                }
 
                 // Calculate increments per segment
                 float increment_per_segment[MAX_N_AXIS];
@@ -175,7 +198,7 @@ namespace Kinematics {
                     segment_position[axis] = position[axis];
                 }
 
-                float original_feedrate = pl_data->feed_rate;  // Save original for proper distribution
+                const float original_feedrate = pl_data->feed_rate * (pl_data->motion.inverseTime ? segments : 1);  // Save original for proper distribution
 
                 // Submit each segment except the last one
                 for (uint16_t i = 1; i < segments; i++) {
@@ -193,6 +216,7 @@ namespace Kinematics {
                     // This is similar to how arc segmentation works - use mc_linear()
                     // which will call cartesian_to_motors() for proper kinematics transformation
                     if (!mc_linear(intermediate_target, &segment_pl_data, segment_position)) {
+                        pl_data->beltTravelRejected = segment_pl_data.beltTravelRejected;
                         _isSegmenting = false;  // 中断后下一次长直线仍需正常分段。
                         return false;  // If any segment fails, fail the whole move
                     }
@@ -210,7 +234,7 @@ namespace Kinematics {
                 }
 
                 // Reset feed rate for final segment
-                pl_data->feed_rate = original_feedrate;
+                finalSegment.feed_rate = original_feedrate;
 
                 // Clear the segmentation flag
                 _isSegmenting = false;
@@ -218,7 +242,7 @@ namespace Kinematics {
         }
 
         // Handle the final segment (or the entire move if no segmentation was needed)
-        float motors[n_axis];
+        float motors[MAX_N_AXIS] = {};
         transform_cartesian_to_motors(motors, target);
 
         // Feedrate scaling removed: feedrate now stays in XY coordinates
@@ -230,7 +254,8 @@ namespace Kinematics {
                                     Maslow.calibration.orientation == HORIZONTAL &&
                                     Maslow.calibration.currentState == READY_TO_CUT;
         pl_data->motion.beltDebug = Maslow.beltDebug && pl_data->motion.beltMotion && !pl_data->is_jog;
-        return mc_move_motors(motors, pl_data);
+        finalSegment.motion = pl_data->motion;
+        return mc_move_motors(motors, &finalSegment);
     }
 
     void MaslowKinematics::motors_to_cartesian(float* cartesian, float* motors, int n_axis) {
@@ -256,7 +281,7 @@ namespace Kinematics {
 
         // Calculate complete z-components including spoilboard and work thickness
         // This must match the z-component calculation used in forward kinematics
-        float z        = motors[4];
+        float z        = dynamicZ(motors[4]);
         float tlTotalZ = 0.0f - (z + anchor_location[_TL][Coord_Z] + _spoilboardThickness + _workThickness);
         float trTotalZ = 0.0f - (z + anchor_location[_TR][Coord_Z] + _spoilboardThickness + _workThickness);
 
@@ -266,7 +291,7 @@ namespace Kinematics {
 
         // Solve for X,Y position using intersection of circles
         float x, y;
-        if (computeXYfromBeltLengths(tlXYDistance, trXYDistance, x, y) && !std::isnan(x) && !std::isnan(y)) {
+        if (_validFrame && Maslow.scaleX > 0 && Maslow.scaleY > 0 && computeXYfromBeltLengths(tlXYDistance, trXYDistance, x, y) && !std::isnan(x) && !std::isnan(y)) {
             // Apply inverse scale factors to convert from scaled motor space back to cartesian space
             cartesian[X_AXIS] = x / Maslow.scaleX;
             cartesian[Y_AXIS] = y / Maslow.scaleY;
@@ -277,12 +302,9 @@ namespace Kinematics {
             cartesian[Y_AXIS] = 0.0f;
         }
 
-        // Copy any additional axes directly (none expected beyond Z for now)
-        for (int axis = 3; axis < n_axis && axis < MAX_N_AXIS; axis++) {
-            if (axis < 3) {  // Only copy if within valid cartesian range
-                cartesian[axis] = motors[axis];
-            }
-        }
+        // 3..5 为四带映射中的占位轴。额外用户轴从 6 开始，避免返回未初始化的数据。
+        for (int axis = 3; axis < n_axis && axis < MAX_N_AXIS; ++axis)
+            cartesian[axis] = axis < 6 ? 0.0f : motors[axis];
     }
 
     void MaslowKinematics::transform_cartesian_to_motors(float* motors, float* cartesian) {
@@ -317,7 +339,7 @@ namespace Kinematics {
         }
 
         motors[4] = z;     // Z position -> Z axis (pass through)
-        motors[5] = 0.0f;  // X axis not used
+        if (config->_axes->_numberAxis > 5) motors[5] = 0.0f;
 
         // Handle any additional axes beyond the 6 we know about
         auto n_axis = config->_axes->_numberAxis;
@@ -331,19 +353,11 @@ namespace Kinematics {
         // Move from lower left corner coordinates to centered coordinates
         x       = x + _centerX;
         y       = y + _centerY;
+        if (!_validFrame) return 0;
         float a = anchor_location[arm][Coord_X] - x;  // X dist from corner to router center
         float b = anchor_location[arm][Coord_Y] - y;  // Y dist from corner to router center
         // When fixedZ is true, don't use current Z position - only use fixed anchor Z values
-        float effectiveZ = _fixedZ ? 0.0f : z;
-        float c          = 0.0f - (effectiveZ + anchor_location[arm][Coord_Z] + _spoilboardThickness +
-                          _workThickness);  // Z dist from corner to router center (includes material thickness)
-
-        float XYlength = sqrt(a * a + b * b);  // Get the distance in the XY plane from the corner to the router center
-        float XYBeltLength =
-            XYlength - (_beltEndExtension + _armLength);           // Subtract the belt end extension and arm length to get the belt length
-        float length = sqrt(XYBeltLength * XYBeltLength + c * c);  // Get the angled belt length
-
-        return length;
+        return Spider::radialLength(a, b, beltHeight(arm, z), _beltEndExtension + _armLength);
     }
 
     bool MaslowKinematics::canHome(AxisMask axisMask) {
@@ -354,14 +368,9 @@ namespace Kinematics {
 
     // Forward kinematics - compute X,Y from belt lengths
     bool MaslowKinematics::computeXYfromBeltLengths(float tlLength, float trLength, float& x, float& y) const {
-        // Find the intersection of two circles centered at TL and TR anchor points
-        // with radii equal to the belt lengths
-
-        double d = sqrt((anchor_location[_TL][Coord_X] - anchor_location[_TR][Coord_X]) *
-                            (anchor_location[_TL][Coord_X] - anchor_location[_TR][Coord_X]) +
-                        (anchor_location[_TL][Coord_Y] - anchor_location[_TR][Coord_Y]) *
-                            (anchor_location[_TL][Coord_Y] - anchor_location[_TR][Coord_Y]));
-        if (d > tlLength + trLength || d < abs(tlLength - trLength)) {
+        if (!Spider::intersectTop({anchor_location[_TL][Coord_X], anchor_location[_TL][Coord_Y]},
+                                  {anchor_location[_TR][Coord_X], anchor_location[_TR][Coord_Y]},
+                                  tlLength, trLength, {_centerX, _centerY}, x, y)) {
             // 找锚点时尚未得到可靠坐标，状态轮询中的求解失败属于预期情况。
             if (Maslow.calibration.currentState == READY_TO_CUT && tlLength != 0.0f && trLength != 0.0f) {
                 const uint32_t now = millis();
@@ -374,32 +383,11 @@ namespace Kinematics {
             }
             return false;
         }
-
-        double a    = (tlLength * tlLength - trLength * trLength + d * d) / (2 * d);
-        double h    = sqrt(tlLength * tlLength - a * a);
-        double x0   = anchor_location[_TL][Coord_X] + a * (anchor_location[_TR][Coord_X] - anchor_location[_TL][Coord_X]) / d;
-        double y0   = anchor_location[_TL][Coord_Y] + a * (anchor_location[_TR][Coord_Y] - anchor_location[_TL][Coord_Y]) / d;
-        double rawX = x0 + h * (anchor_location[_TR][Coord_Y] - anchor_location[_TL][Coord_Y]) / d;
-        double rawY = y0 - h * (anchor_location[_TR][Coord_X] - anchor_location[_TL][Coord_X]) / d;
-
-        // Adjust to the centered coordinates (convert from frame coordinates to centered coordinates)
-        x = rawX - _centerX;
-        y = rawY - _centerY;
-
         return true;
     }
 
-    // Convert angled belt measurement to XY plane distance
     float MaslowKinematics::measurementToXYPlane(float measurement, float zHeight) const {
-        float squaredDiff = measurement * measurement - zHeight * zHeight;
-        if (squaredDiff < 0.0f) {
-            // Belt length is shorter than z-height component - geometrically invalid.
-            // Return 0 so computeXYfromBeltLengths will detect an impossible configuration
-            // and fall back to a safe default position instead of producing NaN.
-            return 0.0f;
-        }
-        float lengthInXY = sqrtf(squaredDiff);
-        return lengthInXY + _beltEndExtension + _armLength;  // Add belt end extension and arm length
+        return Spider::toPlane(measurement, zHeight, _beltEndExtension + _armLength);
     }
 
     void MaslowKinematics::releaseMotors(AxisMask axisMask, MotorMask motors) {
@@ -465,7 +453,9 @@ namespace Kinematics {
         calculateCenter();
     }
 
-    void MaslowKinematics::setCalibrationAnchors(float tlX, float tlY, float trX, float trY, float brX) {
+    bool MaslowKinematics::setCalibrationAnchors(float tlX, float tlY, float trX, float trY, float brX) {
+        Spider::Point center = {};
+        if (!Spider::frameCenter({tlX, tlY}, {trX, trY}, {0, 0}, {brX, 0}, center)) return false;
         anchor_location[_TL][Coord_X] = tlX;
         anchor_location[_TL][Coord_Y] = tlY;
         anchor_location[_TR][Coord_X] = trX;
@@ -475,6 +465,7 @@ namespace Kinematics {
         anchor_location[_BR][Coord_X] = brX;
         anchor_location[_BR][Coord_Y] = 0.0f;
         calculateCenter();
+        return _validFrame;
     }
 
     void MaslowKinematics::setSpoilboardThickness(float thickness) {
@@ -492,146 +483,18 @@ namespace Kinematics {
     }
 
     void MaslowKinematics::validate() {
-        validateAndCorrectAnchorCoordinates();
-    }
-
-void MaslowKinematics::validateAndCorrectAnchorCoordinates() {
-    const float TOLERANCE            = 0.1f;  // Allow small floating point differences
-    bool        coordinatesCorrected = false;
-
-    // Default reasonable values (rounded for clarity that these are placeholder values)
-    const float DEFAULT_TLX = -30.0f;
-    const float DEFAULT_TLY = 2100.0f;
-    const float DEFAULT_TRX = 2950.0f;
-    const float DEFAULT_TRY = 2100.0f;
-    const float DEFAULT_BLX = 0.0f;
-    const float DEFAULT_BLY = 0.0f;
-    const float DEFAULT_BRX = 3000.0f;
-    const float DEFAULT_BRY = 0.0f;
-
-    // Check that blX, blY, and brY should be zero (or very close to zero)
-    if (std::abs(anchor_location[_BL][Coord_X]) > TOLERANCE) {
-        log_warn("Bottom left X coordinate (blX) should be 0.0, but is " << anchor_location[_BL][Coord_X] << ". Correcting to 0.0.");
-        anchor_location[_BL][Coord_X] = 0.0f;
-        coordinatesCorrected          = true;
-    }
-
-    if (std::abs(anchor_location[_BL][Coord_Y]) > TOLERANCE) {
-        log_warn("Bottom left Y coordinate (blY) should be 0.0, but is " << anchor_location[_BL][Coord_Y] << ". Correcting to 0.0.");
-        anchor_location[_BL][Coord_Y] = 0.0f;
-        coordinatesCorrected          = true;
-    }
-
-    if (std::abs(anchor_location[_BR][Coord_Y]) > TOLERANCE) {
-        log_warn("Bottom right Y coordinate (brY) should be 0.0, but is " << anchor_location[_BR][Coord_Y] << ". Correcting to 0.0.");
-        anchor_location[_BR][Coord_Y] = 0.0f;
-        coordinatesCorrected          = true;
-    }
-
-    // Check that tlX < trX (left should be to the left of right)
-    if (anchor_location[_TL][Coord_X] >= anchor_location[_TR][Coord_X]) {
-        log_warn("Top left X coordinate (tlX=" << anchor_location[_TL][Coord_X] << ") should be less than top right X coordinate (trX="
-                                               << anchor_location[_TR][Coord_X] << "). Correcting to reasonable defaults.");
-        anchor_location[_TL][Coord_X] = DEFAULT_TLX;
-        anchor_location[_TR][Coord_X] = DEFAULT_TRX;
-        coordinatesCorrected          = true;
-    }
-
-    // Check that top points are above bottom points
-    if (anchor_location[_TL][Coord_Y] <= anchor_location[_BL][Coord_Y] || anchor_location[_TR][Coord_Y] <= anchor_location[_BR][Coord_Y]) {
-        char* buffer = getLogBuffer();
-        snprintf(buffer,
-                 1400,
-                 "Top anchor points should be above bottom anchor points. tlY=%g should be > blY=%g, trY=%g should be > brY=%g. "
-                 "Correcting to reasonable defaults.",
-                 anchor_location[_TL][Coord_Y],
-                 anchor_location[_BL][Coord_Y],
-                 anchor_location[_TR][Coord_Y],
-                 anchor_location[_BR][Coord_Y]);
-        log_warn(buffer);
-        releaseLogBuffer();
-        anchor_location[_TL][Coord_Y] = DEFAULT_TLY;
-        anchor_location[_TR][Coord_Y] = DEFAULT_TRY;
-        coordinatesCorrected          = true;
-    }
-
-    // Check side lengths - minimum 500mm, maximum 5500mm
-    const float MIN_SIDE_LENGTH = 500.0f;
-    const float MAX_SIDE_LENGTH = 5500.0f;
-
-    // Calculate distances for each side of the frame
-    float topSideLength = sqrt(
-        (anchor_location[_TR][Coord_X] - anchor_location[_TL][Coord_X]) * (anchor_location[_TR][Coord_X] - anchor_location[_TL][Coord_X]) +
-        (anchor_location[_TR][Coord_Y] - anchor_location[_TL][Coord_Y]) * (anchor_location[_TR][Coord_Y] - anchor_location[_TL][Coord_Y]));
-    float rightSideLength = sqrt(
-        (anchor_location[_BR][Coord_X] - anchor_location[_TR][Coord_X]) * (anchor_location[_BR][Coord_X] - anchor_location[_TR][Coord_X]) +
-        (anchor_location[_BR][Coord_Y] - anchor_location[_TR][Coord_Y]) * (anchor_location[_BR][Coord_Y] - anchor_location[_TR][Coord_Y]));
-    float bottomSideLength = sqrt(
-        (anchor_location[_BR][Coord_X] - anchor_location[_BL][Coord_X]) * (anchor_location[_BR][Coord_X] - anchor_location[_BL][Coord_X]) +
-        (anchor_location[_BR][Coord_Y] - anchor_location[_BL][Coord_Y]) * (anchor_location[_BR][Coord_Y] - anchor_location[_BL][Coord_Y]));
-    float leftSideLength = sqrt(
-        (anchor_location[_TL][Coord_X] - anchor_location[_BL][Coord_X]) * (anchor_location[_TL][Coord_X] - anchor_location[_BL][Coord_X]) +
-        (anchor_location[_TL][Coord_Y] - anchor_location[_BL][Coord_Y]) * (anchor_location[_TL][Coord_Y] - anchor_location[_BL][Coord_Y]));
-
-    // Check if any side length is outside the valid range
-    if (topSideLength < MIN_SIDE_LENGTH || topSideLength > MAX_SIDE_LENGTH || rightSideLength < MIN_SIDE_LENGTH ||
-        rightSideLength > MAX_SIDE_LENGTH || bottomSideLength < MIN_SIDE_LENGTH || bottomSideLength > MAX_SIDE_LENGTH ||
-        leftSideLength < MIN_SIDE_LENGTH || leftSideLength > MAX_SIDE_LENGTH) {
-        // Frame dimensions are out of bounds - this is a critical error that cannot be auto-corrected
-        // Operating with incorrect anchor points could damage the machine
-        char* buffer = getLogBuffer();
-        snprintf(buffer,
-                 1400,
-                 "Frame side lengths are outside valid range (500-5500mm). "
-                 "Top=%gmm, Right=%gmm, Bottom=%gmm, Left=%gmm. Calibration cannot proceed with these dimensions.",
-                 topSideLength,
-                 rightSideLength,
-                 bottomSideLength,
-                 leftSideLength);
-        log_error(buffer);
-        releaseLogBuffer();
-        String errorMsg = "Frame dimensions out of bounds. Top=" + String(topSideLength, 1) + "mm, Right=" + String(rightSideLength, 1) +
-                          "mm, Bottom=" + String(bottomSideLength, 1) + "mm, Left=" + String(leftSideLength, 1) + "mm";
-        Maslow.eStop(errorMsg);
-    }
-
-    // Sanity check for reasonable coordinate values (not negative for most coordinates, not excessively large)
-    const float MAX_REASONABLE_COORD = 10000.0f;  // 10 meters should be more than enough for any Maslow frame
-
-    if (anchor_location[_TL][Coord_Y] < 0 || anchor_location[_TR][Coord_Y] < 0 || anchor_location[_TL][Coord_Y] > MAX_REASONABLE_COORD ||
-        anchor_location[_TR][Coord_Y] > MAX_REASONABLE_COORD || anchor_location[_BL][Coord_X] < 0 || anchor_location[_BR][Coord_X] < 0 ||
-        anchor_location[_BR][Coord_X] > MAX_REASONABLE_COORD) {
-        log_warn("Anchor coordinates contain unrealistic values. Resetting to reasonable defaults.");
-        anchor_location[_TL][Coord_X] = DEFAULT_TLX;
-        anchor_location[_TL][Coord_Y] = DEFAULT_TLY;
-        anchor_location[_TR][Coord_X] = DEFAULT_TRX;
-        anchor_location[_TR][Coord_Y] = DEFAULT_TRY;
-        anchor_location[_BL][Coord_X] = DEFAULT_BLX;
-        anchor_location[_BL][Coord_Y] = DEFAULT_BLY;
-        anchor_location[_BR][Coord_X] = DEFAULT_BRX;
-        anchor_location[_BR][Coord_Y] = DEFAULT_BRY;
-        coordinatesCorrected          = true;
-    }
-
-    if (coordinatesCorrected) {
-        char* buffer = getLogBuffer();
-        snprintf(buffer,
-                 1400,
-                 "Anchor coordinates corrected. New values: tlX=%g tlY=%g trX=%g trY=%g blX=%g blY=%g brX=%g brY=%g",
-                 anchor_location[_TL][Coord_X],
-                 anchor_location[_TL][Coord_Y],
-                 anchor_location[_TR][Coord_X],
-                 anchor_location[_TR][Coord_Y],
-                 anchor_location[_BL][Coord_X],
-                 anchor_location[_BL][Coord_Y],
-                 anchor_location[_BR][Coord_X],
-                 anchor_location[_BR][Coord_Y]);
-        log_info(buffer);
-        releaseLogBuffer();
-        // Recalculate center coordinates after correction
+        Assert(std::isfinite(_armLength) && _armLength > 0 && std::isfinite(_beltEndExtension) &&
+               _beltEndExtension >= 0 && _armLength + _beltEndExtension < Spider::netLength, "Invalid Spider geometry");
+        Assert(std::isfinite(_beltToothSpacing) && _beltToothSpacing > 0 && std::isfinite(_encoderTeeth) &&
+               _encoderTeeth > 0 && std::isfinite(_encoderTeeth * _beltToothSpacing), "Invalid belt encoder scale");
+        Assert(std::isfinite(_maxSegmentLength) && _maxSegmentLength > 0, "Invalid Maslow segment length");
         calculateCenter();
+        Assert(_validFrame, "Invalid Maslow frame: check anchor order, BL origin, BR baseline and 500-5500 mm sides");
+        for (int i = _TL; i < ARM_COUNT; ++i) {
+            Assert(std::isfinite(anchor_location[i][Coord_Z]), "Invalid anchor height");
+            Assert(Maslow.travel[i].valid(), "Invalid Spider belt travel window");
+        }
     }
-}
 
 // Destructor - clear global pointer
 MaslowKinematics::~MaslowKinematics() {

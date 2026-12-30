@@ -39,7 +39,7 @@ struct Kinematics {
     double getTrX() const { return frameSize; }
     double getTrY() const { return frameSize; }
     double getBrX() const { return frameSize; }
-    void setCalibrationAnchors(double, double, double, double, double) { ++writes; }
+    bool setCalibrationAnchors(double, double, double, double, double) { ++writes; return true; }
 } kin;
 Kinematics* getKinematics() { return &kin; }
 struct Calibration {

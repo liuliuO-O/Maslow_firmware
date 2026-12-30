@@ -11,6 +11,7 @@
 #include "Report.h"
 #include "Jog.h"
 #include "Protocol.h"             // protocol_buffer_synchronize
+#include "Kinematics/MaslowKinematics.h"
 #include "MotionControl.h"        // mc_override_ctrl_update
 #include "Machine/UserOutputs.h"  // setAnalogPercent
 #include "Platform.h"             // WEAK_LINK
@@ -1566,9 +1567,15 @@ Error gc_execute_line(char* line) {
             // and absolute and incremental modes.
             pl_data->motion.rapidMotion = 1;  // Set rapid motion flag.
             if (axis_command != AxisCommand::None) {
+                // G28/G30 回程也要预检，第二段的起点是中间点。
+                auto* kin = Kinematics::getMaslowKinematics();
+                if (kin && !kin->drawingSegmentAllowed(gc_block.values.xyz, coord_data)) FAIL(Error::TravelExceeded);
                 mc_linear(gc_block.values.xyz, pl_data, gc_state.position);
+                if (pl_data->beltTravelRejected) FAIL(Error::TravelExceeded);
+                copyAxes(gc_state.position, gc_block.values.xyz);
             }
             mc_linear(coord_data, pl_data, gc_state.position);
+            if (pl_data->beltTravelRejected) FAIL(Error::TravelExceeded);
             copyAxes(gc_state.position, coord_data);
             break;
         case NonModal::SetHome0:
@@ -1626,6 +1633,7 @@ Error gc_execute_line(char* line) {
             // As far as the parser is concerned, the position is now == target. In reality the
             // motion control system might still be processing the action and the real tool position
             // in any intermediate location.
+            if (pl_data->beltTravelRejected) FAIL(Error::TravelExceeded);
             if (gc_update_pos == GCUpdatePos::Target) {
                 copyAxes(gc_state.position, gc_block.values.xyz);
             } else if (gc_update_pos == GCUpdatePos::System) {

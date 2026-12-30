@@ -8,8 +8,35 @@
 #include "TMC2209Driver.h"
 #include "../Machine/MachineConfig.h"
 #include <atomic>
+#include <cstring>
+#include "../Machine/Motor.h"
 
 namespace MotorDrivers {
+
+    void TMC2209Driver::validate() {
+        // 保留 YAML 中的旧版占位引脚，实际是否输出脉冲由校验后的接线决定。
+        _sharedStepDir = _configuredSharedStepDir;
+        StandardStepper::validate();
+        const bool legacyZ2 = !_sharedStepDir && config->_board == "Maslow" &&
+                              config->_axes->axisName(axis_index()) == 'Z' && dual_axis_index() == 1 &&
+                              _uart_num == 1 && _addr == 1 && _step_pin.name() == "gpio.46" && !_dir_pin.defined();
+        if (!_sharedStepDir && !legacyZ2) return;
+        // 仅允许同一轴的第二驱动沿用第一驱动的物理信号，串口地址仍须独立。
+        Assert(dual_axis_index() == 1, "Shared STEP/DIR requires motor1");
+        auto* primary = config->_axes->_axis[axis_index()]->_motors[0];
+        Assert(primary && primary->_driver && std::strcmp(primary->_driver->name(), "tmc_2209") == 0,
+               "Shared STEP/DIR requires TMC2209 motor0");
+        auto* leader = static_cast<TMC2209Driver*>(primary->_driver);
+        Assert(!leader->_sharedStepDir && leader->_step_pin.defined() && leader->_dir_pin.defined(),
+               "Missing shared STEP/DIR source");
+        Assert(leader->_uart_num == _uart_num && leader->_addr != _addr && leader->_microsteps == _microsteps,
+               "Check shared STEP/DIR UART, addresses and microsteps");
+        if (legacyZ2) {
+            Assert(leader->_addr == 0 && leader->_step_pin.name() == "gpio.15" && leader->_dir_pin.name() == "gpio.16",
+                   "Check Maslow Z motor0 address and STEP/DIR pins");
+            _sharedStepDir = true;
+        }
+    }
 
     void TMC2209Driver::init() {
         TrinamicUartDriver::init();

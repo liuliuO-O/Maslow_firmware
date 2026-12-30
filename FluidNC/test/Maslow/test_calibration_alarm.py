@@ -41,6 +41,7 @@ struct Axis {
 };
 struct {
     Axis axis[ARM_COUNT];
+    Spider::Travel travel[ARM_COUNT];
     void stop() { for (auto& a : axis) a.decompressing = false; }
 } Maslow;
 struct Calibration {
@@ -98,9 +99,10 @@ int main() {
         path = Path(__file__).resolve().parents[2] / 'src/Kinematics/MaslowKinematics.cpp'
         source = path.read_text(encoding='utf-8-sig')
         start = source.index('    bool MaslowKinematics::computeXYfromBeltLengths(')
-        end = source.index('    // Convert angled belt measurement', start)
+        end = source.index('    float MaslowKinematics::measurementToXYPlane(', start)
         self.compile_and_run(r'''
 #include <atomic>
+#include "BeltGeometry.h"
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -134,7 +136,9 @@ int main(){
     assert(warnings==1);
     clockMs+=50;
     assert(!k.computeXYfromBeltLengths(10,20,x,y) && warnings==2);
-    assert(k.computeXYfromBeltLengths(50,50,x,y) && x==0 && y==0);
+    // 相切时雅可比退化，保留原输出。可解且位于框内的交点仍应正确返回。
+    assert(!k.computeXYfromBeltLengths(50,50,x,y) && x==99 && y==99);
+    assert(k.computeXYfromBeltLengths(130,130,x,y) && x==0 && y==-120);
 }
 '''.replace('METHOD', source[start:end]))
 

@@ -18,6 +18,7 @@ class CalibrationGeometryTest(unittest.TestCase):
         harness = r'''
 #include <cassert>
 #include <cmath>
+#include "BeltGeometry.h"
 #include <initializer_list>
 #define log_error(message) ((void)0)
 using std::sqrt;
@@ -26,7 +27,7 @@ struct Kinematics {
     float getSpoilboardThickness() const { return spoilboard; }
     float getWorkThickness() const { return work; }
     float getBeltEndExtension() const { return 30.0f; }
-    float getArmLength() const { return 123.4f; }
+    float getArmLength() const { return Spider::outletRadius; }
 } kin;
 struct Calibration {
     Kinematics* getKinematics() { return &kin; }
@@ -47,6 +48,10 @@ int main() {
         assert(std::abs(cal.measurementFromXYPlane(horizontal + offsets, z) - raw) < 0.001f);
     }
     assert(cal.measurementToXYPlane(10.0f, 20.0f) == 0.0f);
+    assert(cal.measurementToXYPlane(2489.f, 0) == 0);
+    assert(cal.measurementFromXYPlane(2489.f + offsets, 0) == 0);
+    assert(cal.measurementToXYPlane(NAN, 0) == 0);
+    assert(cal.measurementFromXYPlane(-500, 0) == 0);
     assert(cal.measurementFromXYPlane(100.0f, 20.0f) == 0.0f);
 }
 '''.replace('PRODUCTION_METHODS', methods)
@@ -54,5 +59,5 @@ int main() {
             source = Path(directory) / 'test.cpp'
             binary = executable(directory)
             source.write_text(harness, encoding='utf-8')
-            subprocess.run(compiler_command() + ['-std=c++17', str(source), '-o', str(binary)], check=True)
+            subprocess.run(compiler_command() + ['-std=c++17', '-I', str(Path(__file__).resolve().parents[2] / 'src/Maslow'), str(source), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)

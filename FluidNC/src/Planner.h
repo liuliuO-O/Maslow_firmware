@@ -72,6 +72,7 @@ struct plan_line_data_t {
     int32_t      line_number;    // Desired line number to report when executing.
     int32_t      file_line_number;  // SD file line number for accurate progress highlighting.
     bool         is_jog;         // true if this was generated due to a jog command
+    bool         beltTravelRejected;  // 区分物理越界与检查模式、点动取消等未入队情况
 };
 
 void plan_init();

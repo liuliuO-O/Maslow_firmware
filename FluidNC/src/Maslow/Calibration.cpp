@@ -378,7 +378,7 @@ bool Calibration::requestStateChange(int newState) {
         case EXTENDING:  //We can enter extending from retracted or extended out
             if (currentState == RETRACTED || currentState == EXTENDEDOUT) {
                 // 结后估算长度仅用于拒绝明显越界的请求，仍须实测固定段与带路余量。
-                if (!std::isfinite(extendDist) || extendDist <= 0 || extendDist >= BeltMotion::netLength) {
+                if (!Spider::allAllow(Maslow.travel, extendDist)) {
                     log_error("Extend All refused: extend_mm=" << extendDist
                               << " net_mm=" << BeltMotion::netLength << " check usable length and frame config");
                     return false;
@@ -534,10 +534,14 @@ bool Calibration::requestStateChange(int newState) {
                 float x          = 0;
                 float y          = 0;
                 auto  kinematics = getKinematics();
+                if (!kinematics) {
+                    abortBeltOperation("Missing Maslow kinematics");
+                    return false;
+                }
 
                 // Get current Z position to accurately convert measurements to XY plane
                 float* mpos     = get_mpos();
-                float  currentZ = mpos[2];
+                float  currentZ = kinematics->dynamicZ(mpos[2]);
 
                 // Compute total vertical distances for TL and TR
                 float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
@@ -1264,10 +1268,15 @@ bool Calibration::recomputeAnchorsWithLevenbergMarquardt(int measurementCount) {
                                           << fit.rmsPerAnchor[2] << "," << fit.rmsPerAnchor[3] << "]mm"
                                           << " converged=" << fit.converged);
 
+        if (!kinematics->setCalibrationAnchors(globalBestParams[0], globalBestParams[1], globalBestParams[2],
+                                                 globalBestParams[3], globalBestParams[4])) {
+            log_error("Find Anchors fit failed: invalid frame geometry");
+            lastRecomputePassed = false;
+            return false;
+        }
         previousFitnessRms  = fit.rms;
         lastRecomputePassed = true;
 
-        kinematics->setCalibrationAnchors(globalBestParams[0], globalBestParams[1], globalBestParams[2], globalBestParams[3], globalBestParams[4]);
         log_info("Find Anchors recompute complete: tl=(" << globalBestParams[0] << "," << globalBestParams[1] << ") tr=(" << globalBestParams[2] << ","
                                                         << globalBestParams[3] << ") brX=" << globalBestParams[4]
                                                         << " SSR=" << globalBestSSR << " points=" << measurementCount);
@@ -1319,7 +1328,7 @@ bool Calibration::updateExtendDistanceFromAnchors() {
     const float     extension    = kinematics->getBeltEndExtension() + kinematics->getArmLength();
     const float     xPos         = Maslow.x;
     const float     yPos         = Maslow.y;
-    const float     zPos         = get_mpos()[2];
+    const float     zPos         = kinematics->dynamicZ(get_mpos()[2]);
 
     const float zTotal[ARM_COUNT] = { zPos + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness(),
                                       zPos + kinematics->getTrZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness(),
@@ -1334,7 +1343,7 @@ bool Calibration::updateExtendDistanceFromAnchors() {
     float distanceToAnchor[ARM_COUNT] = {};
     for (int arm = 0; arm < ARM_COUNT; arm++) {
         distanceToAnchor[arm] = measurementToXYPlane(beltLength[arm], fabsf(zTotal[arm]));
-        if (!std::isfinite(distanceToAnchor[arm])) {
+        if (!Maslow.travel[arm].allows(beltLength[arm]) || !std::isfinite(distanceToAnchor[arm]) || distanceToAnchor[arm] <= extension) {
             log_error("Find Anchors completed, but invalid anchor distance prevented updating " << M << "_Extend_Dist");
             return false;
         }
@@ -1345,12 +1354,12 @@ bool Calibration::updateExtendDistanceFromAnchors() {
     const float longestDiagonalAverage = std::max(trBlDiagonalAverage, tlBrDiagonalAverage);
 
     const float computedExtendDistance = longestDiagonalAverage + safetyMargin - extension;
-    if (!std::isfinite(computedExtendDistance)) {
+    if (!Spider::allAllow(Maslow.travel, computedExtendDistance)) {
         log_error("Find Anchors completed, but computed " << M << "_Extend_Dist is invalid");
         return false;
     }
 
-    extendDist = std::max(0.0f, computedExtendDistance);
+    extendDist = computedExtendDistance;
     log_info("Find Anchors set " << M << "_Extend_Dist=" << extendDist << " (TR-BL avg=" << trBlDiagonalAverage
                                  << ", TL-BR avg=" << tlBrDiagonalAverage << ", extension=" << extension << ")");
     return true;
@@ -1520,7 +1529,7 @@ bool Calibration::takeSlackFunc() {
 
             // Get current Z position to accurately compute expected belt lengths
             float* mpos     = get_mpos();
-            float  currentZ = mpos[2];  // Z position from motor position array
+            float  currentZ = kinematics->dynamicZ(mpos[2]);  // Z position from motor position array
 
             float extension = kinematics->getBeltEndExtension() + kinematics->getArmLength();
 
@@ -1569,7 +1578,7 @@ bool Calibration::takeSlackFunc() {
 
                 // Get current motor position array
                 float* mpos     = get_mpos();
-                float  currentZ = mpos[2];
+                float  currentZ = kinematics->dynamicZ(mpos[2]);
 
                 // Compute total vertical distances from each anchor to router (including current Z position)
                 float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
@@ -1585,6 +1594,13 @@ bool Calibration::takeSlackFunc() {
                 beltLength[_BL] = measurementFromXYPlane(calibration_data[0][2], blTotalZ);
                 beltLength[_BR] = measurementFromXYPlane(calibration_data[0][3], brTotalZ);
 
+                // 校准测量返回 0 表示几何无效，必须在写入任一轴步数前拒绝整组。
+                for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+                    if (!Maslow.travel[arm].allows(beltLength[arm])) {
+                        abortBeltOperation("Invalid measured belt length");
+                        return false;
+                    }
+                }
                 // Set motor positions directly from measured belt lengths
                 // Axis mapping: A=TL(0), B=TR(1), C=BL(2), D=BR(3), Z=router(4)
                 set_motor_steps(0, mpos_to_steps(beltLength[_TL], 0));  // A axis = TL belt
@@ -1625,33 +1641,9 @@ bool Calibration::computeXYfromLengths(double TL, double TR, float& x, float& y)
     if (!kinematics)
         return false;
 
-    double tlLength = TL;  //measurementToXYPlane(TL, tlZ);
-    double trLength = TR;  //measurementToXYPlane(TR, trZ);
-
-    //Find the intersection of the two circles centered at tlX, tlY and trX, trY with radii tlLength and trLength
-    double tlX = kinematics->getTlX();
-    double tlY = kinematics->getTlY();
-    double trX = kinematics->getTrX();
-    double trY = kinematics->getTrY();
-
-    double d = sqrt((tlX - trX) * (tlX - trX) + (tlY - trY) * (tlY - trY));
-    if (d > tlLength + trLength || d < abs(tlLength - trLength)) {
-        log_info("Unable to determine machine position");
-        return false;
-    }
-
-    double a    = (tlLength * tlLength - trLength * trLength + d * d) / (2 * d);
-    double h    = sqrt(tlLength * tlLength - a * a);
-    double x0   = tlX + a * (trX - tlX) / d;
-    double y0   = tlY + a * (trY - tlY) / d;
-    double rawX = x0 + h * (trY - tlY) / d;
-    double rawY = y0 - h * (trX - tlX) / d;
-
-    // Adjust to the centered coordinates
-    x = rawX - kinematics->getCenterX();
-    y = rawY - kinematics->getCenterY();
-
-    return true;
+    return Spider::intersectTop({kinematics->getTlX(), kinematics->getTlY()},
+                                {kinematics->getTrX(), kinematics->getTrY()}, TL, TR,
+                                {kinematics->getCenterX(), kinematics->getCenterY()}, x, y);
 }
 
 // 保持轴偏差超过 25 mm 且持续满输出 1.5 秒时停止。
@@ -1901,7 +1893,7 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
 
             // Get current Z position to accurately convert measurements to XY plane
             float* mpos     = get_mpos();
-            float  currentZ = mpos[2];
+            float  currentZ = kinematics->dynamicZ(mpos[2]);
 
             // Compute total vertical distances from each anchor to router (including current Z position)
             float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
@@ -1915,6 +1907,12 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
             result[2] = measurementToXYPlane(Maslow.axis[_BL].getPosition(), blTotalZ);
             result[3] = measurementToXYPlane(Maslow.axis[_BR].getPosition(), brTotalZ);
             releaseMeasurementLoad(Maslow.axis[_BL], Maslow.axis[_BR]);
+            for (int i = _TL; i < ARM_COUNT; ++i) {
+                if (!std::isfinite(result[i]) || result[i] <= 0) {
+                    abortBeltOperation("Invalid projected measurement");
+                    return false;
+                }
+            }
             log_info("CALDIAG measurement wp=" << waypoint << " run=" << run
                      << " TL=" << result[_TL] << " TR=" << result[_TR]
                      << " BL=" << result[_BL] << " BR=" << result[_BR]);
@@ -2054,7 +2052,7 @@ bool Calibration::take_measurement(float result[4], int dir, int run, int curren
         if (!kinematics) return fail("kinematics");
         // Get current Z position to accurately convert measurements to XY plane
         float* mpos     = get_mpos();
-        float  currentZ = mpos[2];
+        float  currentZ = kinematics->dynamicZ(mpos[2]);
 
         // Compute total vertical distances from each anchor to router (including current Z position)
         float tlTotalZ = (currentZ + kinematics->getTlZ() + kinematics->getSpoilboardThickness() + kinematics->getWorkThickness());
@@ -2372,11 +2370,18 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
             return false;
 
         //Set the target to the starting position
-        Maslow.setTargets(fromX, fromY, 0);
+        if (!Maslow.setTargets(fromX, fromY, 0, horizontal)) {
+            abortBeltOperation("Invalid starting belt geometry");
+            return false;
+        }
         if (horizontal) {
             // 水平转点全部按当前实测带长建立相对目标，四轴统一起点误差为零；
             // 拟合前锚点偏差较大时不再让收带轴追理论起点、放带轴单独追相对增量。
             for (int i = _TL; i < ARM_COUNT; ++i) {
+                if (!Maslow.travel[i].allows(Maslow.axis[i].getPosition())) {
+                    abortBeltOperation("Starting belt outside travel");
+                    return false;
+                }
                 movePayoutOffset[i] = Maslow.axis[i].getPosition() - Maslow.axis[i].getTarget();
                 Maslow.axis[i].setTarget(Maslow.axis[i].getTarget() + movePayoutOffset[i]);
                 moveAxis[i].reset();
@@ -2435,7 +2440,17 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         const double nextX = fraction >= 1 ? toX : fromX + fraction * (toX - fromX);
         const double nextY = fraction >= 1 ? toY : fromY + fraction * (toY - fromY);
         if (std::abs(nextX - currentX) > 1e-9 || std::abs(nextY - currentY) > 1e-9) {
-            Maslow.setTargets(nextX, nextY, 0);
+            if (!Maslow.setTargets(nextX, nextY, 0, true)) {
+                abortBeltOperation("Invalid calibration geometry");
+                return false;
+            }
+            // 水平标定使用相对目标，必须在加回起点偏置后逐轴检查。
+            for (int i = _TL; i < ARM_COUNT; ++i) {
+                if (!Maslow.travel[i].allows(Maslow.axis[i].getTarget() + movePayoutOffset[i])) {
+                    abortBeltOperation("Calibration move outside belt travel");
+                    return false;
+                }
+            }
             for (int i = _TL; i < ARM_COUNT; ++i) {
                 Maslow.axis[i].setTarget(Maslow.axis[i].getTarget() + movePayoutOffset[i]);
             }
@@ -2460,7 +2475,10 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
     }
 
     //Set the targets
-    Maslow.setTargets(Maslow.getTargetX() + xStepSize, Maslow.getTargetY() + yStepSize, 0);
+    if (!Maslow.setTargets(Maslow.getTargetX() + xStepSize, Maslow.getTargetY() + yStepSize, 0)) {
+        abortBeltOperation("Calibration move outside belt travel");
+        return false;
+    }
 
     //Check to see if we have reached our target position
     if (abs(Maslow.getTargetX() - toX) < 5 && abs(Maslow.getTargetY() - toY) < 5) {
@@ -2715,7 +2733,12 @@ bool Calibration::generate_calibration_grid() {
 */
 bool Calibration::adjustFrameSizeToMatchFirstMeasurement() {
     // 水平首点的坐标与框架估算使用同一组平均值。
-    const float* center = orientation == HORIZONTAL ? calibration_data[0] : measurements[0];
+    const auto samples = orientation == HORIZONTAL ? calibration_data : measurements;
+    if (!samples || !samples[0]) return false;
+    const float* center = samples[0];
+    for (int i = 0; i < ARM_COUNT; ++i) {
+        if (!std::isfinite(center[i]) || center[i] <= 0) return false;
+    }
     double tlLen = center[0];  // distance to A (top-left)
     double trLen = center[1];  // distance to B (top-right)
     double blLen = center[2];  // distance to C (bottom-left)
@@ -2725,7 +2748,7 @@ bool Calibration::adjustFrameSizeToMatchFirstMeasurement() {
     // The algorithm works for any interior point E inside the square
     double L = SquareCalculation::calculateSquareSideLength(tlLen, trLen, blLen, brLen);
 
-    if (L < 500.0 || L > 5500.0) {  // Sanity check on square size
+    if (!std::isfinite(L) || L < 500.0 || L > 5500.0) {  // 不相容的首点可能令海伦公式开方无效
         log_error("Unable to adjust frame size. Calculated size " << L << "mm is outside reasonable range");
         return false;
     }
@@ -2875,50 +2898,18 @@ void Calibration::resetCalibrationState() {
 
 //Takes a raw measurement, projects it into the XY plane, then adds the belt end extension and arm length to get the actual distance.
 float Calibration::measurementToXYPlane(float measurement, float zHeight) {
-    auto kinematics = getKinematics();
-    if (!kinematics)
-        return 0.0f;
-
-    // 调用方已计入垫板及材料厚度，保持与运动学使用的总高度一致。
-    float totalZHeight = zHeight;
-
-    // Validate that measurement is sufficient to reach the XY plane at this Z height
-    // If totalZHeight >= measurement, the belt would be too short to reach the anchor point
-    if (totalZHeight * totalZHeight >= measurement * measurement) {
-        log_error("Invalid geometry: belt length " << measurement << " too short for Z height " << totalZHeight);
-        return 0.0f;
-    }
-
-    float lengthInXY = sqrt(measurement * measurement - totalZHeight * totalZHeight);
-    return lengthInXY + kinematics->getBeltEndExtension() +
-           kinematics->getArmLength();  //Add the belt end extension and arm length to get the actual distance
+    const auto* k = getKinematics();
+    if (!k || !Spider::insideStock(measurement)) return 0;
+    return Spider::toPlane(measurement, zHeight, k->getBeltEndExtension() + k->getArmLength());
 }
 
-//Takes an XY plane distance, subtracts the belt end extension and arm length, then calculates the angled belt measurement.
 float Calibration::measurementFromXYPlane(float xyPlaneDistance, float zHeight) {
-    auto kinematics = getKinematics();
-    if (!kinematics)
-        return 0.0f;
-
-    // zHeight 已包含垫板及材料厚度，与正向投影使用同一高度。
-    float totalZHeight = zHeight;
-    float lengthInXY =
-        xyPlaneDistance - kinematics->getBeltEndExtension() - kinematics->getArmLength();  //Subtract the belt end extension and arm length
-
-    // Validate that the XY plane distance is sufficient after subtracting mechanical offsets
-    // Negative lengthInXY indicates an invalid configuration (router position too close to anchor)
-    if (lengthInXY < 0.0f) {
-        log_error("Invalid geometry: XY distance " << xyPlaneDistance << " too short for belt end extension + arm length");
-        return 0.0f;
-    }
-
-    return sqrt(lengthInXY * lengthInXY + totalZHeight * totalZHeight);  //Calculate the angled belt length
+    const auto* k = getKinematics();
+    if (!k || !(xyPlaneDistance > 0)) return 0;
+    const float length = Spider::radialLength(xyPlaneDistance, 0, zHeight, k->getBeltEndExtension() + k->getArmLength());
+    return Spider::insideStock(length) ? length : 0;
 }
 
-/* Calculates and updates the center (X, Y) position based on the coordinates of the four corners
-* (top-left, top-right, bottom-left, bottom-right) of a rectangular area. The center is determined
-* by finding the intersection of the diagonals of the rectangle.
-*/
 void Calibration::updateCenterXY() {
     // The MaslowKinematics system handles center calculation automatically
     // We no longer maintain separate center coordinates in the Maslow class

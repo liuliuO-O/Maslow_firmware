@@ -20,7 +20,6 @@ static constexpr double   SPOOL_ADC_STALL          = 500.0;   // 高阻堵转下
 static constexpr double   SPOOL_MIN_MOVE_MM        = 0.35;    // 评估窗口内带子几乎未动
 static constexpr uint32_t SPOOL_EVAL_INTERVAL_MS   = 80;      // 评估窗最小间隔
 static constexpr uint32_t SPOOL_EVAL_STALE_MS      = 250;     // 目标长时间不变时的兜底评估间隔
-static constexpr double   SPOOL_EVAL_MIN_DTGT      = 0.05;    // 目标变化触发评估的门槛
 static constexpr int      SPOOL_HITS_TO_ENTER      = 3;       // 连续 3 窗才进入异常态
 static constexpr uint32_t SPOOL_RECOVERY_TIMEOUT_MS = 15000;  // 空转回收超时兜底（给足重建时间）
 static constexpr double   SPOOL_FREEREEL_PWM       = 150.0;   // 放带空转时仅保留小助力克服盘摩擦
@@ -28,8 +27,8 @@ static constexpr double   SPOOL_PROBE_LEVELS[]     = {150.0, 250.0, 350.0, 450.0
 static constexpr int      SPOOL_PROBE_LEVEL_COUNT  = 4;
 static constexpr uint32_t SPOOL_PROBE_INTERVAL_MS  = 80;      // 每档一窗，逐档试探
 static constexpr int      SPOOL_EXIT_MOVE_HITS     = 2;       // 退出空转需连续 2 窗带子持续被拉出
-static constexpr double   SPOOL_ROLE_DTGT_MM       = 0.4;     // 评估窗内判定放/收角色的带长需求门槛
-static constexpr double   SPOOL_SLOW_DTGT_MM       = 0.6;     // 判定放带能力不足的最小几何需求
+static constexpr double   SPOOL_ROLE_DTGT_MM       = 0.10;     // 评估窗内判定放/收角色的带长需求门槛
+static constexpr double   SPOOL_SLOW_DTGT_MM       = 0.15;     // 判定放带能力不足的最小几何需求
 static constexpr double   SPOOL_SLOW_EFF           = 0.80;    // 实际出带/几何需求低于该比值视为能力不足
 static constexpr double   SPOOL_SLOW_EFF_EXIT      = 0.90;    // 恢复效率滞回门槛
 static constexpr int      SPOOL_SLOW_HITS          = 3;       // 连续 3 窗才进入能力不足
@@ -74,7 +73,65 @@ struct Axis {
     int        spoolProbeStep                  = 0;
     bool       spoolProbeActive = false;
     bool initialized = false;
-    double demand = 0;
+    double demand = 0;  // 最近完整评估窗的目标增量，不用窗内残差判断收放角色
+    double extraTrim = 0;
+    uint32_t loadedSince = 0, lastLoadSample = 0;
+    bool overloaded = false;
+    double loadBaseline = 0;
+
+    // 仅水平运动。饱和伴随持续失跟才降速，短时换向和单点误差不触发。
+    int loadRisk(uint32_t now, double error, int pwm) {
+        if (now - lastLoadSample > 100U) overloaded = false;
+        lastLoadSample = now;
+        const bool pulling = pwm <= -950 || (spoolTakeupLimitPwm < 0 && pwm <= -590);
+        const bool blocked = error <= -5 && pwm >= 150 && spoolPayoutDebt >= SPOOL_DEBT_LIMIT_MM;
+        if (!(pulling && error >= 4) && !blocked) {
+            overloaded = false;
+            return 0;
+        }
+        if (!overloaded) {
+            loadedSince = now;
+            loadBaseline = std::fabs(error);
+            overloaded = true;
+        }
+        const uint32_t held = now - loadedSince;
+        if (held >= 2000U && std::fabs(error) >= 10) return 3;
+        if (held >= 5000U && std::fabs(error) >= loadBaseline - .5) return 3;
+        return held >= 320U ? 2 : 0;
+    }
+
+    void updateTrim(uint32_t now, double distanceOverShortest, double gap, double adc, bool enabled) {
+        // 目标落后、负载上升或协调让步时不能追加收带力。仅在有持续运动需求时补偿。
+        if (!enabled || spoolState != SpoolState::Normal || spoolTakeupLimitPwm < 0 ||
+            spoolPayoutDebt >= 2 || gap >= 1.5 || adc >= SPOOL_ADC_SLACK ||
+            (demand > 0 && spoolEffValid && spoolPayoutEff < SPOOL_SLOW_EFF)) {
+            extraTrim = 0;
+            return;
+        }
+        const double far = std::max(0., std::min(60., (distanceOverShortest - 100.) * .2));
+        const double light = std::max(0., std::min(1., (SPOOL_ADC_SLACK - adc) / 120.));
+        const double margin = std::min(1., (1.5 - gap) / .5);
+        const double goal = std::fabs(demand) > SPOOL_ROLE_DTGT_MM ? far * light * margin : 0.;
+        const double step = driveActive ? .15 * std::min<uint32_t>(now - driveTime, 15U) : 0.;
+        extraTrim += std::max(-2 * step, std::min(step, goal - extraTrim));
+    }
+    uint32_t driveTime = 0;
+    bool driveActive = false;
+
+    // 窗口限幅之后仅限制增力速度。减力立即生效，反向先回零，不能跨过新上限。
+    // 复用 Tracker 既有的 5/12 PWM 每毫秒斜率与 15 ms 时间封顶。
+    int pacedDrive(uint32_t now, int previous, double limited, double gap) {
+        const uint32_t dt = driveActive ? std::min<uint32_t>(now - driveTime, 15U) : 5U;
+        driveTime = now;
+        driveActive = true;
+        if (!std::isfinite(limited) || !std::isfinite(gap)) return 0;
+        const int desired = static_cast<int>(std::max(-1023.0, std::min(1023.0, limited)));
+        if (desired == 0 || (previous < 0 && desired > 0) || (previous > 0 && desired < 0)) return 0;
+        // 跟随误差从 2 到 3 mm 时，输出增长上限从 5 逐渐升至 12 PWM/ms。
+        const double blend = std::min(1.0, std::max(0.0, std::fabs(gap) - 2.0));
+        const int step = static_cast<int>((5.0 + 7.0 * blend) * dt);
+        return desired > 0 ? std::min(desired, previous + step) : std::max(desired, previous - step);
+    }
 
     const char* name() const {
         switch (spoolState) {
@@ -86,11 +143,15 @@ struct Axis {
         }
     }
 
-    double command(uint32_t now, double pos, double setpoint, double adc, double raw) {
+    double command(uint32_t now, double pos, double setpoint, double adc, double raw,
+                   double distanceOverShortest = 0, bool enableTrim = false, bool fault = false) {
         spoolRawPWM = raw;
-        double drive = raw - MOTION_PRELOAD_PWM;
         evaluate(now, pos - setpoint, pos, setpoint, adc);
-        demand = setpoint - spoolLastEvalTarget;
+        updateTrim(now, distanceOverShortest, setpoint - pos, adc, enableTrim);
+        const double baseDrive = raw - MOTION_PRELOAD_PWM;
+        // 故障线有效时只允许减少多余的正向助推，禁止追加收带力或反转。
+        if (fault) extraTrim = std::min(extraTrim, std::max(0., baseDrive));
+        double drive = baseDrive - extraTrim;
         double payoutCap = SPOOL_PAYOUT_CAP_MIN;
         if (spoolEffValid && spoolPayoutEff >= SPOOL_PAYOUT_EFF_HIGH) {
             payoutCap = SPOOL_PAYOUT_CAP_MAX;
@@ -104,7 +165,7 @@ struct Axis {
             drive = payoutCap;
         }
         // 2) 已进入放带空转：常态小助力，试探窗内按阶梯档位短暂加力尝试把带子拉出
-        //    收带侧不做电流退让：放带轴的带子靠收带侧牵引拽出，削弱收带会恶化放带能力
+        //    收带侧仅在其他轴欠量过大时由协调器限制，不按单次电流采样让步。
         if (spoolState == SpoolState::PayOutSlack) {
             const double slackCap = spoolProbeActive
                                         ? SPOOL_PROBE_LEVELS[std::min(spoolProbeStep, SPOOL_PROBE_LEVEL_COUNT - 1)]
@@ -116,7 +177,11 @@ struct Axis {
         // 3) 放带欠账保护：压低本轴推带输出以免继续堆松弛，但必须保留小助力维持盘口咬合。
         //    完全断电会让带子只能靠被动拖拽放出，出带率低于几何需求，欠账只增不减并卡死。
         if (spoolPayoutDebt > SPOOL_DEBT_LIMIT_MM && drive > SPOOL_DEBT_CAP_PWM) {
-            drive = SPOOL_DEBT_CAP_PWM;
+            // 有持续位移且已跟上放带需求才允许恢复到基础上限，停转或低效仍限 160。
+            const bool following = !fault && spoolState == SpoolState::Normal && spoolEffValid &&
+                                   spoolPayoutEff >= SPOOL_SLOW_EFF_EXIT && spoolDebtStable &&
+                                   spoolLastDeltaPos >= .9 * demand && adc < SPOOL_ADC_STALL;
+            drive = std::min(drive, following ? SPOOL_PAYOUT_CAP_MIN : SPOOL_DEBT_CAP_PWM);
         }
         // 4) 收带让步限幅：全局协调器检测到放带轴欠账时，让收带轴允许带长暂时偏长，
         //    切断「放带欠账 → 收带满拽 → 差模拉偏工具头」的转化路径，避免四轴对峙。
@@ -134,32 +199,45 @@ struct Axis {
             spoolLastEvalTarget = setpoint;
             return;
         }
-        // 评估窗跟随 setpoint 变化触发，避免固定 80ms 时钟与约 100ms 位置更新节拍拍频错开，
-        // 产生 dTgt=0 的空窗把连续异常计数清零（TL/BR 短暂空转漏判的直接原因）。
+        // 累积低速小位移，方向反转后立即解除上一窗的收带让步和效率估计。
+        const double partial = setpoint - spoolLastEvalTarget;
+        if (partial * demand < 0 && std::fabs(partial) > SPOOL_ROLE_DTGT_MM) {
+            demand = 0;
+            spoolEffValid = false;
+            spoolTakeupLimitPwm = 0;
+            extraTrim = 0;
+        }
         const uint32_t elapsed       = now - spoolLastEvalMs;
-        const bool     targetChanged = std::fabs(setpoint - spoolLastEvalTarget) > SPOOL_EVAL_MIN_DTGT;
+        const bool     targetChanged = std::fabs(partial) > SPOOL_SLOW_DTGT_MM;
         if (elapsed < SPOOL_EVAL_INTERVAL_MS ||
             (!targetChanged && elapsed < SPOOL_EVAL_STALE_MS)) {
             return;
         }
         spoolLastDeltaPos        = pos - spoolLastEvalPos;
         const double dTgt        = setpoint - spoolLastEvalTarget;  // 本窗几何要求的带长变化
+        demand = dTgt;
         spoolLastEvalMs          = now;
         spoolLastEvalPos         = pos;
         spoolLastEvalTarget      = setpoint;
 
         const double rawPwm      = spoolRawPWM;
         const bool   lowCurrent  = adc < SPOOL_ADC_SLACK;
-        const bool   lowMove     = std::fabs(spoolLastDeltaPos) < SPOOL_MIN_MOVE_MM;
+        // 低速累计到足够的目标位移，最迟 250 ms 结窗。门槛不低于约四个编码计数。
+        const double moveFloor = std::max(.04, std::min(SPOOL_MIN_MOVE_MM, .30 * std::fabs(dTgt)));
+        const bool   lowMove     = std::fabs(spoolLastDeltaPos) < moveFloor;
         // 角色由几何带长需求决定：放带轴 / 收带轴，不依赖 PWM 或 PID 参数
         const bool   wantPayout  = dTgt > SPOOL_ROLE_DTGT_MM;
         const bool   wantTakeup  = dTgt < -SPOOL_ROLE_DTGT_MM;
         // 放带效率 = 实际出带 / 几何需求；<1 表示带子被拉出的速度跟不上几何
         const bool   effUsable   = wantPayout && dTgt > SPOOL_SLOW_DTGT_MM;
         const double eff         = effUsable ? std::max(0.0, spoolLastDeltaPos / dTgt) : 1.0;
+        // 小窗口的单次脉冲不能直接放开到 600 PWM。换向后不沿用上一段效率。
         if (effUsable) {
-            spoolPayoutEff = eff;
-            spoolEffValid  = true;
+            const double sample = std::min(1.5, eff);
+            spoolPayoutEff = spoolEffValid ? .6 * spoolPayoutEff + .4 * sample : std::min(.8, sample);
+            spoolEffValid = true;
+        } else {
+            spoolEffValid = false;
         }
         // 放带欠账：盘空转导致带子比几何目标少放出的量。
         // 放带阶段实时跟踪；转为收带后冻结并按实际收回量逐窗抵消，
@@ -170,11 +248,13 @@ struct Axis {
             // 出带效率恢复到滞回门槛以上且带子确实在动时按窗消化历史欠账。
             // 不再要求 lowCurrent：欠账期间保留小助力维持咬合，电流未必低于空转阈值。
             const double decay = (effUsable && eff >= SPOOL_SLOW_EFF_EXIT &&
-                                  spoolLastDeltaPos > SPOOL_MIN_MOVE_MM) ? 1.0 : 0.0;
+                                  spoolLastDeltaPos > moveFloor) ? 1.0 : 0.0;
             spoolPayoutDebt = std::max(instantDebt, spoolPayoutDebt - decay);
         } else if (wantTakeup) {
             spoolPayoutDebt = std::max(0.0, spoolPayoutDebt + std::min(0.0, spoolLastDeltaPos));
         }
+        // 误差已追平时释放历史欠量，避免低速停顿后持续限幅。
+        if (std::fabs(positionError) < 1.) spoolPayoutDebt = 0.;
         spoolDebtStable = (spoolPayoutDebt <= prevDebt + SPOOL_DEBT_STABLE_MM);
 
         // 收带让步记账：限幅生效期间累计"少收量"（要求收 |dTgt| 实际只收 |dpos|）；
@@ -215,6 +295,7 @@ struct Axis {
             spoolProbeStep            = 0;
             spoolProbeActive          = false;
             spoolPayoutEff            = 1.0;
+            spoolEffValid             = false;
             spoolDebtStable           = true;
         };
 
@@ -230,8 +311,8 @@ struct Axis {
             }
             // 放带轴能力不足：带在动但出带速率明显低于几何需求；或欠账已攒到阈值
             // （欠账通道只需 1 窗，避免像 B 段那样等 e 攒到 −12mm 才被动暴露）
-            if (wantPayout && dTgt > SPOOL_SLOW_DTGT_MM && lowCurrent &&
-                spoolLastDeltaPos > SPOOL_MIN_MOVE_MM &&
+            if (effUsable && lowCurrent && positionError < -1.5 &&
+                spoolLastDeltaPos > moveFloor &&
                 (eff < SPOOL_SLOW_EFF || spoolPayoutDebt > SPOOL_DEBT_LIMIT_MM)) {
                 if (++spoolSlowHits >= (spoolPayoutDebt > SPOOL_DEBT_LIMIT_MM ? 1 : SPOOL_SLOW_HITS)) {
                     enterState(SpoolState::PayOutSlow);
@@ -263,7 +344,7 @@ struct Axis {
 
         if (spoolState == SpoolState::PayOutSlack) {
             // 实际限幅在 recomputeMotionPID() 每周期执行；这里负责阶梯试探、滞回退出与超时标记。
-            const bool movedOut = spoolLastDeltaPos > SPOOL_MIN_MOVE_MM;
+            const bool movedOut = spoolLastDeltaPos > moveFloor;
 
             // 上一窗口试探脉冲若已把带子拉出 → 脱困成功，立即恢复自适应闭环
             if (spoolProbeActive) {
@@ -354,14 +435,14 @@ struct Axis {
     }
 };
 
-// 与 zzk 相同，在目标运动方向的 0、75、150 mm 处估算最吃力的放带轴。
+// 正常时预看 75 mm。故障信号有效时仍用原 150 mm 预看和原倍率曲线。
 // 累积小位移，防止低速下每轮不足 0.05 mm 时永远不更新方向。
 struct Geometry {
     double lastX = 0, lastY = 0, ratio = 0;
     bool valid = false;
     int cap = 100;
-    void sample(double x, double y, const double* ax, const double* ay) {
-        if (!std::isfinite(x) || !std::isfinite(y)) { valid = false; return; }
+    void sample(double x, double y, const double* ax, const double* ay, bool fault = false) {
+        if (!std::isfinite(x) || !std::isfinite(y)) { valid = false; cap = 40; return; }
         const double dx = x - lastX, dy = y - lastY;
         const double distance = std::hypot(dx, dy);
         if (!valid) { valid = true; lastX = x; lastY = y; return; }
@@ -370,7 +451,7 @@ struct Geometry {
         lastY = y;
         const double ux = dx / distance, uy = dy / distance;
         ratio = 0;
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < (fault ? 3 : 2); ++k) {
             for (int i = 0; i < 4; ++i) {
                 const double vx = x + ux * (75 * k) - ax[i];
                 const double vy = y + uy * (75 * k) - ay[i];
@@ -378,7 +459,10 @@ struct Geometry {
                 if (len >= 1) ratio = std::max(ratio, (vx * ux + vy * uy) / len);
             }
         }
-        cap = ratio <= .72 ? 100 : std::max(40, int(std::round(100 - (ratio - .72) * 60 / .28)));
+        const double threshold = fault ? .72 : .85;
+        const int floorPct = fault ? 40 : 70;
+        const double fraction = std::max(0., std::min(1., (ratio - threshold) / (1. - threshold)));
+        cap = 100 - int(std::round(fraction * (100 - floorPct)));
     }
 };
 
@@ -410,6 +494,7 @@ struct Coordinator {
         for (auto& a : axes) a = {};
         geometry = {};
         recovering = geoLimited = false;
+        lastChange = normalSince = 0;
         source = -1;
         worstDebt = 0;
         percent = 100;
@@ -440,7 +525,8 @@ struct Coordinator {
             }
         }
         for (int i = 0; i < 4; ++i) {
-            const bool yield = worstDebt > 3 && i != source && axes[i].demand < -.4;
+            const bool yield = worstDebt > SPOOL_DEBT_CLEAR_MM && i != source &&
+                               axes[i].demand < -SPOOL_ROLE_DTGT_MM;
             axes[i].spoolTakeupLimitPwm = yield ? -SPOOL_TAKEUP_YIELD_PWM : 0;
         }
         if (degraded && now - degradedAt >= 5000U) degraded = false;
@@ -451,21 +537,26 @@ struct Coordinator {
         const int guard = followRisk >= 2 ? 40 : followRisk == 1 ? 70 : 100;
         if (guard < target) { target = guard; cause = "follow"; }
         if (degraded) { target = 40; cause = "timeout"; }
-        if (target < 100) {
+        // 异常上限立即生效。几何限速按 5% 分档，避免反复重算规划器。
+        const bool healthy = !degraded && guard == 100 && faultCap == 100 && !pending && worstDebt <= 3;
+        if (!healthy) geoLimited = false;
+        if (healthy && target >= 70) target = (target / 5) * 5;
+        if (target <= percent || !healthy) {
             recovering = false;
-            if ((degraded && percent > 40) || (target <= percent - 8 && now - lastChange >= 300U)) {
+            if (target < percent) {
                 percent = target;
-                geoLimited = !degraded && worstDebt <= 10 && geometry.cap < faultCap && geometry.cap < guard;
+                geoLimited = healthy;
                 lastChange = now;
                 reason = cause;
             }
-        } else {
-            if (!recovering || pending) { normalSince = now; recovering = true; }
-            if (percent < 100 && now - normalSince >= (geoLimited ? 500U : 3000U) && now - lastChange >= 500U) {
-                percent = std::min(100, percent + 10);
-                lastChange = now;
-                reason = "recover";
-            }
+            return;
+        }
+        // 允许从 70% 恢复到 85% 等中间值，不要求几何上限先回到 100%。
+        if (!recovering) { normalSince = now; recovering = true; }
+        if (now - normalSince >= (geoLimited ? 500U : 3000U) && now - lastChange >= 500U) {
+            percent = std::min(target, percent + 10);
+            lastChange = now;
+            reason = "recover";
         }
     }
 };

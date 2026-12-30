@@ -24,6 +24,9 @@ uint32_t millis() { return now; }
 std::ostringstream logs;
 #define log_info(message) logs << message << '\n'
 enum { X_AXIS, Y_AXIS };
+#define log_error(msg) ((void)0)
+bool inRange=true;
+bool reachable(const float*, const float*) {return inRange;}
 struct Motor {
     double pos = 20, target = 21, pwm = -1023;
     double getPosition() const { return pos; }
@@ -38,6 +41,7 @@ struct Maslow_ {
     Motor axis[ARM_COUNT];
     MotionDiagnostics motionDiagnostics;
     JogHistory jogHistory, pendingJog;
+    struct { int currentState = READY_TO_CUT; } calibration;
     float jogRequestedX = 300, jogRequestedY = 0, workAreaX = 500, workAreaY = 300;
     float workAreaCenterOffsetX = 0, workAreaCenterOffsetY = 0;
     uint32_t jogCommandId = 0;
@@ -53,18 +57,29 @@ METHODS
 int main() {
     using Mode = MotionDiagnostics::Mode;
     Maslow_ m;
-    float start[] = {0, 0}, target[] = {300, 0};
+    float start[] = {0, 0, 0}, target[] = {300, 0, 0};
     const auto plan = [&](bool _isSegmenting, bool jog) {
         auto& Maslow = m;
-        struct { bool is_jog; float feed_rate; } data{jog, 500};
+        struct { bool is_jog; float feed_rate; bool beltTravelRejected; } data{jog, 500, false};
         auto* pl_data = &data;
         auto* position = start;
         LIMITS
+        return true;
     };
     plan(false, true);
     plan(true, true);
     plan(false, false);
     assert(m.jogCommandId == 1 && target[0] == 250);
+    target[0]=300;
+    assert(!plan(false, false) && target[0]==300);
+    target[0]=200;
+    inRange=false;
+    assert(!plan(false, false));
+    inRange=true;
+    target[2]=NAN;
+    assert(!plan(false, false));
+    target[2]=0;
+    target[0]=250;
     assert(logs.str().find("requested=300/0 limited=250/0 clipped=1 feed=500") != std::string::npos);
     logs.str("");
     m.recordMotion(Mode::Jog, -1, 15);

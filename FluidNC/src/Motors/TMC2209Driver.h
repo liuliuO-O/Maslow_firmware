@@ -20,12 +20,15 @@ namespace MotorDrivers {
         void set_disable(bool disable);
         void config_motor() override;
         void debug_message() override;
-        void validate() override { StandardStepper::validate(); }
+        void validate() override;
 
         void group(Configuration::HandlerBase& handler) override {
             TrinamicUartDriver::group(handler);
 
             handler.item("addr", _addr);
+            // 兼容早期显式共享配置，常规导出沿用旧版字段。
+            if (handler.handlerType() != Configuration::HandlerType::Generator || _configuredSharedStepDir)
+                handler.item("shared_step_dir", _configuredSharedStepDir);
             handler.item("run_mode", _run_mode, trinamicModes);
             handler.item("homing_mode", _homing_mode, trinamicModes);
             handler.item("stallguard", _stallguard, 0, 255);
@@ -37,6 +40,7 @@ namespace MotorDrivers {
         const char* name() const override { return "tmc_2209"; }
 
     private:
+        bool _configuredSharedStepDir = false;
         TMC2209Stepper* tmc2209 = nullptr;
 
         bool test();

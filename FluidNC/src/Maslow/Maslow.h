@@ -16,7 +16,7 @@
 #include "FreeRTOS.h"
 #include "semphr.h"
 
-#define TCAADDR 0x70
+#include "BeltMux.h"
 
 #define CALIBRATION_GRID_SIZE_MAX (10 * 10) + 2
 
@@ -94,7 +94,7 @@ public:
     bool   driverFaultActive() const;  // 检测共用故障输入。
     bool   motionFaultActive() const;  // 检测阻止运动的故障。
     bool   startupSelfTestPassed() const { return startupSelfTestsPassed; }
-    void   setTargets(float xTarget, float yTarget, float zTarget, bool tl = true, bool tr = true, bool bl = true, bool br = true);
+    bool setTargets(float xTarget, float yTarget, float zTarget, bool relative = false);
     void   setEncoderGeometry(float beltToothSpacing, float encoderTeeth);
     double getTargetX();
     double getTargetY();
@@ -193,7 +193,7 @@ public:
 
     bool readingFromSD = false;  //Used to turn off reading from the encoders when reading from the - i dont think we need this anymore TODO
     bool using_default_config = false;
-    QWIICMUX I2CMux;
+    Spider::BeltMux<TwoWire> I2CMux;
 
     bool   error = false;
     String errorMessage;
@@ -205,6 +205,8 @@ public:
     double y;
     float  scaleX = 1.0;
     float  scaleY = 1.0;
+
+    Spider::Travel travel[ARM_COUNT];
 
     // Work area constraints
     float workAreaX             = 2440.0;

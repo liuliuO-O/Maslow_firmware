@@ -11,7 +11,6 @@
 #include "MiniPID.h"  //https://github.com/tekdemo/MiniPID
 #include "DCMotor.h"
 #include "memory"
-#include "SparkFun_I2C_Mux_Arduino_Library.h"
 #include "CalibrationSamplingHold.h"
 #include "BeltMotionControl.h"
 
@@ -56,6 +55,7 @@ public:
     // 仅用于水平校准斜坡。每 25 ms 减 12，抵消同期约 4～8 的增加。
     void easeCalibrationPull() { retract_speed = retract_speed > 12 ? retract_speed - 12 : 0; }
     bool     pull_tight(int currentThreshold, bool retainLoad = false);
+    bool     magnetReady();
     bool     motor_test();
     void     fullOut();
     void     fullIn();
@@ -86,7 +86,7 @@ private:
     MiniPID positionPID;  //These are the P,I,D values for the servo motors
     DCMotor motor;
     double  setpoint                           = 0.0;
-    double  _mmPerRevolution                   = 43.975;  //If the amount of belt extended is too long, this number needs to be bigger
+    double  _mmPerRevolution                   = Spider::encoderTravel;  // 未读配置时也与测长轮默认值一致
     int     _stallThreshold                    = 25;      //The number of times in a row needed to trigger a warning
     int     _stallCurrent                      = 27;      //The current threshold needed to count
     int     _stallCount                        = 0;

@@ -72,6 +72,10 @@ namespace MotorDrivers {
     }
 
     void StandardStepper::init_step_dir_pins() {
+        if (_sharedStepDir) {
+            _disable_pin.setAttr(Pin::Attr::Output);
+            return;  // 不分配 GPIO 和 RMT 通道
+        }
         auto axisIndex = axis_index();
 
         _invert_step    = _step_pin.getAttr().has(Pin::Attr::ActiveLow);
@@ -94,6 +98,7 @@ namespace MotorDrivers {
     }
 
     void IRAM_ATTR StandardStepper::step() {
+        if (_sharedStepDir) return;
         if (config->_stepping->_engine == Stepping::RMT && _rmt_chan_num != RMT_CHANNEL_MAX) {
 #ifdef CONFIG_IDF_TARGET_ESP32
             RMT.conf_ch[_rmt_chan_num].conf1.mem_rd_rst = 1;
@@ -111,12 +116,14 @@ namespace MotorDrivers {
     }
 
     void IRAM_ATTR StandardStepper::unstep() {
+        if (_sharedStepDir) return;
         if (config->_stepping->_engine != Stepping::RMT) {
             _step_pin.off();
         }
     }
 
     void IRAM_ATTR StandardStepper::set_direction(bool dir) {
+        if (_sharedStepDir) return;
         _dir_pin.write(dir);
     }
 
@@ -130,6 +137,10 @@ namespace MotorDrivers {
     }
 
     void StandardStepper::validate() {
+        if (_sharedStepDir) {
+            Assert(!_step_pin.defined() && !_dir_pin.defined(), "Shared STEP/DIR must not declare output pins");
+            return;
+        }
         Assert(_step_pin.defined(), "Step pin must be configured.");
         bool isI2SO = config->_stepping->_engine == Stepping::I2S_STREAM || config->_stepping->_engine == Stepping::I2S_STATIC;
         if (isI2SO) {

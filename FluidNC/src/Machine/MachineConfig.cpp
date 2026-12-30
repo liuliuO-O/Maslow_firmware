@@ -104,7 +104,24 @@ namespace Machine {
         handler.item(M + "_Acceptable_Calibration_Threshold", Maslow.calibration.acceptableCalibrationThreshold, 0, 1);
         handler.item(M + "_Apply_Tension_Belt_Retraction_Limit", Maslow.calibration.applyTensionBeltRetractionLimitMm, 0.0, 4250.0);
         handler.item(M + "_Apply_Tension_Allow_Limiting", Maslow.calibration.applyTensionAllowLimiting);
+        // 保留旧配置的解析兼容性，执行与自动回写另按物料上界严格拒绝，禁止自动截到带尾。
         handler.item(M + "_Extend_Dist", Maslow.calibration.extendDist, 0, 4250);
+
+        // 默认行程由 Spider::Travel 提供。保留已有自定义行程，避免配置回写丢失限位。
+        bool includeTravel = handler.handlerType() != Configuration::HandlerType::Generator;
+        for (const auto& limit : Maslow.travel) {
+            if (limit.minimum != 0 || limit.maximum != Spider::netLength) includeTravel = true;
+        }
+        if (includeTravel) {
+            handler.item(M + "_TL_Min_mm", Maslow.travel[_TL].minimum, 0.0, double(Spider::netLength));
+            handler.item(M + "_TL_Max_mm", Maslow.travel[_TL].maximum, 0.0, double(Spider::netLength));
+            handler.item(M + "_TR_Min_mm", Maslow.travel[_TR].minimum, 0.0, double(Spider::netLength));
+            handler.item(M + "_TR_Max_mm", Maslow.travel[_TR].maximum, 0.0, double(Spider::netLength));
+            handler.item(M + "_BL_Min_mm", Maslow.travel[_BL].minimum, 0.0, double(Spider::netLength));
+            handler.item(M + "_BL_Max_mm", Maslow.travel[_BL].maximum, 0.0, double(Spider::netLength));
+            handler.item(M + "_BR_Min_mm", Maslow.travel[_BR].minimum, 0.0, double(Spider::netLength));
+            handler.item(M + "_BR_Max_mm", Maslow.travel[_BR].maximum, 0.0, double(Spider::netLength));
+        }
 
         handler.item(M + "_Scale_X", Maslow.scaleX, .8, 1.2);
         handler.item(M + "_Scale_Y", Maslow.scaleY, .8, 1.2);
@@ -211,71 +228,155 @@ namespace Machine {
         }
     }
 
-    // Common Default Config partial strings
-    const std::string mcgrid = M + "_calibration_grid_";
-
-    // Individual Default Config items and sections
-    // Default Config - Board
-    const std::string dcBoard = "name: Default (" + M + " S3 Board)\nboard: " + M + "\n";
-
-    const std::string dcM4Vert            = M + "_vertical: false\n";
-    const std::string dcM4CalibrationGrid = mcgrid + "width_mm_X: 0\n" + mcgrid + "height_mm_Y: 0\n" + mcgrid + "size: 9\n";
-
-    const std::string dcM4Anchors = M + "_tlX: -27.6\n" + M + "_tlY: 2064.9\n" + M + "_trX: 2924.3\n" + M + "_trY: 2066.5\n" + M +
-                                    "_blX: 0\n" + M + "_blY: 0\n" + M + "_brX: 2953.2\n" + M + "_brY: 0\n";
-    const std::string dcM4ZAxis = M + "_tlZ: 100\n" + M + "_trZ: 56\n" + M + "_blZ: 34\n" + M + "_brZ: 78\n";
-
-    const std::string dcM4CurrentThreshold = M + "_Retract_Current_Threshold: 1300\n" + M + "_Acceptable_Calibration_Threshold: 0.5\n";
-    const std::string dcM4ApplyTensionLimit =
-        M + "_Apply_Tension_Belt_Retraction_Limit: 300.0\n" + M + "_Apply_Tension_Allow_Limiting: true\n";
-
-    const std::string dcM4Thickness = M + "_spoilboardThickness: 0.0\n" + M + "_workThickness: 0.0\n";
-
-    const std::string dcM4Park = M + "_Park_Z: 2.0\n" + M + "_Park_X: 0.0\n" + M + "_Park_Y: 0.0\n";
-
-    const std::string dcSpi      = "spi:\n  miso_pin: gpio.13\n  mosi_pin: gpio.11\n  sck_pin: gpio.12\n";
-    const std::string dcSDCard   = "sdcard:\n  card_detect_pin: NO_PIN\n  cs_pin: gpio.10\n";
-    const std::string dcStepping = "stepping:\n  engine: RMT\n  idle_ms: 240\n";
-    const std::string dcUart1    = "uart1:\n  txd_pin: gpio.1\n  rxd_pin: gpio.2\n  baud: 115200\n  mode: 8N1\n";
-
-    const std::string dcZMotor = "        uart_num: 1\n        cs_pin: NO_PIN\n        r_sense_ohms: 0.110\n"
-                                 "        run_amps: 1.000\n        hold_amps: 0.500\n        microsteps: 0\n"
-                                 "        stallguard: 0\n        stallguard_debug: false\n"
-                                 "        toff_disable: 0\n        toff_stealthchop: 5\n        toff_coolstep: 3\n"
-                                 "        run_mode: StealthChop\n        homing_mode: StealthChop\n        use_enable: true\n";
-
-    const std::string dcKinematics = "kinematics:\n"
-                                     "  MaslowKinematics:\n"
-                                     "    tlX: 0.0\n"
-                                     "    tlY: 2000.0\n"
-                                     "    tlZ: 100.0\n"
-                                     "    trX: 3000.0\n"
-                                     "    trY: 2000.0\n"
-                                     "    trZ: 100.0\n"
-                                     "    blX: 0.0\n"
-                                     "    blY: 0.0\n"
-                                     "    blZ: 100.0\n"
-                                     "    brX: 3000.0\n"
-                                     "    brY: 0.0\n"
-                                     "    brZ: 100.0\n"
-                                     "    beltEndExtension: 30.0\n"
-                                     "    armLength: 123.4\n"
-                                     "    beltToothSpacing: 1.9988\n"
-                                     "    encoderTeeth: 22.0\n"
-                                     "    maxSegmentLength: 5.0\n"
-                                     "    fixedZ: false\n";
-
-    const std::string defaultConfig =
-        dcBoard +
-        // Maslow M4 default items
-        dcM4Vert + dcM4CalibrationGrid + dcM4CurrentThreshold + dcM4ApplyTensionLimit + dcM4Thickness + dcM4Park +
-        // Default sections
-        dcSpi + dcSDCard + dcStepping + dcUart1 + dcKinematics +
-        "axes:\n"
-        "  z:\n    max_rate_mm_per_min: 400\n    acceleration_mm_per_sec2: 10\n    max_travel_mm: 100\n    steps_per_mm: 100\n"
-        "    homing:\n      cycle: -1\n"
-        "    motor0:\n      tmc_2209:\n        addr: 0\n        direction_pin: gpio.16\n        step_pin: gpio.15\n" +
-        dcZMotor + "    motor1:\n      tmc_2209:\n        addr: 1\n        direction_pin: NO_PIN\n        step_pin: gpio.46\n" + dcZMotor;
+    // 仅用于配置恢复。坐标、轴序、步进信号与 data/maslow.yaml 一致。
+    // 外部配置丢失时仍保留 using_default_config 联锁。
+    const std::string defaultConfig = R"SPIDER(board: Maslow
+name: Default (Spider S3 Board)
+Maslow_vertical: false
+Maslow_calibration_grid_width_mm_X: 0
+Maslow_calibration_grid_height_mm_Y: 0
+Maslow_calibration_grid_size: 3
+Maslow_Retract_Current_Threshold: 700
+Maslow_Acceptable_Calibration_Threshold: 0.45
+Maslow_Apply_Tension_Belt_Retraction_Limit: 300.0
+Maslow_Apply_Tension_Allow_Limiting: true
+Maslow_Extend_Dist: 661.356445
+Maslow_Scale_X: 1.0
+Maslow_Scale_Y: 1.0
+Maslow_Work_Area_X: 600.000000
+Maslow_Work_Area_Y: 600.000000
+Maslow_Work_Area_Center_Offset_X: 0.000000
+Maslow_Work_Area_Center_Offset_Y: 0.000000
+Maslow_spoilboardThickness: 0.0
+Maslow_workThickness: 0.0
+Maslow_Park_Z: 2.0
+Maslow_Park_X: 0.0
+Maslow_Park_Y: 0.0
+spi:
+  miso_pin: gpio.13
+  mosi_pin: gpio.11
+  sck_pin: gpio.12
+sdcard:
+  card_detect_pin: NO_PIN
+  cs_pin: gpio.10
+  frequency_hz: 8000000
+stepping:
+  engine: Timed
+  idle_ms: 240
+  pulse_us: 4
+  dir_delay_us: 0
+  disable_delay_us: 0
+  segments: 12
+uart1:
+  txd_pin: gpio.1
+  rxd_pin: gpio.2
+  baud: 115200
+  mode: 8N1
+kinematics:
+  MaslowKinematics:
+    tlX: 0.000000
+    tlY: 1000.000000
+    tlZ: 0.000000
+    trX: 1000.000000
+    trY: 1000.000000
+    trZ: 0.000000
+    blX: 0.000000
+    blY: 0.000000
+    blZ: 0.000000
+    brX: 1000.000000
+    brY: 0.000000
+    brZ: 0.000000
+    beltEndExtension: 10.0
+    armLength: 140.25
+    beltToothSpacing: 1.9988
+    encoderTeeth: 22.0
+    maxSegmentLength: 5.0
+    fixedZ: true
+axes:
+  a:
+    steps_per_mm: 80
+    max_rate_mm_per_min: 2000
+    acceleration_mm_per_sec2: 50
+    max_travel_mm: 4000
+    soft_limits: false
+    homing:
+      cycle: -1
+    motor0:
+      null_motor:
+  b:
+    steps_per_mm: 80
+    max_rate_mm_per_min: 2000
+    acceleration_mm_per_sec2: 50
+    max_travel_mm: 4000
+    soft_limits: false
+    homing:
+      cycle: -1
+    motor0:
+      null_motor:
+  c:
+    steps_per_mm: 80
+    max_rate_mm_per_min: 2000
+    acceleration_mm_per_sec2: 50
+    max_travel_mm: 4000
+    soft_limits: false
+    homing:
+      cycle: -1
+    motor0:
+      null_motor:
+  d:
+    steps_per_mm: 80
+    max_rate_mm_per_min: 2000
+    acceleration_mm_per_sec2: 50
+    max_travel_mm: 4000
+    soft_limits: false
+    homing:
+      cycle: -1
+    motor0:
+      null_motor:
+  z:
+    max_rate_mm_per_min: 400
+    acceleration_mm_per_sec2: 10
+    max_travel_mm: 100
+    steps_per_mm: 100
+    homing:
+      cycle: -1
+    motor0:
+      tmc_2209:
+        addr: 0
+        step_pin: gpio.15
+        direction_pin: gpio.16
+        uart_num: 1
+        r_sense_ohms: 0.110
+        run_amps: 1.000
+        hold_amps: 0.500
+        microsteps: 1
+        stallguard: 0
+        stallguard_debug: false
+        toff_disable: 0
+        toff_stealthchop: 5
+        toff_coolstep: 3
+        run_mode: StealthChop
+        homing_mode: StealthChop
+        use_enable: true
+    motor1:
+      tmc_2209:
+        addr: 1
+        step_pin: gpio.46
+        direction_pin: NO_PIN
+        uart_num: 1
+        r_sense_ohms: 0.110
+        run_amps: 1.000
+        hold_amps: 0.500
+        microsteps: 1
+        stallguard: 0
+        stallguard_debug: false
+        toff_disable: 0
+        toff_stealthchop: 5
+        toff_coolstep: 3
+        run_mode: StealthChop
+        homing_mode: StealthChop
+        use_enable: true
+)SPIDER";
 
     bool MachineConfig::load() {
         bool configOkay;

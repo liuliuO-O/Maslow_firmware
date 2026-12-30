@@ -27,6 +27,8 @@ namespace MotorDrivers {
     protected:
         void config_message() override;
 
+        // 仅由明确配置为共用脉冲的 TMC2209 从驱动启用。
+        bool _sharedStepDir = false;
         Pin _step_pin;
         Pin _dir_pin;
         Pin _disable_pin;
