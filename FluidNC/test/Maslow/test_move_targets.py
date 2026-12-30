@@ -30,6 +30,7 @@ enum { _TL, _TR, _BL, _BR, ARM_COUNT };
 uint32_t clockMs = 1000;
 uint32_t millis() { return clockMs; }
 void serviceCalibrationWatchdogs(bool) {}
+#define log_error(...) ((void)0)
 #define diagnosticStage(x) ((void)0)
 #define log_warn(x) ((void)0)
 struct Kinematics {
@@ -42,7 +43,11 @@ Kinematics* getKinematics() { return &kin; }
 struct Axis {
     double position = 0, target = -999;
     int decompress = 0, complyCalls = 0, pid = 0, stops = 0, resets = 0;
-    double drive = 0;
+    double drive = 0, speed = 0;
+    bool fresh = true;
+    bool encoderFeedbackFresh(uint32_t) const { return fresh; }
+    double getBeltSpeed() const { return speed; }
+    int getDrivePWM() const { return int(drive); }
     void decompressBelt() { ++decompress; }
     void driveLinear(double pwm) { drive = pwm; }
     void comply() { ++complyCalls; }
@@ -83,6 +88,7 @@ public:
     double movePayoutOffset[ARM_COUNT] = {};
     BeltMotion::MoveAxis moveAxis[ARM_COUNT];
     BeltMotion::Traverse traverse;
+    uint32_t moveArrivalStart = 0;
     unsigned long moveStabilizeTimer = 0;
     int arrivals = 0;
     void diagnosticBeltChange(const char*) { ++arrivals; }
@@ -126,7 +132,7 @@ int main() {
     assert(Maslow.tx > heldX && Maslow.tx < heldX + 0.1);
     Maslow.axis[_TR].position = Maslow.axis[_TR].target;
 
-    // 目标持续推进到精确终点，过程单调，到点立即锁定实测位置并结束。
+    // 目标持续推进到精确终点，过程单调，实际带速稳定后结束。
     double prevTL = Maslow.axis[_TL].getTarget();
     double prevTR = Maslow.axis[_TR].getTarget();
     bool finished = false;
@@ -164,6 +170,41 @@ int main() {
     assert(std::abs(Maslow.axis[_TR].getTarget() - 44.0045) < 1e-3);
     assert(Maslow.stopMotorCalls == 0);
     for (auto& axis : Maslow.axis) assert(axis.decompress == 0 && axis.pid == 0);
+
+    // 155902、163349 日志的右上轴及放带限幅：静止满 150 ms 即可移交。
+    for (int pwm : {-691, -800, 600}) {
+        Maslow = Machine{};
+        Calibration arrival;
+        for (auto& a : Maslow.axis) a.position = 100;
+        clockMs = 9000;
+        assert(!arrival.move_with_slack(0,0,0,0));
+        auto& tr = Maslow.axis[_TR];
+        tr.position = tr.target + (pwm == -691 ? 3.272 : (pwm == -800 ? 4.183 : -4.183));
+        tr.drive = pwm;
+        clockMs += 149;
+        assert(!arrival.move_with_slack(0,0,0,0));
+        tr.drive = pwm;
+        clockMs += 1;
+        assert(arrival.move_with_slack(0,0,0,0) && !arrival.aborted);
+    }
+
+    for (bool fresh : {true, false}) {
+        Maslow = Machine{};
+        Calibration blocked;
+        for (auto& a : Maslow.axis) a.position = 100;
+        clockMs = 10000;
+        assert(!blocked.move_with_slack(0,0,0,0));
+        auto& a = Maslow.axis[_BR];
+        a.fresh = fresh;
+        if (fresh) a.speed = 3;
+        clockMs += 200;
+        assert(!blocked.move_with_slack(0,0,0,0));
+        assert(blocked.aborted == !fresh);
+        if (!fresh) continue;
+        assert(!blocked.moveStabilizeTimer && a.target==100);
+        clockMs += 5000;
+        assert(!blocked.move_with_slack(0,0,0,0) && blocked.aborted);
+    }
 
     // 垂直校准仍使用原来的 750 ms 主动放带、50 ms 停机和理论目标。
     Maslow = Machine{};

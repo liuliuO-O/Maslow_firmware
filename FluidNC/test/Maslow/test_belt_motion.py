@@ -578,7 +578,6 @@ struct Maslow_ {
     bool servoFaultReported=false, safetyOn=true, beltDebug=false;
     struct {int orientation=0;} calibration;
     bool alarm=false;
-    void sampleSpoolGeometry() {}
     void recomputePID();
     void stopMotors();
     const char* armLabel(int){return "BR";}

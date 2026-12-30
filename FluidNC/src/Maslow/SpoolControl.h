@@ -435,44 +435,12 @@ struct Axis {
     }
 };
 
-// 正常时预看 75 mm。故障信号有效时仍用原 150 mm 预看和原倍率曲线。
-// 累积小位移，防止低速下每轮不足 0.05 mm 时永远不更新方向。
-struct Geometry {
-    double lastX = 0, lastY = 0, ratio = 0;
-    bool valid = false;
-    int cap = 100;
-    void sample(double x, double y, const double* ax, const double* ay, bool fault = false) {
-        if (!std::isfinite(x) || !std::isfinite(y)) { valid = false; cap = 40; return; }
-        const double dx = x - lastX, dy = y - lastY;
-        const double distance = std::hypot(dx, dy);
-        if (!valid) { valid = true; lastX = x; lastY = y; return; }
-        if (distance <= .05) return;
-        lastX = x;
-        lastY = y;
-        const double ux = dx / distance, uy = dy / distance;
-        ratio = 0;
-        for (int k = 0; k < (fault ? 3 : 2); ++k) {
-            for (int i = 0; i < 4; ++i) {
-                const double vx = x + ux * (75 * k) - ax[i];
-                const double vy = y + uy * (75 * k) - ay[i];
-                const double len = std::hypot(vx, vy);
-                if (len >= 1) ratio = std::max(ratio, (vx * ux + vy * uy) / len);
-            }
-        }
-        const double threshold = fault ? .72 : .85;
-        const int floorPct = fault ? 40 : 70;
-        const double fraction = std::max(0., std::min(1., (ratio - threshold) / (1. - threshold)));
-        cap = 100 - int(std::round(fraction * (100 - floorPct)));
-    }
-};
-
 struct Coordinator {
     Axis axes[4];
-    Geometry geometry;
     uint32_t lastChange = 0, normalSince = 0, degradedAt = 0;
     uint32_t timeoutAt[4] = {};
     bool timeoutSeen[4] = {};
-    bool geoLimited = false, recovering = false, degraded = false;
+    bool recovering = false, degraded = false;
     int percent = 100, source = -1;
     double worstDebt = 0;
     const char* reason = "normal";
@@ -492,8 +460,7 @@ struct Coordinator {
 
     void resetMotion() {
         for (auto& a : axes) a = {};
-        geometry = {};
-        recovering = geoLimited = false;
+        recovering = false;
         lastChange = normalSince = 0;
         source = -1;
         worstDebt = 0;
@@ -530,30 +497,26 @@ struct Coordinator {
             axes[i].spoolTakeupLimitPwm = yield ? -SPOOL_TAKEUP_YIELD_PWM : 0;
         }
         if (degraded && now - degradedAt >= 5000U) degraded = false;
-        int target = std::min(faultCap, geometry.cap);
-        if (geometry.cap < faultCap) cause = "geo";
+        int target = faultCap;
         if (worstDebt > 10) { target = std::min(target, 45); cause = "debt"; }
         // 保留本机跟随保护，统一取较低上限，不叠乘两个控制器的倍率。
         const int guard = followRisk >= 2 ? 40 : followRisk == 1 ? 70 : 100;
         if (guard < target) { target = guard; cause = "follow"; }
         if (degraded) { target = 40; cause = "timeout"; }
-        // 异常上限立即生效。几何限速按 5% 分档，避免反复重算规划器。
+        // 异常上限立即生效，恢复正常后每 3 s 回调一档 10%，避免反复重算规划器。
         const bool healthy = !degraded && guard == 100 && faultCap == 100 && !pending && worstDebt <= 3;
-        if (!healthy) geoLimited = false;
         if (healthy && target >= 70) target = (target / 5) * 5;
         if (target <= percent || !healthy) {
             recovering = false;
             if (target < percent) {
                 percent = target;
-                geoLimited = healthy;
                 lastChange = now;
                 reason = cause;
             }
             return;
         }
-        // 允许从 70% 恢复到 85% 等中间值，不要求几何上限先回到 100%。
         if (!recovering) { normalSince = now; recovering = true; }
-        if (now - normalSince >= (geoLimited ? 500U : 3000U) && now - lastChange >= 500U) {
+        if (now - normalSince >= 3000U && now - lastChange >= 500U) {
             percent = std::min(target, percent + 10);
             lastChange = now;
             reason = "recover";

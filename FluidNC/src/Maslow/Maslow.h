@@ -181,7 +181,6 @@ public:
     bool beltDebug = false;  // RAM only, enabled at idle
     uint32_t spoolLogTime = 0;
     BeltMotion::Spool::Coordinator spool;
-    void sampleSpoolGeometry();
     BeltMotion::FollowGuard followGuard[ARM_COUNT];
     bool beltHoldRequested = false;
     uint32_t beltHoldTime = 0;

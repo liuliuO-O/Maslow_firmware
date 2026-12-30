@@ -355,41 +355,33 @@ int main() {
 }
 """)
 
-    def test_horizontal_cap_recovery(self):
+    def test_horizontal_limits_recovery(self):
         run_cpp(r"""
 #include "SpoolControl.h"
 using namespace BeltMotion::Spool;
 int main() {
-    const double x[]={-500,500,-500,500}, y[]={500,500,-500,-500};
     Coordinator c;
-    c.geometry.sample(0,0,x,y);
-    c.geometry.sample(1,1,x,y);
-    assert(c.geometry.cap==70);
-    c.geometry.sample(2,2,x,y,true);
-    assert(c.geometry.cap==40);
+    // 没有几何限速时，正常状态保持 100%。
     c.update(100);
-    assert(c.percent==40);
-    c.geometry.cap=85;
-    c.update(110);
-    c.update(609);
-    assert(c.percent==40);
-    c.update(610);
-    assert(c.percent==50);
-    for(unsigned ms=1110;ms<=2610;ms+=500)c.update(ms);
-    assert(c.percent==85);
-    c.update(2620,2);
-    assert(c.percent==40);
-    c.update(2630);
-    c.update(5629);
-    assert(c.percent==40);
-    c.update(5630);
-    assert(c.percent==50);
-    c.axes[0].spoolPayoutDebt=12;
-    c.update(5640);
-    assert(c.percent<=45);
-    c.timeout(1,5650);
-    c.update(5650);
-    assert(c.percent==40);
+    assert(c.percent == 100);
+    // 跟随风险立即把倍率压到 40%，恢复后每 3 s 回升一档 10%。
+    c.update(110, 2);
+    assert(c.percent == 40);
+    c.update(120);
+    assert(c.percent == 40);
+    c.update(3110);
+    assert(c.percent == 40);
+    c.update(3120);
+    assert(c.percent == 50);
+    for (unsigned ms = 3620; ms <= 5620; ms += 500) c.update(ms);
+    assert(c.percent == 100);
+    // 欠账与超时仍会限制速度。
+    c.axes[0].spoolPayoutDebt = 12;
+    c.update(5621);
+    assert(c.percent == 45);
+    c.timeout(1, 5622);
+    c.update(5622);
+    assert(c.percent == 40);
 }
 """)
 

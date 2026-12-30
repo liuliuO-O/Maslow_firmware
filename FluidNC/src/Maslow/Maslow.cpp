@@ -92,7 +92,7 @@ static constexpr int   MASLOW_POSITION_ERROR_MAX_HITS = 10;
 
 // Initialization function
 void Maslow_::begin(void (*sys_rt)()) {
-    log_info("SPOOLCFG spider_ignore40 debug_default=0 gpio40=ignored geo_min=70 far_extra_max=60 move_preload="
+    log_info("SPOOLCFG spider_nogeo debug_default=0 gpio40=ignored move_preload="
              << BeltMotion::calibMovePreloadBase
              << " motion_preload=" << BeltMotion::Spool::MOTION_PRELOAD_PWM
              << " idle_preload=" << BeltMotion::idlePreloadPWM << " hold_preload="
@@ -883,7 +883,6 @@ void Maslow_::recomputePID() {
             return;
         }
     }
-    if (horizontal) sampleSpoolGeometry();
     for (int i = _TL; i < ARM_COUNT; ++i) {
         auto& motor = axis[i];
         if (tracking) {
@@ -950,13 +949,12 @@ void Maslow_::recomputePID() {
         plan_set_belt_limit(spool.percent);
         if (prior != spool.percent) {
             log_info("SPOOL_LIMIT ms=" << now << " pct=" << spool.percent << " reason=" << spool.reason
-                     << " geo=" << spool.geometry.cap << " debt=" << spool.worstDebt
+                     << " debt=" << spool.worstDebt
                      << " risk=" << risk << " fault=" << servoFaultReported);
         }
     } else if (!tracking && spool.axes[0].initialized) {
         // 暂停后清除探测与让力，保留限速直至正常恢复，禁止在 Hold 中重规划。
         for (auto& a : spool.axes) a = {};
-        spool.geometry = {};
         spool.recovering = false;
     }
     if (tracking && now - spoolLogTime >= (beltDebug ? 1000U : 500U)) {
@@ -998,26 +996,6 @@ void Maslow_::recomputePID() {
 
     digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
 
-}
-
-// 本分支 targetX/Y 在文件运行时可能仍是旧中心。按规划带长还原目标点，
-// 不把松带时的编码器位置当作实时笔尖位置。
-void Maslow_::sampleSpoolGeometry() {
-    auto* k = Kinematics::getMaslowKinematics();
-    if (!k) return;
-    const float z = (k->usesFixedZ() ? 0.f : float(targetZ)) + k->getSpoilboardThickness() + k->getWorkThickness();
-    const float tl = k->measurementToXYPlane(axis[_TL].getTarget(), z + k->getTlZ());
-    const float tr = k->measurementToXYPlane(axis[_TR].getTarget(), z + k->getTrZ());
-    float x, y;
-    if (!k->computeXYfromBeltLengths(tl, tr, x, y)) {
-        spool.geometry.valid = false;
-        spool.geometry.cap = 40;
-        return;
-    }
-    const double ax[] = {k->getTlX(), k->getTrX(), k->getBlX(), k->getBrX()};
-    const double ay[] = {k->getTlY(), k->getTrY(), k->getBlY(), k->getBrY()};
-    // GPIO40 报警不再切换保守几何档位，始终按正常 75 mm / 70% 下限计算。
-    spool.geometry.sample(x + k->getCenterX(), y + k->getCenterY(), ax, ay, false);
 }
 
 // 不在急停路径中打印环形缓冲。停机或完成减速后分批回放。

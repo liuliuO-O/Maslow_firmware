@@ -52,8 +52,6 @@ public:
     bool     comply();
     bool     retract();
     bool     extend(double targetLength);
-    // 仅用于水平校准斜坡。每 25 ms 减 12，抵消同期约 4～8 的增加。
-    void easeCalibrationPull() { retract_speed = retract_speed > 12 ? retract_speed - 12 : 0; }
     bool     pull_tight(int currentThreshold, bool retainLoad = false);
     bool     magnetReady();
     bool     motor_test();

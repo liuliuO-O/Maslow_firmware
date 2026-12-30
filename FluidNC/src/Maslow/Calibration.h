@@ -110,9 +110,8 @@ private:
     int diagnosticWaypoint = -1;
     int diagnosticRun = -1;
     int diagnosticCurrentThreshold = 0;
-    unsigned diagnosticTightMask = 0;
+    unsigned horizontalTightMask = 0;
     uint32_t diagnosticEncoderBaseline[ARM_COUNT] = {};
-    bool horizontalTight[ARM_COUNT] = { false, false, false, false };
     bool horizontalInitialTensionComplete = false;
     bool horizontalMeasurementFault = false;
     unsigned long horizontalHoldConflictStart = 0;
@@ -123,9 +122,6 @@ private:
         bool started = false, active = false, windowValid = false;
         uint32_t pointStart = 0, phaseStart = 0, lastObservation = 0;
         double arrival[ARM_COUNT] = {};
-        uint32_t balanceTime = 0;
-        bool balancing = false;
-        double lastPayout = 0;
         MaslowCalibrationSamplingHold::Controller hold[ARM_COUNT];
         uint32_t start = 0, window = 0, lastLog = 0;
         double minimum[ARM_COUNT] = {}, maximum[ARM_COUNT] = {};
@@ -160,6 +156,7 @@ private:
     double movePayoutOffset[ARM_COUNT] = {};
     BeltMotion::MoveAxis moveAxis[ARM_COUNT];
     BeltMotion::Traverse traverse;
+    uint32_t moveArrivalStart = 0;
     unsigned long moveStabilizeTimer = 0;
 
     //Variables used by calibration
