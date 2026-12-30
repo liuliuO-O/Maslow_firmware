@@ -92,10 +92,12 @@ static constexpr int   MASLOW_POSITION_ERROR_MAX_HITS = 10;
 
 // Initialization function
 void Maslow_::begin(void (*sys_rt)()) {
-    log_info("SPOOLCFG spider_nogeo debug_default=0 gpio40=ignored move_preload="
+    log_info("SPOOLCFG spider_no_motion_preload debug_default=0 gpio40=ignored move_preload="
              << BeltMotion::calibMovePreloadBase
-             << " motion_preload=" << BeltMotion::Spool::MOTION_PRELOAD_PWM
-             << " idle_preload=" << BeltMotion::idlePreloadPWM << " hold_preload="
+             << " motion_soft_mm=" << BeltMotion::Spool::MOTION_SOFT_RANGE_MM
+             << " motion_preload=0 far_extra_max=0 pause_preload=" << BeltMotion::Spool::PAUSE_PRELOAD_PWM
+             << " idle_preload=0 idle_p=" << IdleHold::gain << " idle_deadband_mm=" << IdleHold::deadbandMm
+             << " idle_max_pwm=" << IdleHold::maxPWM << " hold_preload="
              << MaslowCalibrationSamplingHold::preloadPWM << " trim_max=" << BeltMotion::preloadMaxPWM
              << " err_limit_mm=" << MASLOW_POSITION_ERROR_LIMIT_MM
              << " hits=" << MASLOW_POSITION_ERROR_MAX_HITS
@@ -482,7 +484,7 @@ void Maslow_::update() {
             calibration.clearMotorOverrides();
             if (calibration.currentState == READY_TO_CUT && sys.state() == State::Idle &&
                 !error && !watchdogFired) {
-                // Ready To Cut 空闲持续柔性保力，避免停后松带；反馈异常时立即停止全部输出。
+                // 空闲时按各轴实测带长弱保持，反馈异常时停止全部输出。
                 const uint32_t now = millis();
                 bool held = true;
                 for (int arm = _TL; arm < ARM_COUNT; ++arm) {
@@ -494,7 +496,12 @@ void Maslow_::update() {
                 for (int arm = _TL; arm < ARM_COUNT; ++arm) {
                     held &= axis[arm].holdIdleReference(now);
                 }
-                if (!held) Maslow.stopMotors();
+                if (held) {
+                    recordIdleHold(now, prevState);
+                } else {
+                    idleLogging = false;
+                    Maslow.stopMotors();
+                }
             } else {
                 Maslow.stopMotors();
             }
@@ -667,6 +674,36 @@ double Maslow_::getTargetY() {
 //Get's the most recently set target position in Z
 double Maslow_::getTargetZ() {
     return targetZ;
+}
+
+void Maslow_::recordIdleHold(uint32_t now, State previous) {
+    if (previous != State::Idle) {
+        idleLogging = previous == State::Jog || previous == State::Cycle || previous == State::Hold;
+        if (!idleLogging) return;
+        idleStart = idleLastLog = now;
+        idleJogId = previous == State::Jog ? jogCommandId : 0;
+        for (int i = _TL; i < ARM_COUNT; ++i) {
+            idleWindows[i].lastSign = 0;
+            idleWindows[i].begin(axis[i].getPosition());
+        }
+    }
+    if (!idleLogging) return;
+    for (int i = _TL; i < ARM_COUNT; ++i)
+        idleWindows[i].observe(axis[i].getPosition(), axis[i].getDrivePWM());
+
+    const uint32_t elapsed = now - idleStart;
+    if (elapsed < 5000U && now - idleLastLog < 1000U) return;
+    idleLastLog = now;
+    if (elapsed >= 5000U) idleLogging = false;
+    for (int i = _TL; i < ARM_COUNT; ++i) {
+        auto& w = idleWindows[i];
+        const double pos = axis[i].getPosition();
+        log_info("IDLEHOLD ms=" << elapsed << " jog=" << idleJogId << " axis=" << armLabel(i)
+                 << " pos=" << pos << " delta_mm=" << pos - axis[i].getTarget()
+                 << " span_mm=" << w.high - w.low << " pwm=" << axis[i].getDrivePWM()
+                 << " peak_pwm=" << w.peak << " flips=" << w.flips);
+        w.begin(pos);
+    }
 }
 
 void Maslow_::recordJogCommand(const float* start, const float* target, float feed) {
@@ -898,11 +935,7 @@ void Maslow_::recomputePID() {
             if (horizontal) {
                 auto& a = spool.axes[i];
                 const auto oldState = a.spoolState;
-                const bool trimAllowed = !loaded && !risk && !beltHoldRequested &&
-                                         !spool.degraded && spool.worstDebt < 2;
-                // GPIO40 只保留告警，不再参与控制（用户确认忽略该故障线报警）。
-                const double drive = a.command(now, motor.getPosition(), motor.getTarget(), adc, raw,
-                                               motor.getPosition() - shortest, trimAllowed, false);
+                const double drive = a.command(now, motor.getPosition(), motor.getTarget(), adc, raw);
                 if (a.spoolState != oldState) {
                     log_info("SPOOL_STATE ms=" << now << " axis=" << armLabel(i) << " state=" << a.name()
                              << " gap=" << -gap << " eff=" << a.spoolPayoutEff << " debt=" << a.spoolPayoutDebt);
@@ -914,9 +947,10 @@ void Maslow_::recomputePID() {
                     }
                     log_warn("SPOOL_TIMEOUT axis=" << armLabel(i) << " limit=40");
                 }
-                // 保留 zzk 的整数截断与线性输出，不再串联第五阶段补偿。
-                motor.driveLinear(a.pacedDrive(now, motor.getDrivePWM(), drive, gap));
-                track.trim = BeltMotion::Spool::MOTION_PRELOAD_PWM + a.extraTrim;
+                // 只减弱接近目标时的输出，状态判断仍使用原始位置环指令。
+                const float scale = std::min(1.0f, std::abs(gap) / BeltMotion::Spool::MOTION_SOFT_RANGE_MM);
+                motor.driveLinear(a.pacedDrive(now, motor.getDrivePWM(), drive * scale, gap));
+                track.trim = 0;
                 track.efficiency = a.spoolEffValid ? a.spoolPayoutEff : -1;
                 track.debt = a.spoolPayoutDebt;
                 track.slow = a.spoolState == BeltMotion::Spool::Axis::SpoolState::PayOutSlow;
@@ -929,13 +963,13 @@ void Maslow_::recomputePID() {
         } else {
             if (beltHoldRequested && sys.state() == State::Hold && sys.suspend().bit.holdComplete) {
                 // 已停稳后避免用满输出追赶；保留原规划目标，并保留固定收带偏置维持四轴张力。
-                const double effort = motor.positionCommand() - BeltMotion::Spool::MOTION_PRELOAD_PWM;
+                const double effort = motor.positionCommand() - BeltMotion::Spool::PAUSE_PRELOAD_PWM;
                 motor.driveLinear(std::isfinite(effort) ? std::max(-500., std::min(500., effort)) : 0);
             } else {
                 if (calibration.orientation == HORIZONTAL) {
                     // zzk 在减速中保留固定预紧和放带上限，避免切入 75 PWM 起步映射。
                     const double raw = motor.positionCommand();
-                    const double drive = raw - BeltMotion::Spool::MOTION_PRELOAD_PWM;
+                    const double drive = raw - BeltMotion::Spool::PAUSE_PRELOAD_PWM;
                     motor.driveLinear(std::isfinite(drive) ? std::min(drive, BeltMotion::Spool::SPOOL_PAYOUT_CAP_MIN) : 0);
                 } else {
                     motor.recomputePID();

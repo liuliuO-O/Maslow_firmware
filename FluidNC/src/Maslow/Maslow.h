@@ -177,6 +177,10 @@ public:
 
     MotorUnit axis[ARM_COUNT];
     MotionDiagnostics motionDiagnostics;
+    void recordIdleHold(uint32_t now, State previous);
+    IdleHold::Window idleWindows[ARM_COUNT];
+    uint32_t idleStart = 0, idleLastLog = 0, idleJogId = 0;
+    bool idleLogging = false;
     BeltMotion::Tracker beltTrack[ARM_COUNT];
     bool beltDebug = false;  // RAM only, enabled at idle
     uint32_t spoolLogTime = 0;

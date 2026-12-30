@@ -11,7 +11,7 @@
 #include "MiniPID.h"  //https://github.com/tekdemo/MiniPID
 #include "DCMotor.h"
 #include "memory"
-#include "CalibrationSamplingHold.h"
+#include "IdleHold.h"
 #include "BeltMotionControl.h"
 
 class MotorUnit {
@@ -46,7 +46,7 @@ public:
     double   positionCommand() { return positionPID.getOutput(getPosition(), setpoint); }
     void     driveLinear(double pwm);  // 只用于运动跟踪和锁定采样，不改变回收、放带和普通 PID。
     void     resetIdleHold();
-    bool     holdIdleReference(uint32_t now);  // Ready To Cut 空闲时持续柔性保力。
+    bool     holdIdleReference(uint32_t now);  // Ready To Cut 空闲时仅纠正死区外的偏移。
     void     decompressBelt();
     void     driveOut(int speed);  // Drive motor outward at specified PWM speed (0-1023)
     bool     comply();
@@ -118,9 +118,8 @@ private:
     uint16_t calibrationRampRemainderTicks = 0;
     float    retract_baseline         = 700;
 
-    // Ready To Cut 空闲保持：以进入空闲瞬间的实测带长为参考，附加小幅收带偏置。
-    MaslowCalibrationSamplingHold::Controller idleHoldController{ BeltMotion::idlePreloadPWM };
-    bool idleHoldActive = false;
+    // Ready To Cut 空闲保持：以进入空闲瞬间的实测带长为参考，死区内不施加预紧。
+    IdleHold::Controller idleHoldController;
 
     //comply variables
     unsigned long lastCallToComply  = millis();

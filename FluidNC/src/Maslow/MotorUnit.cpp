@@ -285,31 +285,25 @@ double MotorUnit::recomputePID() {
 }
 
 void MotorUnit::resetIdleHold() {
-    idleHoldActive = false;
     idleHoldController.reset();
 }
 
-// Ready To Cut 空闲/暂停时维持适度带张力。进入时以当前实测带长作参考，使用阻尼
-// 位置环并叠加固定收带偏置，避免零误差零输出导致皮带完全松弛和停机后轻微拖移。
+// 每次进入空闲只捕获一次实测带长，目标不随偏移移动。
 bool MotorUnit::holdIdleReference(uint32_t now) {
-    if (!encoderFeedbackFresh(now) || !std::isfinite(getPosition())) {
+    const double position = getPosition();
+    if (!encoderFeedbackFresh(now) || !std::isfinite(position)) {
         stop();
         return false;
     }
-    if (!idleHoldActive) {
-        setpoint = getPosition();
+    if (!idleHoldController.active) {
+        setpoint = position;
         positionPID.reset();
-        idleHoldController.reset();
-        idleHoldActive = true;
     }
-    const double limit = BeltMotion::preloadMaxPWM;
-    const double previous = std::max(-limit, std::min(limit, _commandPWM));
-    if (!idleHoldController.update(now, getPosition(), setpoint, previous)) {
+    if (!idleHoldController.update(now, setpoint - position)) {
         stop();
         return false;
     }
-    const double drive = std::max(-limit, std::min(limit, idleHoldController.output()));
-    driveLinear(drive);
+    driveLinear(idleHoldController.drive);
     return true;
 }
 

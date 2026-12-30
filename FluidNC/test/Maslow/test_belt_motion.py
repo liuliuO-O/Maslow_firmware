@@ -467,7 +467,7 @@ int main() {
 """)
 
 
-    def test_ready_idle_hold_keeps_tension_and_stops_on_stale_feedback(self):
+    def test_ready_idle_hold_deadband_slew_and_feedback(self):
         methods = host.production_methods('MotorUnit.cpp', (
             'void MotorUnit::resetIdleHold(', 'bool MotorUnit::holdIdleReference(',
         ))
@@ -476,17 +476,16 @@ int main() {
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include "CalibrationSamplingHold.h"
-#include "BeltMotionControl.h"
+#include "IdleHold.h"
 uint32_t nowMs = 0;
 uint32_t millis() { return nowMs; }
 struct FakePID { void reset() {} } positionPID;
 class MotorUnit {
 public:
-    bool fresh = true, idleHoldActive = false;
+    bool fresh = true;
     double pos = 500, setpoint = 0, _commandPWM = 0, lastDrive = 0;
     int stopCalls = 0;
-    MaslowCalibrationSamplingHold::Controller idleHoldController{ BeltMotion::idlePreloadPWM };
+    IdleHold::Controller idleHoldController;
     bool encoderFeedbackFresh(uint32_t) { return fresh; }
     double getPosition() { return pos; }
     void driveLinear(double pwm) { lastDrive = pwm; _commandPWM = std::lround(pwm); }
@@ -498,24 +497,86 @@ METHODS
 int main() {
     MotorUnit m;
     uint32_t t = 1000;
-    assert(m.holdIdleReference(t));  // 首帧捕获实测位置，输出从零平滑建立。
-    assert(m.setpoint == 500 && m.idleHoldActive && m.lastDrive == 0);
-    for (int i = 1; i <= 30; ++i) {
-        t = 1000 + i * 10;
-        assert(m.holdIdleReference(t));
+    m._commandPWM = -908;
+    assert(m.holdIdleReference(t));
+    assert(m.setpoint == 500 && m.idleHoldController.active && m.lastDrive == 0);
+    for (double offset : {0.0, .1, -.1, .2, -.2}) {
+        m.pos = 500 + offset;
+        assert(m.holdIdleReference(t+=10) && std::lround(m.lastDrive)==0);
     }
-    assert(std::abs(m.lastDrive + BeltMotion::idlePreloadPWM) < 1.5);
-    assert(m.lastDrive >= -BeltMotion::preloadMaxPWM && m.lastDrive <= BeltMotion::preloadMaxPWM);
-    // 明显偏移时输出受限幅；位置在右侧时向收带方向增大但不超过 200 PWM。
-    m.pos = 510;
-    for (int i = 31; i <= 45; ++i) {
-        t = 1000 + i * 10;
-        assert(m.holdIdleReference(t));
-    }
-    assert(m.lastDrive < -150 && m.lastDrive >= -BeltMotion::preloadMaxPWM);
+    m.pos = 500.5;
+    assert(m.holdIdleReference(t+=10) && m.lastDrive==-25);
+    assert(m.holdIdleReference(t+=10) && std::lround(m.lastDrive)==-30);
+    m.pos = 498;
+    assert(m.holdIdleReference(t+=10) && m.lastDrive==0);
+    assert(m.holdIdleReference(t+=10) && m.lastDrive==25);
+    assert(m.holdIdleReference(t+=40) && m.lastDrive==100);
+    m.pos = 500;
+    assert(m.holdIdleReference(t+=10) && m.lastDrive==0);
+    m.pos = 502;
+    assert(m.holdIdleReference(t+=50) && m.lastDrive==-100);
     m.fresh = false;
     assert(!m.holdIdleReference(t + 10));
-    assert(m.stopCalls == 1 && !m.idleHoldActive && m.lastDrive == 0);
+    assert(m.stopCalls == 1 && !m.idleHoldController.active && m.lastDrive == 0);
+    m.fresh = true;
+    assert(m.holdIdleReference(UINT32_MAX-4) && m.setpoint==502 && m.lastDrive==0);
+    m.pos = 503;
+    assert(m.holdIdleReference(5) && m.lastDrive==-25);
+    assert(!m.holdIdleReference(106) && m.lastDrive==0);
+    m.pos = NAN;
+    assert(!m.holdIdleReference(107) && !m.idleHoldController.active);
+}
+""".replace('METHODS', methods))
+
+    def test_idle_diagnostics_capture_oscillation(self):
+        methods = host.production_methods('Maslow.cpp', ('void Maslow_::recordIdleHold(',))
+        self.compile_and_run(r"""
+#include "IdleHold.h"
+#include <cassert>
+#include <sstream>
+#include <string>
+std::ostringstream logs;
+#define log_info(x) (logs << x << "\n")
+enum class State { Idle, Jog, Cycle, Hold, Homing };
+enum { _TL, _TR, _BL, _BR, ARM_COUNT };
+struct Maslow_ {
+    struct Axis {
+        double pos=500;
+        int pwm=0;
+        double getPosition(){return pos;}
+        double getTarget(){return 500;}
+        int getDrivePWM(){return pwm;}
+    } axis[ARM_COUNT];
+    uint32_t jogCommandId=7, idleStart=0, idleLastLog=0, idleJogId=0;
+    bool idleLogging=false;
+    IdleHold::Window idleWindows[ARM_COUNT];
+    int armLabel(int arm){return arm;}
+    void recordIdleHold(uint32_t, State);
+};
+METHODS
+int main(){
+    Maslow_ m;
+    auto& a=m.axis[_BR];
+    const uint32_t t=UINT32_MAX-300;
+    m.recordIdleHold(t,State::Jog);
+    a.pos=500.5; a.pwm=-30; m.recordIdleHold(t+100,State::Idle);
+    a.pos=500; a.pwm=0; m.recordIdleHold(t+200,State::Idle);
+    a.pos=499.5; a.pwm=30; m.recordIdleHold(t+300,State::Idle);
+    a.pos=500; a.pwm=0; m.recordIdleHold(t+999,State::Idle);
+    assert(logs.str().empty());
+    m.recordIdleHold(t+1000,State::Idle);
+    assert(logs.str().find("IDLEHOLD ms=1000 jog=7 axis=3 pos=500 delta_mm=0 span_mm=1 pwm=0 peak_pwm=30 flips=1")!=std::string::npos);
+    a.pwm=-10; m.recordIdleHold(t+2000,State::Idle);
+    assert(logs.str().find("span_mm=0 pwm=-10 peak_pwm=10 flips=1")!=std::string::npos);
+    for(unsigned i=3;i<=5;++i) m.recordIdleHold(t+1000*i,State::Idle);
+    assert(!m.idleLogging);
+    const auto done=logs.str();
+    m.recordIdleHold(t+6000,State::Idle);
+    assert(done==logs.str());
+    m.recordIdleHold(t+6100,State::Cycle);
+    assert(m.idleLogging && m.idleJogId==0 && m.idleWindows[_BR].flips==0);
+    m.recordIdleHold(t+6200,State::Homing);
+    assert(!m.idleLogging);
 }
 """.replace('METHODS', methods))
 
@@ -592,16 +653,54 @@ int main(){
         probe.axis[_BR].target = probe.axis[_BR].pos = 790+i*.1;
         probe.recomputePID();
     }
-    // 长带低载有额外预紧，短带保持基础偏置，故障时撤销额外补偿。
-    assert(probe.axis[_TL].motor.pwm == -200);
-    assert(probe.axis[_BR].motor.pwm < -200 && probe.axis[_BR].motor.pwm >= -260);
-    assert(probe.beltTrack[_BR].trim > 200);
-    // GPIO40 告警不再关闭额外预紧或几何降档，只保留其原始电平记录。
-    probe.servoFaultReported=true;
-    nowMs+=10;
-    probe.recomputePID();
-    assert(probe.axis[_BR].motor.pwm < -200 && probe.axis[_BR].motor.pwm >= -260);
-    probe.servoFaultReported=false;
+    // 远近带零误差时均无偏置；暂停保留原有 200 PWM，恢复运动时撤销。
+    for (auto mode : {State::Jog, State::Cycle, State::Hold, State::Cycle}) {
+        sys.mode=mode;
+        nowMs+=10;
+        probe.recomputePID();
+        for(int i=0;i<4;++i) {
+            assert(probe.axis[i].motor.pwm == (mode==State::Hold ? -200 : 0));
+            assert(probe.beltTrack[i].trim==0);
+        }
+    }
+    // 过渡区两侧均按 |误差|/0.3 缩放，保留整数截断；边界及以外不减弱。
+    for (auto mode : {State::Cycle, State::Jog}) {
+        sys.mode=mode;
+        for (int sign : {1,-1}) {
+            Maslow_ soft;
+            auto& motor=soft.axis[_TL];
+            motor.pos=0;
+            const double gaps[]={0, .05, .1, .15, .2, .299, .3, .305, .5};
+            const int expected[]={0, 1, 6, 15, 26, 59, 60, 61, 100};
+            for (unsigned i=0; i<sizeof(gaps)/sizeof(gaps[0]); ++i) {
+                motor.target=sign*gaps[i];
+                nowMs+=10;
+                soft.recomputePID();
+                assert(motor.motor.pwm==sign*expected[i]);
+            }
+            motor.target=-sign*.15;
+            nowMs+=10;
+            soft.recomputePID();
+            assert(motor.motor.pwm==0);
+            nowMs+=10;
+            soft.recomputePID();
+            assert(motor.motor.pwm==-sign*15);
+        }
+    }
+    // 正负半毫米误差经 P=200 得到正负 100，换向第一帧回零。
+    for (auto mode : {State::Cycle, State::Jog}) {
+        sys.mode=mode;
+        for (int sign : {1,-1}) {
+            probe.axis[_BR].target=probe.axis[_BR].pos+sign*.5;
+            for (int j=0;j<4;++j) {
+                nowMs+=10;
+                probe.recomputePID();
+                if (!j && sign<0) assert(probe.axis[_BR].motor.pwm==0);
+            }
+            assert(probe.axis[_BR].motor.pwm==sign*100);
+        }
+    }
+    probe.axis[_BR].target=probe.axis[_BR].pos;
     probe.calibration.orientation=1;
     nowMs+=10;
     probe.recomputePID();
@@ -610,7 +709,7 @@ int main(){
     probe.axis[_TR].pos+=5;
     nowMs+=10;
     probe.recomputePID();
-    assert(probe.beltTrack[_BR].trim==200);
+    assert(probe.beltTrack[_BR].trim==0);
     // 恢复水平控制的第一帧只允许按实际时差增力，后续仍可持续收带。
     assert(probe.axis[_TR].motor.pwm < 0 && probe.axis[_TR].motor.pwm >= -180);
     for (int i=0; i<3; ++i) { nowMs+=10; probe.recomputePID(); }

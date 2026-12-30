@@ -16,12 +16,11 @@ constexpr float reduction = Spider::drumRatio;
 constexpr float ratedRPM = Spider::ratedRPM;
 constexpr float pi = Spider::pi;
 // 持续收带预紧：不用弹簧，由四轴共同维持适度张力，避免远端或近端掉进零张力死区。
-// 校准转点、锁定保持和空闲保持使用较低的偏置，避免拖动万向球底盘。
+// 校准转点和锁定保持使用较低的偏置，避免拖动万向球底盘。
 constexpr float motionPreloadBase = 120.0f;       // Jog/Cycle 基础收带偏置 PWM
 constexpr float motionPreloadFar = 40.0f;         // 相对最短带继续加力的上限
 constexpr float calibMovePreloadBase = 90.0f;     // 水平校准转点基础收带偏置 PWM
 constexpr float calibMovePreloadFar = 30.0f;
-constexpr float idlePreloadPWM = 60.0f;           // Ready To Cut 空闲保持偏置 PWM
 constexpr float preloadMaxPWM = 200.0f;
 // 水平运动跟随误差检查上限：与 zzk 的 50 mm 保护一致，低于该值不做分级降速或暂停。
 constexpr float motionErrorLimit = 50.0f;

@@ -7,7 +7,8 @@
 
 namespace BeltMotion {
 namespace Spool {
-static constexpr double   MOTION_PRELOAD_PWM       = 200.0;   // 运动全周期持续收带偏置（负号=收带）
+static constexpr float    MOTION_SOFT_RANGE_MM     = 0.3f;    // 水平 Jog/Cycle 的小误差输出过渡范围
+static constexpr double   PAUSE_PRELOAD_PWM        = 200.0;   // 仅用于暂停保持，水平 Jog/Cycle 不加偏置
 static constexpr double   SPOOL_PAYOUT_CAP_MIN     = 200.0;   // 放带效率不足时的保守上限：抑制空转堆松弛
 static constexpr double   SPOOL_PAYOUT_CAP_MAX     = 600.0;   // 放带效率良好时的上限：保证高速大跨度放带能力
 static constexpr double   SPOOL_PAYOUT_EFF_LOW     = 0.80;    // 放带效率低于该值压回保守上限
@@ -74,7 +75,6 @@ struct Axis {
     bool       spoolProbeActive = false;
     bool initialized = false;
     double demand = 0;  // 最近完整评估窗的目标增量，不用窗内残差判断收放角色
-    double extraTrim = 0;
     uint32_t loadedSince = 0, lastLoadSample = 0;
     bool overloaded = false;
     double loadBaseline = 0;
@@ -100,21 +100,6 @@ struct Axis {
         return held >= 320U ? 2 : 0;
     }
 
-    void updateTrim(uint32_t now, double distanceOverShortest, double gap, double adc, bool enabled) {
-        // 目标落后、负载上升或协调让步时不能追加收带力。仅在有持续运动需求时补偿。
-        if (!enabled || spoolState != SpoolState::Normal || spoolTakeupLimitPwm < 0 ||
-            spoolPayoutDebt >= 2 || gap >= 1.5 || adc >= SPOOL_ADC_SLACK ||
-            (demand > 0 && spoolEffValid && spoolPayoutEff < SPOOL_SLOW_EFF)) {
-            extraTrim = 0;
-            return;
-        }
-        const double far = std::max(0., std::min(60., (distanceOverShortest - 100.) * .2));
-        const double light = std::max(0., std::min(1., (SPOOL_ADC_SLACK - adc) / 120.));
-        const double margin = std::min(1., (1.5 - gap) / .5);
-        const double goal = std::fabs(demand) > SPOOL_ROLE_DTGT_MM ? far * light * margin : 0.;
-        const double step = driveActive ? .15 * std::min<uint32_t>(now - driveTime, 15U) : 0.;
-        extraTrim += std::max(-2 * step, std::min(step, goal - extraTrim));
-    }
     uint32_t driveTime = 0;
     bool driveActive = false;
 
@@ -143,15 +128,10 @@ struct Axis {
         }
     }
 
-    double command(uint32_t now, double pos, double setpoint, double adc, double raw,
-                   double distanceOverShortest = 0, bool enableTrim = false, bool fault = false) {
+    double command(uint32_t now, double pos, double setpoint, double adc, double raw, bool fault = false) {
         spoolRawPWM = raw;
         evaluate(now, pos - setpoint, pos, setpoint, adc);
-        updateTrim(now, distanceOverShortest, setpoint - pos, adc, enableTrim);
-        const double baseDrive = raw - MOTION_PRELOAD_PWM;
-        // 故障线有效时只允许减少多余的正向助推，禁止追加收带力或反转。
-        if (fault) extraTrim = std::min(extraTrim, std::max(0., baseDrive));
-        double drive = baseDrive - extraTrim;
+        double drive = raw;
         double payoutCap = SPOOL_PAYOUT_CAP_MIN;
         if (spoolEffValid && spoolPayoutEff >= SPOOL_PAYOUT_EFF_HIGH) {
             payoutCap = SPOOL_PAYOUT_CAP_MAX;
@@ -205,7 +185,6 @@ struct Axis {
             demand = 0;
             spoolEffValid = false;
             spoolTakeupLimitPwm = 0;
-            extraTrim = 0;
         }
         const uint32_t elapsed       = now - spoolLastEvalMs;
         const bool     targetChanged = std::fabs(partial) > SPOOL_SLOW_DTGT_MM;

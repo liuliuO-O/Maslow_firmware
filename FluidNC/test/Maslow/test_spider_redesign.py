@@ -340,16 +340,13 @@ int main() {
     int pwm=0;
     for(unsigned ms=0;ms<=800;ms+=10){
         double length=700+ms*.003;
-        double drive=far.command(ms,length,length,10,0,400,true);
+        double drive=far.command(ms,length,length,10,0);
         pwm=far.pacedDrive(ms,pwm,drive,0);
+        assert(drive==0 && pwm==0);
     }
-    assert(far.extraTrim==60 && pwm==-260);
-    assert(far.command(801,702.4,703.5,10,220,400,true,true)==0);
-    assert(far.command(802,702.4,702.4,10,0,400,true,true)==-200 && far.extraTrim==0);
-    assert(far.command(810,702.4,704.4,10,400,400,true)>0 && far.extraTrim==0);
-    far.command(820,702.4,702.4,220,0,400,true);
-    assert(far.extraTrim==0);
-    assert(far.command(830,702.4,702.4,20,0,400,false)==-200);
+    assert(far.command(801,702.4,702.9,10,100)==100);
+    assert(far.command(802,702.4,701.9,10,-100)==-100);
+    assert(far.command(810,702.4,702.4,220,0)==0);
     c.resetMotion();
     assert(!c.axes[3].spoolPayoutDebt && !c.axes[0].demand);
 }
