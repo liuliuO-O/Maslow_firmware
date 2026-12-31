@@ -21,6 +21,7 @@ struct PlMotion {
     uint8_t systemMotion : 1;    // Single motion. Circumvents planner state. Used by home/park.
     uint8_t noFeedOverride : 1;  // Motion does not honor feed override.
     uint8_t inverseTime : 1;     // Interprets feed rate value as inverse time when set.
+    uint8_t beltMotion : 1;      // 水平/带运动：受失跟监督降速（plan_set_belt_limit）限制。
 };
 
 // This struct stores a linear movement of a g-code block motion with its critical "nominal" values
@@ -74,6 +75,8 @@ struct plan_line_data_t {
 
 void plan_init();
 
+// 失跟监督限速：把带运动块的有效速度上限设为 programmed_rate * percent/100（不覆盖更低的用户倍率）。
+void plan_set_belt_limit(int percent);
 // Initialize and reset the motion plan subsystem
 void plan_reset();         // Reset all
 void plan_reset_buffer();  // Reset buffer only.

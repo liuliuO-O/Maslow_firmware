@@ -239,6 +239,9 @@ void Maslow_::update() {
     }
 
     static State prevState = sys.state();
+    // 自动暂停（失跟保护）请求状态：只在 Cycle/Hold 保持；手动恢复（Hold->Cycle）后重新武装。
+    if (sys.state() != State::Cycle && sys.state() != State::Hold) beltHoldRequested = false;
+    if (prevState == State::Hold && sys.state() == State::Cycle) beltHoldRequested = false;
 
     // Watchdog fired: rapid double-blink on both RED and WiFi LEDs (distinct from the slow
     // 300 ms error blink).  Triggered when update() is not called for > UPDATE_WATCHDOG_MS.
@@ -412,12 +415,46 @@ void Maslow_::update() {
             //This disables the belt motors until the user has completed calibration or apply tension and they have succeeded
             if (calibration.currentState == READY_TO_CUT) {
                 Maslow.recomputePID();
+                if (error) return;
+                // 自动暂停（粘滑/失跟）：停稳后观察误差。收敛(<5mm)则维持暂停等操作者处理；
+                // 1.2~1.8s 内不收敛才 E-Stop。
+                if (beltHoldRequested && sys.state() == State::Hold && sys.suspend().bit.holdComplete) {
+                    const uint32_t heldAt = millis();
+                    float peak = 0;
+                    bool  healthy = true;
+                    int   worst = _TL;
+                    for (int i = _TL; i < ARM_COUNT; ++i) {
+                        const float gap = std::abs(axis[i].getPositionError());
+                        if (gap > peak) { peak = gap; worst = i; }
+                        healthy &= axis[i].encoderFeedbackFresh(heldAt);
+                    }
+                    const uint32_t deadline = beltRecovery.deadline(heldAt, peak);
+                    if (peak < 5) beltHoldTime = heldAt;
+                    const bool expired = heldAt - beltHoldTime >= deadline;
+                    if (expired || heldAt - holdLogTime >= 250U) {
+                        holdLogTime = heldAt;
+                        log_info("BELT_SETTLE ms=" << heldAt << " axis=" << arm_to_label(worst).c_str()
+                                 << " peak=" << peak << " pwm=" << axis[worst].getMotorPower()
+                                 << " adc=" << axis[worst].getMotorCurrent() << " healthy=" << healthy
+                                 << " timeout=" << deadline);
+                    }
+                    if (expired) {
+                        eStop("Belt following error persists after feed hold");
+                        return;
+                    }
+                }
             }
         }
         //--------Homing routines
         else if (sys.state() == State::Homing) {
             calibration.home();
         } else {  //This is confusing to understand. This is an else if so this is only run if we are not in jog, cycle, or homing
+            if (sys.state() == State::Idle) {
+                // 回到空闲：清除自动暂停/限速状态，下次运行从 100% 重新开始。
+                feedGuard = {};
+                plan_set_belt_limit(100);
+                for (auto& guard : loadGuard) guard = {};
+            }
             // Clear any motor override flags to ensure motors stop
             calibration.clearMotorOverrides();
             Maslow.stopMotors();
@@ -674,10 +711,45 @@ void Maslow_::beltPidChanged(uint32_t oldPreset, float oldP, float oldI, float o
 
 //updates motor powers for all axis, based on targets set by setTargets()
 void Maslow_::recomputePID() {
-    axis[_BL].recomputePID();
-    axis[_BR].recomputePID();
-    axis[_TR].recomputePID();
-    axis[_TL].recomputePID();
+    const uint32_t now = millis();
+    const bool tracking = sys.state() == State::Jog || sys.state() == State::Cycle;
+    int risk = 0, riskArm = 0;
+
+    for (int arm = _TL; arm < ARM_COUNT; ++arm) {
+        const double pwm = axis[arm].recomputePID();
+        if (!tracking) continue;
+        const int level = loadGuard[arm].level(now, axis[arm].getPositionError(), int(pwm));
+        if (level > risk) { risk = level; riskArm = arm; }
+    }
+
+    if (tracking && sys.state() == State::Cycle) {
+        // 严重失跟：请求进给保持（自动暂停），不自动恢复、不跳过原位置保护。
+        if (risk == 3 && !beltHoldRequested) {
+            beltHoldRequested = true;
+            beltRecovery = {};
+            holdLogTime = now - 250U;
+            beltHoldTime = now;
+            protocol_send_event(&feedHoldEvent);
+            log_warn("BELT_HOLD ms=" << now << " axis=" << arm_to_label(riskArm).c_str()
+                     << " err=" << axis[riskArm].getPositionError()
+                     << " f=" << int(sys.f_override()));
+        } else if (beltHoldRequested && now - beltHoldTime >= 500U) {
+            eStop("Belt feed hold not acknowledged");
+            return;
+        }
+    }
+
+    if (tracking && !beltHoldRequested) {
+        const int prior = feedGuard.percent;
+        feedGuard.update(now, risk);
+        plan_set_belt_limit(feedGuard.percent);
+        if (prior != feedGuard.percent) {
+            log_info("BELT_LIMIT ms=" << now << " pct=" << feedGuard.percent << " risk=" << risk);
+        }
+    } else if (!tracking) {
+        for (auto& guard : loadGuard) guard = {};
+        feedGuard.recovering = false;
+    }
 
     digitalWrite(coolingFanPin, HIGH);  //keep the cooling fan on
 }

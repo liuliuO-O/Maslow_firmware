@@ -219,6 +219,12 @@ namespace Kinematics {
         // Feedrate scaling removed: feedrate now stays in XY coordinates
         // The machine will move at the set feedrate in XY coordinates rather than scaling to belt space
 
+        // 打标带运动块：失跟监督（BeltGuard + plan_set_belt_limit）只对这类块限速，
+        // 不碰 Z-only、系统运动（回零/标定）和不受进给倍率控制的块。
+        pl_data->motion.beltMotion = !is_z_only_move &&
+                                    !pl_data->motion.systemMotion && !pl_data->motion.noFeedOverride &&
+                                    Maslow.calibration.currentState == READY_TO_CUT;
+
         return mc_move_motors(motors, pl_data);
     }
 

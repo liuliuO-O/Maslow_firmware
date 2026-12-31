@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include "MaslowEnums.h"
 #include "MotorUnit.h"
+#include "BeltGuard.h"
 #include "Calibration.h"
 #include "../System.h"  // sys.*
 #include "../Planner.h"
@@ -206,6 +207,14 @@ private:
     String encoderStopReason;
     String lastAlarmReason;
     uint32_t lastAlarmReport = 0;
+
+    // 失跟监督（参考 v2）：饱和失跟 -> 40% 降速 -> 自动进给保持，停稳后收敛则等待手动恢复。
+    BeltGuard::LoadGuard    loadGuard[ARM_COUNT];
+    BeltGuard::FeedGuard    feedGuard;
+    BeltGuard::HoldRecovery beltRecovery;
+    bool     beltHoldRequested = false;
+    uint32_t beltHoldTime      = 0;
+    uint32_t holdLogTime       = 0;
 
     //Used to keep track of how often the PID controller is updated
     unsigned long lastCallToPID    = millis();

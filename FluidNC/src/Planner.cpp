@@ -14,6 +14,8 @@
 #include <cstdlib>  // PSoc Required for labs
 #include <cmath>
 
+// 只限制带运动（beltMotion）块的规划速度，恢复倍率时不覆盖操作者设置的更低速度。
+static int beltLimit = 100;
 static plan_block_t* block_buffer = nullptr;  // A ring buffer for motion instructions
 static uint8_t       block_buffer_tail;       // Index of the block to process now
 static uint8_t       block_buffer_head;       // Index of the next block to be pushed
@@ -196,6 +198,7 @@ void plan_reset() {
 }
 
 void plan_reset_buffer() {
+    beltLimit = 100;
     block_buffer_tail    = 0;
     block_buffer_head    = 0;  // Empty = tail
     next_buffer_head     = 1;  // plan_next_block_index(block_buffer_head)
@@ -242,6 +245,15 @@ uint8_t plan_check_full_buffer() {
 
 // Computes and returns block nominal speed based on running condition and override values.
 // NOTE: All system motion commands, such as homing/parking, are not subject to overrides.
+void plan_set_belt_limit(int percent) {
+    if (percent == beltLimit) return;
+    beltLimit = percent;
+    if (plan_get_current_block()) {
+        plan_update_velocity_profile_parameters();
+        plan_cycle_reinitialize();
+    }
+}
+
 float plan_compute_profile_nominal_speed(plan_block_t* block) {
     float nominal_speed = block->programmed_rate;
     if (block->motion.rapidMotion) {
@@ -253,6 +265,9 @@ float plan_compute_profile_nominal_speed(plan_block_t* block) {
         if (nominal_speed > block->rapid_rate) {
             nominal_speed = block->rapid_rate;
         }
+    }
+    if (block->motion.beltMotion && !block->motion.systemMotion && !block->motion.noFeedOverride) {
+        nominal_speed = MIN(nominal_speed, block->programmed_rate * (.01f * beltLimit));
     }
     if (nominal_speed > MINIMUM_FEED_RATE) {
         return nominal_speed;
