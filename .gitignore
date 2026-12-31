@@ -36,3 +36,5 @@ venv/
 # Local configuration backup and compiled terminal utility
 /FluidNC/data/config-bak.yaml
 /fluidterm/fluidterm.exe
+
+/diagnostics/修改记录.md
