@@ -92,21 +92,20 @@ static constexpr int   MASLOW_POSITION_ERROR_MAX_HITS = 10;
 
 // Initialization function
 void Maslow_::begin(void (*sys_rt)()) {
-    log_info("SPOOLCFG spider_no_motion_preload debug_default=0 gpio40=ignored move_preload="
+    log_info("SPOOLCFG spider_independent debug_default=0 gpio40=ignored move_preload="
              << BeltMotion::calibMovePreloadBase
-             << " motion_soft_mm=" << BeltMotion::Spool::MOTION_SOFT_RANGE_MM
-             << " motion_preload=0 far_extra_max=0 pause_preload=" << BeltMotion::Spool::PAUSE_PRELOAD_PWM
+             << " motion_soft_mm=" << WheelMotion::softRangeMm
+             << " motion_preload=0 far_extra_max=0 pause_preload=" << WheelMotion::pausePreload
              << " idle_preload=0 idle_p=" << IdleHold::gain << " idle_deadband_mm=" << IdleHold::deadbandMm
              << " idle_max_pwm=" << IdleHold::maxPWM << " hold_preload="
              << MaslowCalibrationSamplingHold::preloadPWM << " trim_max=" << BeltMotion::preloadMaxPWM
              << " err_limit_mm=" << MASLOW_POSITION_ERROR_LIMIT_MM
              << " hits=" << MASLOW_POSITION_ERROR_MAX_HITS
-             << " spool_window_ms=" << BeltMotion::Spool::SPOOL_EVAL_INTERVAL_MS
              << " gear_out_to_drum=" << Spider::drumRatio << " gearbox=" << Spider::gearboxRatio
              << " core_mm=" << Spider::coreDiameter << " full_mm=" << Spider::fullDiameter
              << " cut_mm=" << BeltMotion::cutLength
              << " knot_mm=" << BeltMotion::knotLength << " net_mm=" << BeltMotion::netLength
-             << " layer_est=" << Spider::layerThickness << " payout_cap=200/600 yield_mm=3");
+             << " layer_est=" << Spider::layerThickness << " motion_pwm_limit=" << WheelMotion::pwmLimit);
     log_info("SPIDER motor=37R-520-2460 V=" << Spider::supplyV << " rpm_rated/free=" << Spider::ratedRPM << "/" << Spider::freeRPM
              << " A_free/rated/stall=" << Spider::noLoadA << "/" << Spider::ratedA << "/" << Spider::stallA
              << " nominal_sense_V_A=" << Spider::senseVoltsPerAmp << " nominal_itrip_A=" << Spider::choppingA);
@@ -472,11 +471,14 @@ void Maslow_::update() {
             calibration.home();
         } else {  //This is confusing to understand. This is an else if so this is only run if we are not in jog, cycle, or homing
             if (sys.state() == State::Idle) {
+                for (auto& output : wheelOutput) output = {};
+                for (auto& guard : loadGuard) guard = {};
+                for (auto& guard : slackGuard) guard.pending = false;
                 for (auto& t : beltTrack) t.reset();
                 for (auto& g : followGuard) g = {};
                 beltHistory.clear();
                 if (!plan_get_current_block()) {
-                    if (spool.axes[0].initialized || spool.percent != 100) spool.resetMotion();
+                    feedGuard = {};
                     plan_set_belt_limit(100);
                 }
             }
@@ -897,12 +899,27 @@ void Maslow_::recomputePID() {
             continue;
         }
         track.observe(now, now - motor.getEncoderFeedbackAge(now), motor.getTarget(), motor.getPosition());
-        if (!horizontal) yieldTakeup |= track.debt > 3.0f;
-        shortest = std::min(shortest, float(motor.getPosition()));
+        if (!horizontal) {
+            yieldTakeup |= track.debt > 3.0f;
+            shortest = std::min(shortest, float(motor.getPosition()));
+        }
         const float excess = motor.getPositionError();
         loaded |= std::abs(excess) >= 4 || motor.getDrivePWM() <= -950;
         int level = followGuard[i].level(now, excess, motor.getDrivePWM());
-        if (horizontal) level = std::max(level, spool.axes[i].loadRisk(now, excess, motor.getDrivePWM()));
+        if (horizontal) {
+            const int pwm = motor.getDrivePWM();
+            level = std::max(level, loadGuard[i].level(now, excess, pwm));
+            const int timeout = slackGuard[i].check(now, excess, pwm, motor.getMotorCurrent());
+            if (timeout == 2) {
+                eStop(String("Repeated belt slack timeout: ") + armLabel(i));
+                return;
+            }
+            if (timeout) {
+                feedGuard.timedOut = true;
+                feedGuard.timeoutAt = now;
+                log_warn("BELT_TIMEOUT axis=" << armLabel(i) << " limit=40");
+            }
+        }
         if (level > risk) { risk = level; riskArm = i; }
     }
     if (horizontal && sys.state() == State::Cycle) {
@@ -933,28 +950,7 @@ void Maslow_::recomputePID() {
                 return;
             }
             if (horizontal) {
-                auto& a = spool.axes[i];
-                const auto oldState = a.spoolState;
-                const double drive = a.command(now, motor.getPosition(), motor.getTarget(), adc, raw);
-                if (a.spoolState != oldState) {
-                    log_info("SPOOL_STATE ms=" << now << " axis=" << armLabel(i) << " state=" << a.name()
-                             << " gap=" << -gap << " eff=" << a.spoolPayoutEff << " debt=" << a.spoolPayoutDebt);
-                }
-                if (a.spoolRecoveryTimedOutFlag) {
-                    if (spool.timeout(i, now)) {
-                        eStop(String("Repeated spool recovery timeout: ") + armLabel(i));
-                        return;
-                    }
-                    log_warn("SPOOL_TIMEOUT axis=" << armLabel(i) << " limit=40");
-                }
-                // 只减弱接近目标时的输出，状态判断仍使用原始位置环指令。
-                const float scale = std::min(1.0f, std::abs(gap) / BeltMotion::Spool::MOTION_SOFT_RANGE_MM);
-                motor.driveLinear(a.pacedDrive(now, motor.getDrivePWM(), drive * scale, gap));
-                track.trim = 0;
-                track.efficiency = a.spoolEffValid ? a.spoolPayoutEff : -1;
-                track.debt = a.spoolPayoutDebt;
-                track.slow = a.spoolState == BeltMotion::Spool::Axis::SpoolState::PayOutSlow;
-                yieldTakeup |= a.spoolTakeupLimitPwm < 0;
+                motor.driveLinear(wheelOutput[i].command(now, motor.getDrivePWM(), raw, gap));
             } else {
                 track.preload(now, shortest, motor.getPosition(), gap, adc, false);
                 motor.driveLinear(track.command(raw, gap, adc, yieldTakeup));
@@ -963,14 +959,14 @@ void Maslow_::recomputePID() {
         } else {
             if (beltHoldRequested && sys.state() == State::Hold && sys.suspend().bit.holdComplete) {
                 // 已停稳后避免用满输出追赶；保留原规划目标，并保留固定收带偏置维持四轴张力。
-                const double effort = motor.positionCommand() - BeltMotion::Spool::PAUSE_PRELOAD_PWM;
+                const double effort = motor.positionCommand() - WheelMotion::pausePreload;
                 motor.driveLinear(std::isfinite(effort) ? std::max(-500., std::min(500., effort)) : 0);
             } else {
                 if (calibration.orientation == HORIZONTAL) {
                     // zzk 在减速中保留固定预紧和放带上限，避免切入 75 PWM 起步映射。
                     const double raw = motor.positionCommand();
-                    const double drive = raw - BeltMotion::Spool::PAUSE_PRELOAD_PWM;
-                    motor.driveLinear(std::isfinite(drive) ? std::min(drive, BeltMotion::Spool::SPOOL_PAYOUT_CAP_MIN) : 0);
+                    const double drive = raw - WheelMotion::pausePreload;
+                    motor.driveLinear(std::isfinite(drive) ? std::min(drive, WheelMotion::pausePayoutLimit) : 0);
                 } else {
                     motor.recomputePID();
                 }
@@ -978,18 +974,19 @@ void Maslow_::recomputePID() {
         }
     }
     if (horizontal && !beltHoldRequested) {
-        const int prior = spool.percent;
-        spool.update(now, risk);
-        plan_set_belt_limit(spool.percent);
-        if (prior != spool.percent) {
-            log_info("SPOOL_LIMIT ms=" << now << " pct=" << spool.percent << " reason=" << spool.reason
-                     << " debt=" << spool.worstDebt
+        const int prior = feedGuard.percent;
+        feedGuard.update(now, risk);
+        plan_set_belt_limit(feedGuard.percent);
+        if (prior != feedGuard.percent) {
+            log_info("BELT_LIMIT ms=" << now << " pct=" << feedGuard.percent
                      << " risk=" << risk << " fault=" << servoFaultReported);
         }
-    } else if (!tracking && spool.axes[0].initialized) {
-        // 暂停后清除探测与让力，保留限速直至正常恢复，禁止在 Hold 中重规划。
-        for (auto& a : spool.axes) a = {};
-        spool.recovering = false;
+    } else if (!tracking) {
+        // 暂停期间不重规划，恢复运动后重新计算增力斜率和持续失跟时间。
+        for (auto& output : wheelOutput) output = {};
+        for (auto& guard : loadGuard) guard = {};
+        for (auto& guard : slackGuard) guard.pending = false;
+        feedGuard.recovering = false;
     }
     if (tracking && now - spoolLogTime >= (beltDebug ? 1000U : 500U)) {
         spoolLogTime = now;
@@ -1022,8 +1019,8 @@ void Maslow_::recomputePID() {
             }
             if (beltDebug) {
                 log_info("BELT_DEBUG ms=" << now << " line=" << line << " f=" << int(sys.f_override())
-                         << " r=" << int(sys.r_override()) << " cap=" << spool.percent << pair);
-            } else log_info("SPOOLDIAG ms=" << now << " yield=" << yieldTakeup << " load=" << loaded << " f=" << int(sys.f_override()) << " cap=" << spool.percent << pair
+                         << " r=" << int(sys.r_override()) << " cap=" << feedGuard.percent << pair);
+            } else log_info("SPOOLDIAG ms=" << now << " yield=" << yieldTakeup << " load=" << loaded << " f=" << int(sys.f_override()) << " cap=" << feedGuard.percent << pair
                             << " risk=" << risk << " fault=" << servoFaultReported);
         }
     }
@@ -1589,7 +1586,10 @@ void Maslow_::stop() {
 
 // Stop all the motors
 void Maslow_::stopMotors() {
-    spool.resetMotion();
+    feedGuard = {};
+    for (auto& output : wheelOutput) output = {};
+    for (auto& guard : loadGuard) guard = {};
+    for (auto& guard : slackGuard) guard.pending = false;
     for (auto& t : beltTrack) t.reset();
     for (auto& g : followGuard) g = {};
     axis[_BL].stop();

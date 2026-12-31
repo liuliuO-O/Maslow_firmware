@@ -2410,7 +2410,7 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
 
     const uint32_t now = millis();
     if (horizontal) {
-        // 按节拍推进到终点，继续闭环跟随，待实际带速稳定后移交。
+        // 按节拍推进到终点，再按实测带长保长，待实际带速稳定后移交。
         const double currentX = Maslow.getTargetX();
         const double currentY = Maslow.getTargetY();
         double peak = 0;
@@ -2419,7 +2419,7 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
         const double fraction = traverse.advance(now, peak);
         const double nextX = fraction >= 1 ? toX : fromX + fraction * (toX - fromX);
         const double nextY = fraction >= 1 ? toY : fromY + fraction * (toY - fromY);
-        if (std::abs(nextX - currentX) > 1e-9 || std::abs(nextY - currentY) > 1e-9) {
+        if (!moveArrivalStart && (std::abs(nextX - currentX) > 1e-9 || std::abs(nextY - currentY) > 1e-9)) {
             if (!Maslow.setTargets(nextX, nextY, 0, true)) {
                 abortBeltOperation("Invalid calibration geometry");
                 return false;
@@ -2436,7 +2436,8 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
             }
         }
         if (std::abs(nextX - toX) <= 1e-9 && std::abs(nextY - toY) <= 1e-9) {
-            if (!moveArrivalStart) moveArrivalStart = now;
+            const bool arriving = !moveArrivalStart;
+            if (arriving) moveArrivalStart = now;
             bool settled = true;
             const bool timedOut = now - moveArrivalStart >= 5000U;
             for (int i = _TL; i < ARM_COUNT; ++i) {
@@ -2468,6 +2469,22 @@ bool Calibration::move_with_slack(double fromX, double fromY, double toX, double
                 abortBeltOperation("Calibration arrival did not settle in 5000ms");
                 return false;
             }
+
+            // 四轴反馈均有效后只锁定一次。沿用校准保长的斜率限制，从转点输出平滑接管。
+            for (int i = _TL; i < ARM_COUNT; ++i) {
+                auto& axis = Maslow.axis[i];
+                auto& control = moveArrivalHold[i];
+                if (arriving) {
+                    axis.setTarget(axis.getPosition());
+                    control.reset();
+                }
+                if (!control.update(now - axis.getEncoderFeedbackAge(now), axis.getPosition(), axis.getTarget(), axis.getDrivePWM())) {
+                    abortBeltOperation("Invalid feedback at calibration arrival");
+                    return false;
+                }
+                axis.driveLinear(control.output());
+            }
+            return false;
         }
 
         float shortest = Maslow.axis[_TL].getPosition();

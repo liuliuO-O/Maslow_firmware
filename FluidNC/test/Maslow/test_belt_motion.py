@@ -580,13 +580,13 @@ int main(){
 }
 """.replace('METHODS', methods))
 
-    def test_motor_and_coordinator(self):
+    def test_motor_independent_motion_and_guards(self):
         methods = host.production_methods('MotorUnit.cpp', ('void MotorUnit::driveLinear(',))
         methods += host.production_methods('Maslow.cpp', (
             'void Maslow_::recomputePID(', 'void Maslow_::stopMotors('))
         self.compile_and_run(r"""
 #include "BeltMotionControl.h"
-#include "SpoolControl.h"
+#include "WheelMotion.h"
 #include <cassert>
 #include <string>
 using String = std::string;
@@ -635,7 +635,10 @@ struct Maslow_ {
     unsigned holdLogTime=0;
     bool beltHoldRequested=false;
     BeltMotion::FollowGuard followGuard[4];
-    BeltMotion::Spool::Coordinator spool;
+    WheelMotion::Output wheelOutput[ARM_COUNT];
+    WheelMotion::LoadGuard loadGuard[ARM_COUNT];
+    WheelMotion::SlackGuard slackGuard[ARM_COUNT];
+    WheelMotion::FeedGuard feedGuard;
     bool servoFaultReported=false, safetyOn=true, beltDebug=false;
     struct {int orientation=0;} calibration;
     bool alarm=false;
@@ -720,17 +723,33 @@ int main(){
     a.driveLinear(1); assert(a.motor.pwm==1);
     a.driveLinear(2000); assert(a.motor.pwm==1023);
     a.driveLinear(NAN); assert(a.motor.pwm==0);
-    // BL 放带空转限到试探前的 150；TR 收带在欠账让步下限制为 -600。
+    // 112912.167 日志中的 2.73 mm 误差，两个方向均可平滑达到 546 PWM。
+    for (auto mode : {State::Cycle, State::Jog}) {
+        sys.mode=mode;
+        Maslow_ symmetric;
+        auto& pay=symmetric.axis[_TL];
+        auto& pull=symmetric.axis[_BR];
+        pay.pos=pull.pos=0;
+        pay.target=2.73;
+        pull.target=-2.73;
+        for(int i=0;i<10;++i) {
+            nowMs+=10;
+            symmetric.recomputePID();
+            assert(pay.motor.pwm==-pull.motor.pwm);
+        }
+        assert(pay.motor.pwm==546 && !symmetric.alarm);
+    }
+    // BL 放带和 TR 收带的满量程对称，暂停仍沿用独立限制。
     for(int i=0;i<=30;++i){
         nowMs+=10;
         a.target=500-i*.2;
         m.axis[_BL].target=500+i*.2;
         m.recomputePID();
     }
-    assert(m.axis[_BL].motor.pwm==150 && a.motor.pwm==-600);
+    assert(m.axis[_BL].motor.pwm==1023 && a.motor.pwm==-1023);
     sys.mode=State::Hold;
     m.recomputePID();
-    assert(!m.beltTrack[_BL].active && a.motor.pwm==-1023);
+    assert(!m.beltTrack[_BL].active && a.motor.pwm==-1023 && m.axis[_BL].motor.pwm==200);
     sys.mode=State::Cycle;
     m.recomputePID();
     assert(m.beltTrack[_BL].active && !m.beltTrack[_BL].debt);
@@ -745,7 +764,7 @@ int main(){
         b.pos=b.target+5.5;
         medium.recomputePID();
     }
-    assert(medium.spool.percent==40 && percent==100 && rapid==100 && holds==0 && !medium.alarm);
+    assert(medium.feedGuard.percent==40 && percent==100 && rapid==100 && holds==0 && !medium.alarm);
     b.pos=b.target+50.5;
     for(int i=0;i<36;++i){nowMs+=10; medium.recomputePID();}
     assert(holds==1 && medium.beltHoldRequested && !medium.alarm);

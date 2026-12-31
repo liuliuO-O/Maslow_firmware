@@ -8,7 +8,7 @@
 #include "MotorUnit.h"
 #include "MotionDiagnostics.h"
 #include "BeltMotionControl.h"
-#include "SpoolControl.h"
+#include "WheelMotion.h"
 #include "Calibration.h"
 #include "../System.h"  // sys.*
 #include "../Planner.h"
@@ -184,7 +184,10 @@ public:
     BeltMotion::Tracker beltTrack[ARM_COUNT];
     bool beltDebug = false;  // RAM only, enabled at idle
     uint32_t spoolLogTime = 0;
-    BeltMotion::Spool::Coordinator spool;
+    WheelMotion::Output wheelOutput[ARM_COUNT];
+    WheelMotion::LoadGuard loadGuard[ARM_COUNT];
+    WheelMotion::SlackGuard slackGuard[ARM_COUNT];
+    WheelMotion::FeedGuard feedGuard;
     BeltMotion::FollowGuard followGuard[ARM_COUNT];
     bool beltHoldRequested = false;
     uint32_t beltHoldTime = 0;

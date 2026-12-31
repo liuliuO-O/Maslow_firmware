@@ -19,6 +19,7 @@ class MoveTargetsTest(unittest.TestCase):
 #include <cstdint>
 #include <cstdio>
 #include "BeltMotionControl.h"
+#include "CalibrationSamplingHold.h"
 using std::abs;
 enum { _TL, _TR, _BL, _BR, ARM_COUNT };
 #define UP 1
@@ -87,6 +88,7 @@ public:
     bool moveDecompress = true;
     double movePayoutOffset[ARM_COUNT] = {};
     BeltMotion::MoveAxis moveAxis[ARM_COUNT];
+    MaslowCalibrationSamplingHold::Controller moveArrivalHold[ARM_COUNT];
     BeltMotion::Traverse traverse;
     uint32_t moveArrivalStart = 0;
     unsigned long moveStabilizeTimer = 0;
@@ -171,6 +173,40 @@ int main() {
     assert(Maslow.stopMotorCalls == 0);
     for (auto& axis : Maslow.axis) assert(axis.decompress == 0 && axis.pid == 0);
 
+    // wp10 到点时四轴仍有误差。只捕获一次，接续原输出，等待时不追理论终点。
+    Maslow = Machine{};
+    Calibration capture;
+    clockMs = 8000;
+    for (auto& a : Maslow.axis) a.position = 500;
+    assert(!capture.move_with_slack(0,0,1,0));
+    for (int i=0; i<ARM_COUNT; ++i) {
+        Maslow.axis[i].position = 504-i*2;
+        Maslow.axis[i].drive = i==_TL ? -800 : 110;
+    }
+    Maslow.axis[_BR].speed = -8.671;
+    for (int n=0; !capture.moveArrivalStart && n<100; ++n) {
+        clockMs += 10;
+        for (int i=0; i<ARM_COUNT; ++i) Maslow.axis[i].drive = i==_TL ? -800 : 110;
+        assert(!capture.move_with_slack(0,0,1,0));
+    }
+    assert(capture.moveArrivalStart && !capture.moveStabilizeTimer);
+    for (int i=0; i<ARM_COUNT; ++i) {
+        assert(Maslow.axis[i].target == 504-i*2);
+        assert(Maslow.axis[i].drive == (i==_TL ? -800 : 110));
+    }
+    Maslow.tx -= 1e-6;  // 模拟 setTargets 浮点舍入，不能覆盖保长目标。
+    Maslow.axis[_BR].position += 1;
+    clockMs += 10;
+    assert(!capture.move_with_slack(0,0,1,0));
+    assert(Maslow.axis[_BR].target == 498 && Maslow.axis[_BR].drive == 85);
+    assert(Maslow.axis[_TL].drive == -775);
+    Maslow.axis[_BR].speed = 0;
+    for (int i=0; i<16; ++i) {
+        clockMs += 10;
+        assert(capture.move_with_slack(0,0,1,0) == (i==15));
+    }
+    assert(!capture.aborted && capture.arrivals==1 && Maslow.axis[_BR].target==498);
+
     // 155902、163349 日志的右上轴及放带限幅：静止满 150 ms 即可移交。
     for (int pwm : {-691, -800, 600}) {
         Maslow = Machine{};
@@ -181,7 +217,9 @@ int main() {
         auto& tr = Maslow.axis[_TR];
         tr.position = tr.target + (pwm == -691 ? 3.272 : (pwm == -800 ? 4.183 : -4.183));
         tr.drive = pwm;
-        clockMs += 149;
+        clockMs += 75;
+        assert(!arrival.move_with_slack(0,0,0,0));
+        clockMs += 74;
         assert(!arrival.move_with_slack(0,0,0,0));
         tr.drive = pwm;
         clockMs += 1;
@@ -197,12 +235,16 @@ int main() {
         auto& a = Maslow.axis[_BR];
         a.fresh = fresh;
         if (fresh) a.speed = 3;
-        clockMs += 200;
+        clockMs += 20;
         assert(!blocked.move_with_slack(0,0,0,0));
         assert(blocked.aborted == !fresh);
         if (!fresh) continue;
         assert(!blocked.moveStabilizeTimer && a.target==100);
-        clockMs += 5000;
+        for (int i=0; i<99; ++i) {
+            clockMs += 50;
+            assert(!blocked.move_with_slack(0,0,0,0) && !blocked.aborted);
+        }
+        clockMs += 30;
         assert(!blocked.move_with_slack(0,0,0,0) && blocked.aborted);
     }
 

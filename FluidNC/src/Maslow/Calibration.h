@@ -155,6 +155,7 @@ private:
     bool moveDecompress = true;
     double movePayoutOffset[ARM_COUNT] = {};
     BeltMotion::MoveAxis moveAxis[ARM_COUNT];
+    MaslowCalibrationSamplingHold::Controller moveArrivalHold[ARM_COUNT];
     BeltMotion::Traverse traverse;
     uint32_t moveArrivalStart = 0;
     unsigned long moveStabilizeTimer = 0;

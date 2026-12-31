@@ -304,108 +304,88 @@ int main() {
 }
 """)
 
-    def test_horizontal_low_speed_and_load_guard(self):
+    def test_horizontal_load_and_slack_guards(self):
         run_cpp(r"""
-#include "SpoolControl.h"
-using namespace BeltMotion::Spool;
+#include "WheelMotion.h"
+using namespace WheelMotion;
 int main() {
-    Coordinator c;
-    Axis& pull = c.axes[0];
-    Axis& pay = c.axes[3];
-    // 2.5 mm/s：80 ms 只走 0.2 mm，旧门槛会漏掉该窗口。
-    for (unsigned i=0; i<=3; ++i) {
-        pull.command(i*80,500,500-i*.2,400,-800);
-        pay.command(i*80,700,704+i*.2,40,800);
-        c.update(i*80);
+    for (int sign : {1,-1}) {
+        LoadGuard g;
+        int pwm = sign == 1 ? -1023 : 200;
+        for(unsigned ms=0; ms<=2000; ms+=10) {
+            int risk=g.level(ms,sign*(ms<1500?5:11),pwm);
+            assert(risk==(ms<320?0:ms<2000?2:3));
+        }
+        assert(g.level(2010,0,0)==0);
+        assert(g.level(2200,11,-1023)==0);
     }
-    assert(pull.demand<-.19 && pay.demand>.19);
-    assert(pay.spoolState==Axis::SpoolState::PayOutSlack);
-    assert(pull.spoolTakeupLimitPwm==-600);
-    assert(pull.command(245,500,499.39,400,-800)==-600);
-    assert(pull.demand<-.19);
-    pull.command(260,500,499.54,400,0);
-    assert(!pull.spoolTakeupLimitPwm && pull.demand==0);
-    Axis a;
-    for(unsigned ms=0; ms<=2000; ms+=10) {
-        int risk=a.loadRisk(ms,ms<1500?5:11,-1023);
-        assert(risk==(ms<320?0:ms<2000?2:3));
+    LoadGuard blocked;
+    for(unsigned ms=0;ms<5000;ms+=10) assert(blocked.level(ms,-5,200)<3);
+    assert(blocked.level(5000,-5,200)==3);
+    assert(blocked.level(5010,5,-1023)==0);
+    SlackGuard slack;
+    for (unsigned ms=0; ms<=30000; ms+=10) {
+        assert(slack.check(ms,-2,200,50)==(ms==15000?1:ms==30000?2:0));
     }
-    assert(a.loadRisk(2010,0,0)==0);
-    assert(a.loadRisk(2200,11,-1023)==0);
-    a.spoolPayoutDebt=12;
-    a.loadRisk(2400,-12,160);
-    for(unsigned ms=2410;ms<=2720;ms+=10)a.loadRisk(ms,-12,160);
-    assert(a.loadRisk(2730,-12,160)==2);
-    Axis far;
-    int pwm=0;
-    for(unsigned ms=0;ms<=800;ms+=10){
-        double length=700+ms*.003;
-        double drive=far.command(ms,length,length,10,0);
-        pwm=far.pacedDrive(ms,pwm,drive,0);
-        assert(drive==0 && pwm==0);
-    }
-    assert(far.command(801,702.4,702.9,10,100)==100);
-    assert(far.command(802,702.4,701.9,10,-100)==-100);
-    assert(far.command(810,702.4,702.4,220,0)==0);
-    c.resetMotion();
-    assert(!c.axes[3].spoolPayoutDebt && !c.axes[0].demand);
+    assert(slack.check(30100,0,0,0)==0 && !slack.pending);
 }
 """)
 
     def test_horizontal_limits_recovery(self):
         run_cpp(r"""
-#include "SpoolControl.h"
-using namespace BeltMotion::Spool;
+#include "WheelMotion.h"
+using namespace WheelMotion;
 int main() {
-    Coordinator c;
-    // 没有几何限速时，正常状态保持 100%。
-    c.update(100);
-    assert(c.percent == 100);
-    // 跟随风险立即把倍率压到 40%，恢复后每 3 s 回升一档 10%。
-    c.update(110, 2);
-    assert(c.percent == 40);
-    c.update(120);
-    assert(c.percent == 40);
-    c.update(3110);
-    assert(c.percent == 40);
-    c.update(3120);
-    assert(c.percent == 50);
-    for (unsigned ms = 3620; ms <= 5620; ms += 500) c.update(ms);
-    assert(c.percent == 100);
-    // 欠账与超时仍会限制速度。
-    c.axes[0].spoolPayoutDebt = 12;
-    c.update(5621);
-    assert(c.percent == 45);
-    c.timeout(1, 5622);
-    c.update(5622);
-    assert(c.percent == 40);
+    FeedGuard g;
+    g.update(100,0);
+    assert(g.percent==100);
+    g.update(110,2);
+    assert(g.percent==40);
+    g.update(120,0);
+    g.update(3110,0);
+    assert(g.percent==40);
+    g.update(3120,0);
+    assert(g.percent==50);
+    for (unsigned ms=3620;ms<=5620;ms+=500) g.update(ms,0);
+    assert(g.percent==100);
+    g.timedOut=true;
+    g.timeoutAt=5622;
+    g.update(5622,0);
+    assert(g.percent==40);
+    g.update(10622,0);
+    assert(!g.timedOut && g.percent==40);
+    g.update(13622,0);
+    assert(g.percent==50);
 }
 """)
 
     def test_slew_never_defeats_caps(self):
         run_cpp(r"""
-#include "SpoolControl.h"
-using BeltMotion::Spool::Axis;
+#include "WheelMotion.h"
+using WheelMotion::Output;
 int main() {
-    Axis probe;
-    assert(probe.pacedDrive(0,0,600,2.5)==42);
-    Axis a;
-    assert(a.pacedDrive(0,0,-1023,0)==-25);
-    assert(a.pacedDrive(0,-25,-500,1)==-25);
-    assert(a.pacedDrive(2,-25,500,1)==0);
-    assert(a.pacedDrive(2,0,500,1)==0);
-    assert(a.pacedDrive(4,0,500,1)==10);
-    assert(a.pacedDrive(6,10,2,0)==2);
-    assert(a.pacedDrive(500,0,-1023,5)==-180);
-    assert(a.pacedDrive(501,-180,0,0)==0);
-    assert(a.pacedDrive(502,-900,NAN,1)==0);
-    assert(a.pacedDrive(505,-900,-600,1)==-600);
-    a.pacedDrive(0xfffffffdU,0,100,1);
-    assert(a.pacedDrive(2,0,100,1)==25);
+    Output probe;
+    assert(probe.command(0,0,600,2.5)==42);
+    Output a;
+    assert(a.command(0,0,-1023,-5)==-60);
+    assert(a.command(0,-60,-500,-1)==-60);
+    assert(a.command(2,-60,500,1)==0);
+    assert(a.command(2,0,500,1)==0);
+    assert(a.command(4,0,500,1)==10);
+    assert(a.command(6,10,2,.3)==2);
+    assert(a.command(500,0,-1023,-5)==-180);
+    assert(a.command(501,-180,0,0)==0);
+    assert(a.command(502,-900,NAN,1)==0);
+    assert(a.command(505,-900,-600,-1)==-600);
+    assert(a.command(510,600,1023,6)==660);
+    assert(a.command(515,1023,2048,10)==1023);
+    assert(a.command(520,-1023,-2048,-10)==-1023);
+    a.command(0xfffffffdU,0,100,1);
+    assert(a.command(2,0,100,1)==25);
     unsigned now = 1000;
     for(int prev=-1023;prev<=1023;prev+=17) for(int cmd=-1023;cmd<=1023;cmd+=11) {
-        const int out=a.pacedDrive(++now,prev,cmd,.2);
-        assert(std::abs(out)<=std::abs(cmd) && out*cmd>=0 && std::abs(out)<=std::abs(prev)+5);
+        const int out=a.command(++now,prev,cmd,.2);
+        assert(std::abs(out)<=1023 && std::abs(out)<=std::abs(cmd) && out*cmd>=0 && std::abs(out)<=std::abs(prev)+5);
         if (prev*cmd<0) assert(out==0);
     }
 }
