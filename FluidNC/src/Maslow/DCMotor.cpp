@@ -82,22 +82,41 @@ void DCMotor::halfIn() {
  *  negative and forward for positive
  *  @param speed The speed the motor should spin (-1023 to 1023)
  */
-void DCMotor::runAtPWM(long signed_speed) {
-    // 零命令直接停止，避免映射产生最小驱动量。
-    if (signed_speed == 0) {
-        stop();
-        return;
-    }
-    // 1:1 线性映射：软件不再强加 75 的最小占空比，避免位置误差过零时
-    // 输出在 -75/+75 之间硬跳造成一推一拉的极限环抖动；电机真实起转死区
-    // 由驱动器/负载物理决定，满幅 1023 保持不变。
-    long magnitude   = signed_speed < 0 ? -signed_speed : signed_speed;
-    long scaledSpeed = magnitude < static_cast<long>(_maxSpeed) ? magnitude : _maxSpeed;
+void DCMotor::runAtPWM(long signed_speed, int motorStartsToMovePWM) {
+    //Motor driver accepts -maxPWMvalue to maxPWMvalue but doesn't begin moving until motorStartsToMovePWM so we scale
+    int  maxPWMvalue = 1023;
+    long scaledSpeed = map(abs(signed_speed), 0, maxPWMvalue, motorStartsToMovePWM, _maxSpeed);
 
     if (signed_speed < 0) {
-        runAtSpeed(BACKWARD, static_cast<uint16_t>(scaledSpeed));
+        runAtSpeed(BACKWARD, scaledSpeed);
     } else {
-        runAtSpeed(FORWARD, static_cast<uint16_t>(scaledSpeed));
+        runAtSpeed(FORWARD, scaledSpeed);
+    }
+}
+
+/*!
+ *  @brief  零点连续映射的 PWM 输出。
+ *  官方 runAtPWM 把 |cmd|=0 映射到 +floor、|cmd|=1 映射到 ±floor(+1)，在 0 附近是一级阶跃，
+ *  输出在 0 附近抖动时会被放大成 ±floor 的来回抽动。这里改为连续：
+ *      |cmd| <= floor : duty = |cmd|            （0→0，floor→floor）
+ *      |cmd| >  floor : duty = floor + (|cmd|-floor) * (_maxSpeed-floor) / (1023-floor)
+ *  上端终点与 runAtPWM 一致（1023→_maxSpeed），只在低端把阶跃换成斜坡。
+ */
+void DCMotor::runAtPWMRamp(long signed_speed, int motorStartsToMovePWM) {
+    long a = signed_speed < 0 ? -signed_speed : signed_speed;
+    if (a > 1023) {
+        a = 1023;
+    }
+    long duty;
+    if (a <= motorStartsToMovePWM) {
+        duty = a;
+    } else {
+        duty = motorStartsToMovePWM + (a - motorStartsToMovePWM) * (long) (_maxSpeed - motorStartsToMovePWM) / (1023L - motorStartsToMovePWM);
+    }
+    if (signed_speed < 0) {
+        runAtSpeed(BACKWARD, (uint16_t) duty);
+    } else {
+        runAtSpeed(FORWARD, (uint16_t) duty);
     }
 }
 

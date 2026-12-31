@@ -117,6 +117,7 @@ public:
     int32_t mostRecentCumulativeEncoderReading=400;
     Encoder encoder;
     bool encoderRetryExhausted() const{return consecutiveI2CFailures>=3;}
+    void trackVelocity() {}
     void recordEncoderI2CFailure();
     bool updateEncoderPosition();
     bool encoderFeedbackFresh(uint32_t now) const;

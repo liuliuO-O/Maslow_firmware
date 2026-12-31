@@ -25,15 +25,6 @@ namespace Machine {
     }
 
     void Axis::afterParse() {
-        // Maslow 前四轴（A/B/C/D = TL/TR/BL/BR 带轴）统一 2× 速率下的带速与加速度上限，
-        // 无论设备 NVS 保存的是旧 2000/50 还是 3× 时的 7000/160，都钳位到 4500/100，
-        // 防止 G00 满速仍按 7000 mm/min 触发 BR 轴 15mm 位置误差报警。
-        if (_axis >= 0 && _axis < 4) {
-            constexpr float kBeltMaxRate = 4500.0f;  // mm/min
-            constexpr float kBeltAccel   = 100.0f;   // mm/s^2
-            _maxRate      = kBeltMaxRate;
-            _acceleration = kBeltAccel;
-        }
         uint32_t stepRate = uint32_t(_stepsPerMm * _maxRate / 60.0);
         auto     maxRate  = config->_stepping->maxPulsesPerSec();
         Assert(stepRate <= maxRate, "Stepping rate %d steps/sec exceeds the maximum rate %d", stepRate, maxRate);

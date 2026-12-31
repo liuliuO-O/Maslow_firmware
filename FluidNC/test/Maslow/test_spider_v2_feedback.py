@@ -101,7 +101,7 @@ void ledcWrite(int channel,int value){ levels[channel]=value; }
 int digitalRead(int pin){assert(pin==SERVOFAULT);return faultLevel;}
 class DCMotor {
 public:
-    void runAtPWM(long);
+    void runAtPWM(long, int);
     void runAtSpeed(uint8_t,uint16_t);
     void stop();
 private:
@@ -111,10 +111,10 @@ class Maslow_ { public: bool driverFaultActive() const; };
 METHODS
 int main(){
     DCMotor motor;
-    motor.runAtPWM(500); assert(levels[1]==1023 && levels[0]<1023);
-    motor.runAtPWM(0); assert(levels[0]==0 && levels[1]==0);
-    motor.runAtPWM(-500); assert(levels[0]==1023 && levels[1]<1023);
-    motor.runAtPWM(0); assert(levels[0]==0 && levels[1]==0);
+    motor.runAtPWM(500, 75); assert(levels[1]==1023 && levels[0]<1023);
+    motor.runAtPWM(0, 75); assert(levels[1]==1023 && levels[0]==1023-75);
+    motor.runAtPWM(-500, 75); assert(levels[0]==1023 && levels[1]<1023);
+    motor.runAtPWM(0, 75); assert(levels[1]==1023 && levels[0]==1023-75);
     Maslow_ machine;
     assert(!machine.driverFaultActive());
     faultLevel=0; assert(machine.driverFaultActive());

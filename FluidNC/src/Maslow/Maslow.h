@@ -144,9 +144,15 @@ public:
     Calibration calibration;
 
     void getInfo();
-    bool idleHoldAllowed() const;
-    void holdIdleBeltTension();
     void print_motion_tracking();
+    // Belt position control (MotorUnit::Control), from config Maslow_Belt_PID and _P/_I/_V.
+    enum BeltPidPreset : uint32_t { BeltPidLegacy = 0, BeltPidM4Recommended = 1, BeltPidCustom = 2 };
+    uint32_t beltPidPreset = BeltPidLegacy;
+    float    beltPidP      = 300;
+    float    beltPidI      = 0;
+    float    beltPidV      = 0;
+    void     applyBeltPid();
+    void     beltPidChanged(uint32_t oldPreset, float oldP, float oldI, float oldV);
     bool telemetry_enabled = false;
     // TODO: probably need to use this for all fields in telemetry, but we'll try without first
     // SemaphoreHandle_t telemetry_mutex = xSemaphoreCreateMutex();

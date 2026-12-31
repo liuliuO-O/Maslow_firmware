@@ -8,7 +8,6 @@
 #include "Arduino.h"
 #include "Wire.h"
 #include "AS5600.h"
-#include "MiniPID.h"  //https://github.com/tekdemo/MiniPID
 #include "DCMotor.h"
 #include "CalibrationSamplingHold.h"
 #include "memory"
@@ -16,6 +15,25 @@
 
 class MotorUnit {
 public:
+    // Belt position control, shared by all four arms.  At start-up P, I and V come from the config file
+    // (Maslow_Belt_PID_*); changing one at runtime applies it at once.
+    struct Control {
+        double p     = 300;  // PWM per mm of error
+        double i     = 0;    // PWM per mm*s of error, built up only while the belts are under control
+        double d     = 0;    // PWM per mm/s of velocity error (target velocity minus belt velocity)
+        double v     = 0;    // feed-forward, PWM per mm/s of target velocity
+        double bias  = 0;    // constant output toward reeling in: belt tension helps paying out and resists reeling in
+        double preload = 0;  // mm, the belt is held this much shorter than its geometric target: stretches the belt into tension
+        double preloadPay = 0;  // mm, extra preload applied on the payout direction only (faded in with |v|/split)
+        double iMax  = 300;  // limit on the I term's PWM
+        int    floor = 75;   // PWM that an output of 0 maps to (runAtPWM scales 0..1023 onto floor..1023)
+        int    coast = 0;    // PWM deadband: outputs below this coast (high-Z) instead of taking the floor kick; 0 = off
+        int    ramp  = 0;    // 1: low outputs use the continuous map (0->0, duty=|cmd| up to floor) instead of runAtPWM's 0->floor step; 0 = off
+        double tauMs = 10;   // time constant of the filters on the target and belt velocities
+        double split = 2;    // > 0: a separate I term for each belt direction, fully on above this target speed (mm/s); 0: one I term
+    };
+    static Control control;
+
     void     begin(int forwardPin, int backwardPin, int readbackPin, int encoderAddress, int channel1, int channel2,
                    bool reverseEncoder = false);
     void     startupSelfTest();  // 驱动就绪后执行启动自检。
@@ -43,50 +61,8 @@ public:
     uint32_t getEncoderRetryRecoveries() const { return encoderRetryRecoveries; }
     bool encoderRetryExhausted() const { return consecutiveI2CFailures >= 3; }
     double   recomputePID();
-    // 绕线盘结构的运动控制：检测放带空转/收带松弛回收，并对放带方向限幅。
-    enum class SpoolState : uint8_t {
-        Normal       = 0,
-        PayOutSlack  = 1,  // 放带轴：高 PWM + 低电流 + 带长不变（盘空转）
-        TakeUpSlack  = 2,  // 收带轴：低电流空转，正在回收松弛
-        StallHighR   = 3,  // 收带轴：高阻堵转（仅诊断，不豁免保护）
-        PayOutSlow   = 4   // 放带轴：带在动但出带速率明显低于几何需求
-    };
-    double     recomputeMotionPID();
-    SpoolState getSpoolState() const { return spoolState; }
-    static const char* getSpoolStateName(SpoolState state);
-    const char* getSpoolStateName() const { return getSpoolStateName(spoolState); }
-    uint32_t   getSpoolStateMs() const {
-        return spoolStateSinceMs == 0 ? 0 : (millis() - spoolStateSinceMs);
-    }
-    double     getSpoolRawPWM() const { return spoolRawPWM; }
-    double     getSpoolDeltaPos() const { return spoolLastDeltaPos; }
-    double     getSpoolPayoutCap() const { return spoolLastPayoutCap; }
-    bool       isSpoolProbeActive() const { return spoolProbeActive; }
-    int        getSpoolProbeCount() const { return spoolProbeCount; }
-    int        getSpoolProbeStep() const { return spoolProbeStep; }
-    double     getSpoolPayoutEff() const { return spoolPayoutEff; }
-    double     getSpoolPayoutDebt() const { return spoolPayoutDebt; }
-    bool       isSpoolDebtStable() const { return spoolDebtStable; }
-    // 最近评估窗的几何带长需求增量（>0 放带需求 / <0 收带需求），供全局协调器判角色
-    double     getSpoolDemandDelta() const { return setpoint - spoolLastEvalTarget; }
-    // 收带让步限幅：全局协调器在放带轴欠账期间下发给收带轴（负值=收带方向输出上限）
-    void       setSpoolTakeupLimit(double limitPwm) { spoolTakeupLimitPwm = limitPwm; }
-    double     getSpoolTakeupLimit() const { return spoolTakeupLimitPwm; }
-    // 让步期间累计"少收"的带长账目(mm)，限幅解除后随收带追回逐步冲抵
-    double     getSpoolTakeupOffset() const { return spoolTakeupOffset; }
-    bool       inSpoolSlackRecovery() const {
-        return spoolState == SpoolState::PayOutSlack ||
-               spoolState == SpoolState::TakeUpSlack ||
-               spoolState == SpoolState::PayOutSlow;
-    }
-    bool       spoolRecoveryTimedOut() const { return spoolRecoveryTimedOutFlag; }
-    void       clearSpoolRecoveryTimeout() { spoolRecoveryTimedOutFlag = false; }
-    void       resetSpoolState();
     // 校准锁定参考采样时的阻尼位置保持（使用上一拍输出作为初值）。
     bool     recomputeCalibrationSamplingHold();
-    // 空闲/暂停时的柔性带张力保持，以进入状态瞬间的实测位置为参考。
-    bool     holdIdleReference(uint32_t now);
-    void     resetIdleHold();
     // pull_tight(..., true) 判紧后保持输出非零时返回该值。
     uint16_t getCalibrationHoldPwm() const { return calibrationHoldPwm; }
     void     decompressBelt();
@@ -120,7 +96,6 @@ private:
     uint32_t encoderDiagnosticSuppressed = 0;
     int     _encoderAddress;
     AS5600  encoder;
-    MiniPID positionPID;  //These are the P,I,D values for the servo motors
     DCMotor motor;
     double  setpoint                           = 0.0;
     double  _mmPerRevolution                   = 43.975;  //If the amount of belt extended is too long, this number needs to be bigger
@@ -130,32 +105,17 @@ private:
     int     _numPosErrors                      = 0;  //Keeps track of the number of position errors in a row to detect a stall
     double  _lastPosition                      = 0.0;
     double  _commandPWM                        = 0;  //The last PWM duty cycle sent to the motor
-    // 绕线盘防松状态机：按固定窗口比较带子实际位移与输出/电流
-    SpoolState spoolState                      = SpoolState::Normal;
-    uint32_t   spoolStateSinceMs               = 0;
-    uint32_t   spoolLastEvalMs                 = 0;
-    double     spoolLastEvalPos                = 0.0;
-    double     spoolLastEvalTarget             = 0.0;
-    double     spoolLastDeltaPos               = 0.0;
-    double     spoolRawPWM                     = 0.0;
-    double     spoolPayoutEff                  = 1.0;
-    bool       spoolEffValid                   = false;  // 是否已实测到有效放带窗
-    double     spoolPayoutDebt                 = 0.0;    // 放带欠账(mm)：盘空转少放出的带长，反转时冻结待重建
-    bool       spoolDebtStable                 = true;   // 最近评估窗欠账是否不再扩大
-    int        spoolPayOutHits                 = 0;
-    int        spoolTakeUpHits                 = 0;
-    int        spoolStallHits                  = 0;
-    int        spoolSlowHits                   = 0;
-    bool       spoolRecoveryTimedOutFlag       = false;
-    double     spoolLastPayoutCap              = 0.0;
-    double     spoolTakeupLimitPwm             = 0.0;    // 全局协调器下发的收带方向输出上限（0=不限幅）
-    double     spoolTakeupOffset               = 0.0;    // 让步期间累计少收的带长账目(mm)
-    uint32_t   spoolLastProbeMs                = 0;
-    int        spoolMoveOutHits                = 0;
-    int        spoolProbeCount                 = 0;
-    int        spoolProbeStep                  = 0;
-    bool       spoolProbeActive                = false;
-    void       applySpoolControl(uint32_t now, double positionError);
+    // Position control state (see recomputePID): target and belt velocities, filtered, from
+    // successive encoder reads; the I term's PWM; when the PID last ran
+    unsigned long _velMicros      = 0;
+    double        _velPosition    = 0;
+    double        _velTarget      = 0;
+    double        _beltVelocity   = 0;
+    double        _targetVelocity = 0;
+    double        _iTerm          = 0;
+    double        _iDirection[2]  = { 0, 0 };  // split I terms (control.split): paying out, reeling in
+    unsigned long _pidMicros      = 0;
+    void          trackVelocity();
     double  mostRecentCumulativeEncoderReading = 0;
     double  encoderReadFailurePrintTime        = millis();
     //unsigned long lastCallGetPos = millis();
@@ -186,8 +146,6 @@ private:
     // 由 stop()/reset()/普通 pull_tight() 清除；重复调用 pull_tight(..., true) 幂等。
     uint16_t calibrationHoldPwm       = 0;
     MaslowCalibrationSamplingHold::Controller samplingHold;
-    MaslowCalibrationSamplingHold::Controller idleHoldController{180.0};
-    bool     idleHoldActive           = false;
 
     //comply variables
     unsigned long lastCallToComply  = millis();

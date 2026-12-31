@@ -110,6 +110,23 @@ namespace Machine {
         handler.item(M + "_Scale_Y", Maslow.scaleY, .8, 1.2);
         handler.item(M + "_debugEnabled", Maslow.debugEnabled);
 
+        // Belt position control: a preset, or Custom with the gains below.
+        static EnumItem beltPidPresets[] = { { Maslow_::BeltPidLegacy, "Legacy" },
+                                                   { Maslow_::BeltPidM4Recommended, "M4 Recommended" },
+                                                   { Maslow_::BeltPidCustom, "Custom" },
+                                                   EnumItem(Maslow_::BeltPidLegacy) };
+        int   presetOld = static_cast<int>(Maslow.beltPidPreset);
+        float pOld = Maslow.beltPidP, iOld = Maslow.beltPidI, vOld = Maslow.beltPidV;
+        int   preset = presetOld;
+        handler.item((M + "_Belt_PID").c_str(), preset, beltPidPresets);
+        Maslow.beltPidPreset = static_cast<uint32_t>(preset);
+        handler.item(M + "_Belt_PID_P", Maslow.beltPidP, 0.0, 2000.0);
+        handler.item(M + "_Belt_PID_I", Maslow.beltPidI, 0.0, 5000.0);
+        handler.item(M + "_Belt_PID_V", Maslow.beltPidV, 0.0, 100.0);
+        if (handler.handlerType() == Configuration::HandlerType::Runtime) {
+            Maslow.beltPidChanged(static_cast<uint32_t>(presetOld), pOld, iOld, vOld);
+        }
+
         // Work area constraints
         handler.item(M + "_Work_Area_X", Maslow.workAreaX, 1.0, 10000.0);
         handler.item(M + "_Work_Area_Y", Maslow.workAreaY, 1.0, 10000.0);

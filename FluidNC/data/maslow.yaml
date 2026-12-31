@@ -9,10 +9,14 @@ Maslow_Retract_Current_Threshold: 700
 Maslow_Acceptable_Calibration_Threshold: 0.450000
 Maslow_Apply_Tension_Belt_Retraction_Limit: 300.000000
 Maslow_Apply_Tension_Allow_Limiting: true
-Maslow_Extend_Dist: 661.356445
+Maslow_Extend_Dist: 660.012268
 Maslow_Scale_X: 1.000000
 Maslow_Scale_Y: 1.000000
 Maslow_debugEnabled: false
+Maslow_Belt_PID: Custom
+Maslow_Belt_PID_P: 300.000000
+Maslow_Belt_PID_I: 0.000000
+Maslow_Belt_PID_V: 20.000000
 Maslow_Work_Area_X: 600.000000
 Maslow_Work_Area_Y: 600.000000
 Maslow_Work_Area_Center_Offset_X: 0.000000
@@ -50,24 +54,24 @@ sdcard:
 
 kinematics: 
   MaslowKinematics: 
-    tlX: 11.589546
-    tlY: 1001.269348
+    tlX: 0.000000
+    tlY: 1003.300000
     tlZ: 0.000000
-    trX: 1009.122131
-    trY: 1006.439087
+    trX: 1003.300000
+    trY: 1003.300000
     trZ: 0.000000
     blX: 0.000000
     blY: 0.000000
     blZ: 0.000000
-    brX: 1031.867188
+    brX: 1003.300000
     brY: 0.000000
     brZ: 0.000000
-    beltEndExtension: 30.000000
-    armLength: 123.400002
+    beltEndExtension: 10.000000
+    armLength: 140.250000
     beltToothSpacing: 1.998800
     encoderTeeth: 22.000000
     maxSegmentLength: 5.000000
-    fixedZ: false
+    fixedZ: true
 
 axes: 
   shared_stepper_disable_pin: NO_PIN

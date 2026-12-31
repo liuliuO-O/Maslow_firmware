@@ -32,7 +32,10 @@ public:
     void   fullIn();
     void   halfIn();
     void   runAtSpeed(uint8_t direction, uint16_t speed);
-    void   runAtPWM(long signed_speed);
+    void   runAtPWM(long signed_speed, int motorStartsToMovePWM = 75);
+    // 零点连续映射：|cmd| <= floor 时 duty = |cmd|（从 0 连续起坡），超过 floor 后接到 floor.._maxSpeed；
+    // 消除 runAtPWM 在 0 处 0→+floor / -1→-floor 的阶跃。
+    void runAtPWMRamp(long signed_speed, int motorStartsToMovePWM = 75);
     void   stop();
     void   highZ();
     double readCurrent();
